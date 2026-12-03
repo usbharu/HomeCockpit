@@ -62,18 +62,24 @@ impl<'ch, M: RawMutex, const N: usize> SyncReceiver<TryReceiveError>
 #[cfg(test)]
 mod tests {
     use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+    use futures::executor::block_on;
     use imcp::{error::*, frame::*, parser::FrameParser, *};
 
     use crate::{EmbassyReceiver, EmbassySender};
-    use futures::executor::block_on;
+
+    fn encode(frame: &Frame) -> std::vec::Vec<u8> {
+        let mut bytes = [0u8; MAX_ENCODED_FRAME_SIZE];
+        let len = frame.encode(&mut bytes).expect("frame fits");
+        bytes[..len].to_vec()
+    }
 
     #[test]
     fn test_read_tick_ignore_broadcast_ack() {
         block_on(async {
             static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 5> = Channel::new();
 
-            let mut rx_buffer = [0u8; 128];
-            let mut parser_frame_buffer = [0u8; 128];
+            let mut rx_buffer = [0u8; 256];
+            let mut parser_frame_buffer = [0u8; 256];
             let frame_parser = FrameParser::new(&mut rx_buffer, &mut parser_frame_buffer);
 
             let sender = EmbassySender {
@@ -93,23 +99,14 @@ mod tests {
                 NodeType::Client(ClientState::Ready(0x22)),
             );
 
-            let data: &[u8] = &[
-                SOF,
-                0x02,
+            let data = encode(&Frame::with_seq(
+                Address::Unicast(0x02),
                 0x01,
-                0x02,
-                0x01,
-                0x00,
-                ESC,
-                ESC_XOR ^ EOF,
-                ESC,
-                ESC_XOR ^ EOF,
-                EOF,
-            ];
-
-            let result = imcp.read_tick(data);
-
-            let _frame = result.await.unwrap().unwrap();
+                7,
+                FramePayload::Ack(9),
+            ));
+            let frame = imcp.read_tick(&data).await.unwrap().unwrap();
+            assert_eq!(frame.payload(), &FramePayload::Ack(9));
         });
     }
 
@@ -118,8 +115,8 @@ mod tests {
         block_on(async {
             static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 5> = Channel::new();
 
-            let mut rx_buffer = [0u8; 128];
-            let mut parser_frame_buffer = [0u8; 128];
+            let mut rx_buffer = [0u8; 256];
+            let mut parser_frame_buffer = [0u8; 256];
             let frame_parser = FrameParser::new(&mut rx_buffer, &mut parser_frame_buffer);
 
             let sender = EmbassySender {
@@ -130,31 +127,41 @@ mod tests {
                 receiver: FRAME_CHANNEL.receiver(),
             };
 
+            let pending = Frame::with_seq(
+                Address::Unicast(0x01),
+                0x02,
+                42,
+                FramePayload::Set(Default::default()),
+            );
             let mut imcp = Imcp::new(
                 receiver,
                 sender,
                 0x02,
-                None,
+                Some(pending),
                 frame_parser,
                 NodeType::Client(ClientState::Ready(0x22)),
             );
-            let data: &[u8] = &[SOF, 0x02, 0x01, 0x02, 0x01, 0x00, 0x01, 0x01, EOF];
 
-            let result = imcp.read_tick(data);
-
+            let data = encode(&Frame::with_seq(
+                Address::Unicast(0x02),
+                0x03,
+                43,
+                FramePayload::Ack(42),
+            ));
             assert_eq!(
-                Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck)),
-                result.await
-            )
+                imcp.read_tick(&data).await,
+                Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck))
+            );
         });
     }
+
     #[test]
     fn test_read_tick_other_set_address_client() {
         block_on(async {
             static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 5> = Channel::new();
 
-            let mut rx_buffer = [0u8; 128];
-            let mut parser_frame_buffer = [0u8; 128];
+            let mut rx_buffer = [0u8; 256];
+            let mut parser_frame_buffer = [0u8; 256];
             let frame_parser = FrameParser::new(&mut rx_buffer, &mut parser_frame_buffer);
 
             let sender = EmbassySender {
@@ -174,16 +181,18 @@ mod tests {
                 NodeType::Client(ClientState::NotReady),
             );
 
-            let data: &[u8] = &[
-                SOF, 0x00, 0x01, 0x04, 0x05, 0x00, 0x02, 12, 0x00, 0x00, 0x00, 0x0e, EOF,
-            ];
-
             imcp.send_join(11).await.unwrap();
-
-            let result = imcp.read_tick(data);
-
-            assert_eq!(Ok(None), result.await)
-        })
+            let data = encode(&Frame::with_seq(
+                Address::Unicast(0x00),
+                0x01,
+                10,
+                FramePayload::SetAddress {
+                    address: 0x02,
+                    id: 12,
+                },
+            ));
+            assert_eq!(imcp.read_tick(&data).await, Ok(None));
+        });
     }
 
     #[test]
@@ -191,8 +200,8 @@ mod tests {
         block_on(async {
             static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 5> = Channel::new();
 
-            let mut rx_buffer = [0u8; 128];
-            let mut parser_frame_buffer = [0u8; 128];
+            let mut rx_buffer = [0u8; 256];
+            let mut parser_frame_buffer = [0u8; 256];
             let frame_parser = FrameParser::new(&mut rx_buffer, &mut parser_frame_buffer);
 
             let sender = EmbassySender {
@@ -212,25 +221,21 @@ mod tests {
                 NodeType::Client(ClientState::NotReady),
             );
 
-            let data: &[u8] = &[
-                SOF, 0x00, 0x01, 0x04, 0x05, 0x00, 0x02, 12, 0x00, 0x00, 0x00, 0x0e, EOF,
-            ];
-
             imcp.send_join(12).await.unwrap();
+            imcp.write_tick().await.unwrap();
 
-            {
-                imcp.write_tick().await.unwrap();
-            }
-
-            let result = imcp.read_tick(data);
-
-            {
-                let frame = result.await.unwrap().unwrap();
-
-                assert_eq!(frame.payload().frame_type(), FrameType::SetAddress);
-                println!("{:?}", frame);
-            }
+            let data = encode(&Frame::with_seq(
+                Address::Unicast(0x00),
+                0x01,
+                10,
+                FramePayload::SetAddress {
+                    address: 0x02,
+                    id: 12,
+                },
+            ));
+            let frame = imcp.read_tick(&data).await.unwrap().unwrap();
+            assert_eq!(frame.payload().frame_type(), FrameType::SetAddress);
             assert_eq!(imcp.address(), 2);
-        })
+        });
     }
 }

@@ -33,6 +33,7 @@ use homecockpit_firmware_base::{
     DeviceDescriptor, DeviceRuntimeState, FEATURE_CONTROL_EVENTS, MasterApplicationEffect,
     apply_master_application_frame, build_button_control_event, build_device_hello_packet,
     control_id_from_matrix_position, encode_set_frame, try_assign_address_from_frame,
+    try_release_address_from_frame,
 };
 use imcp::{Imcp, channel::Receiver as ImcpReceiver, frame::Frame};
 use imcp_embassy::{EmbassyReceiver, EmbassySender, new};
@@ -501,19 +502,26 @@ fn handle_incoming_frame(
     frame: &Frame,
     device_id: u64,
 ) {
-    let (assigned_address, effect, hello_address) = if let Ok(mut state) = DEVICE_STATE.try_lock() {
-        let assigned_address = try_assign_address_from_frame(&mut state, frame);
-        let effect = apply_master_application_frame(&mut state, frame);
-        let hello_address = if effect.queue_device_hello {
-            state.address()
+    let (assigned_address, released_address, effect, hello_address) =
+        if let Ok(mut state) = DEVICE_STATE.try_lock() {
+            let assigned_address = try_assign_address_from_frame(&mut state, frame);
+            let released_address = try_release_address_from_frame(&mut state, frame);
+            let effect = apply_master_application_frame(&mut state, frame);
+            let hello_address = if effect.queue_device_hello {
+                state.address()
+            } else {
+                None
+            };
+            (assigned_address, released_address, effect, hello_address)
         } else {
-            None
+            (None, None, MasterApplicationEffect::none(), None)
         };
-        (assigned_address, effect, hello_address)
-    } else {
-        (None, MasterApplicationEffect::none(), None)
-    };
 
+    if let Some(address) = released_address {
+        *deferred_hello = None;
+        FRAME_CHANNEL.clear();
+        info!("released IMCP address {}", address);
+    }
     if let Some(address) = assigned_address {
         enqueue_device_hello(sender, deferred_hello, address, device_id);
     }

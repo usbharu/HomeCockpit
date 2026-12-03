@@ -9,7 +9,7 @@ use hcp::{Capabilities, DeviceKind, DisplayData, Version};
 use homecockpit_firmware_base::{
     DeviceDescriptor, DeviceRuntimeState, FEATURE_CONTROL_EVENTS, apply_master_application_frame,
     build_button_control_event, build_device_hello_packet, encode_set_frame,
-    try_assign_address_from_frame,
+    try_assign_address_from_frame, try_release_address_from_frame,
 };
 #[cfg(test)]
 use imcp::frame::MAX_ENCODED_FRAME_SIZE;
@@ -17,7 +17,7 @@ use imcp::{
     Imcp,
     channel::{Receiver, Sender},
     error::ImcpError,
-    frame::Frame,
+    frame::{Frame, FramePayload},
 };
 
 #[cfg(unix)]
@@ -131,6 +131,19 @@ impl FrameSender {
         Ok(())
     }
 
+    fn clear_application_frames(&self) -> Result<(), FrameChannelError> {
+        self.frames
+            .lock()
+            .map_err(|_| FrameChannelError::Poisoned)?
+            .retain(|frame| {
+                matches!(
+                    frame.payload(),
+                    FramePayload::Ack(_) | FramePayload::Pong(_)
+                )
+            });
+        Ok(())
+    }
+
     fn enqueue(&self, frame: Frame) -> Result<(), FrameChannelError> {
         let mut frames = self
             .frames
@@ -193,6 +206,7 @@ type Client<'a> = Imcp<'a, 'a, FrameReceiver, FrameSender>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceNotice {
     AddressAssigned(u8),
+    AddressReleased(u8),
     DisplayData { data: DisplayData, accepted: bool },
     DeviceHelloRequested,
 }
@@ -363,6 +377,13 @@ impl<'a> MockDevice<'a> {
     }
 
     fn handle_frame(&mut self, frame: &Frame) -> Result<Option<DeviceNotice>, MockError> {
+        if let Some(address) = try_release_address_from_frame(&mut self.runtime, frame) {
+            self.injector
+                .clear_application_frames()
+                .map_err(|_| MockError::ChannelUnavailable)?;
+            self.buttons.fill(false);
+            return Ok(Some(DeviceNotice::AddressReleased(address)));
+        }
         if let Some(address) = try_assign_address_from_frame(&mut self.runtime, frame) {
             self.enqueue_device_hello()?;
             return Ok(Some(DeviceNotice::AddressAssigned(address)));
@@ -454,15 +475,25 @@ mod tests {
         }
     }
 
+    fn master_ack_to(device_address: u8, request: &Frame, sequence: u32) -> Frame {
+        Frame::with_seq(
+            Address::Unicast(device_address),
+            0x01,
+            sequence,
+            FramePayload::Ack(request.sequence()),
+        )
+    }
+
     fn assign_address(device: &mut MockDevice<'_>, address: u8) {
         assert!(device.restart().is_ok());
         let join = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         let FramePayload::Join(join_id) = join.payload() else {
             panic!("expected Join");
         };
-        let set_address = Frame::new(
+        let set_address = Frame::with_seq(
             Address::Unicast(0x00),
             0x01,
+            10,
             FramePayload::SetAddress {
                 address,
                 id: *join_id,
@@ -491,10 +522,9 @@ mod tests {
         assign_address(&mut device, 0x02);
 
         let assignment_ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            assignment_ack,
-            Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Ack(0x00))
-        );
+        assert_eq!(assignment_ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(assignment_ack.from_address(), 0x02);
+        assert_eq!(assignment_ack.payload(), &FramePayload::Ack(10));
 
         let hello_frame = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         let FramePayload::Set(payload) = hello_frame.payload() else {
@@ -515,8 +545,8 @@ mod tests {
         let mut device = device();
         assign_address(&mut device, 0x02);
         let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
-        let _hello = device.next_wire_frame().unwrap().unwrap();
-        let hello_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 20);
         assert!(
             device
                 .receive_bytes(&encode_frame(&hello_ack).unwrap())
@@ -536,7 +566,7 @@ mod tests {
         assert_eq!(event.control_id, 7);
         assert_eq!(event.event, ControlValue::Button { pressed: true });
 
-        let event_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let event_ack = master_ack_to(0x02, &pressed, 21);
         assert!(
             device
                 .receive_bytes(&encode_frame(&event_ack).unwrap())
@@ -555,25 +585,88 @@ mod tests {
     }
 
     #[test]
+    fn release_address_clears_the_device_address_and_acknowledges() {
+        let mut device = device();
+        assign_address(&mut device, 0x02);
+        let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 70);
+        device
+            .receive_bytes(&encode_frame(&hello_ack).unwrap())
+            .unwrap();
+
+        let release = Frame::with_seq(
+            Address::Unicast(0x02),
+            0x01,
+            71,
+            FramePayload::ReleaseAddress(0x02),
+        );
+        assert_eq!(
+            device
+                .receive_bytes(&encode_frame(&release).unwrap())
+                .unwrap(),
+            vec![DeviceNotice::AddressReleased(0x02)]
+        );
+        assert_eq!(device.address(), None);
+
+        let ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        assert_eq!(ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(ack.from_address(), 0x02);
+        assert_eq!(ack.payload(), &FramePayload::Ack(71));
+    }
+
+    #[test]
+    fn release_discards_queued_application_frames() {
+        let mut device = device();
+        assign_address(&mut device, 0x02);
+        let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 70);
+        device
+            .receive_bytes(&encode_frame(&hello_ack).unwrap())
+            .unwrap();
+        assert!(device.press(7).is_ok());
+
+        let release = Frame::with_seq(
+            Address::Unicast(0x02),
+            0x01,
+            71,
+            FramePayload::ReleaseAddress(0x02),
+        );
+        assert_eq!(
+            device
+                .receive_bytes(&encode_frame(&release).unwrap())
+                .unwrap(),
+            vec![DeviceNotice::AddressReleased(0x02)]
+        );
+
+        let ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        assert_eq!(ack.payload(), &FramePayload::Ack(71));
+        assert!(
+            device.next_wire_frame().unwrap().is_none(),
+            "queued button events must not be sent after release"
+        );
+    }
+
+    #[test]
     fn ping_is_answered_with_pong() {
         let mut device = device();
         assign_address(&mut device, 0x02);
         let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
-        let _hello = device.next_wire_frame().unwrap().unwrap();
-        let hello_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 20);
         assert!(
             device
                 .receive_bytes(&encode_frame(&hello_ack).unwrap())
                 .is_ok()
         );
 
-        let ping = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ping);
+        let ping = Frame::with_seq(Address::Unicast(0x02), 0x01, 30, FramePayload::Ping);
         assert!(device.receive_bytes(&encode_frame(&ping).unwrap()).is_ok());
         let pong = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            pong,
-            Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Pong)
-        );
+        assert_eq!(pong.to_address(), Address::Unicast(0x01));
+        assert_eq!(pong.from_address(), 0x02);
+        assert_eq!(pong.payload(), &FramePayload::Pong(30));
     }
 
     #[test]
@@ -616,8 +709,8 @@ mod tests {
         let mut device = device();
         assign_address(&mut device, 0x22);
         let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
-        let _hello = device.next_wire_frame().unwrap().unwrap();
-        let hello_ack = Frame::new(Address::Unicast(0x22), 0x01, FramePayload::Ack(0x01));
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x22, &hello, 20);
         assert!(
             device
                 .receive_bytes(&encode_frame(&hello_ack).unwrap())
@@ -664,8 +757,12 @@ mod tests {
             event: ControlValue::RequestDeviceHello,
         }))
         .unwrap();
-        let foreign_hello =
-            Frame::new(Address::Broadcast, 0x02, FramePayload::Set(request.clone()));
+        let foreign_hello = Frame::with_seq(
+            Address::Broadcast,
+            0x02,
+            40,
+            FramePayload::Set(request.clone()),
+        );
         assert!(
             device
                 .receive_bytes(&encode_frame(&foreign_hello).unwrap())
@@ -673,13 +770,13 @@ mod tests {
                 .is_empty()
         );
         let ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            ack,
-            Frame::new(Address::Unicast(0x02), 0x22, FramePayload::Ack(0xFF))
-        );
+        assert_eq!(ack.to_address(), Address::Unicast(0x02));
+        assert_eq!(ack.from_address(), 0x22);
+        assert_eq!(ack.payload(), &FramePayload::Ack(40));
         assert!(device.next_wire_frame().unwrap().is_none());
 
-        let master_hello = Frame::new(Address::Unicast(0x22), 0x01, FramePayload::Set(request));
+        let master_hello =
+            Frame::with_seq(Address::Unicast(0x22), 0x01, 42, FramePayload::Set(request));
         assert_eq!(
             device
                 .receive_bytes(&encode_frame(&master_hello).unwrap())
@@ -687,10 +784,9 @@ mod tests {
             vec![DeviceNotice::DeviceHelloRequested]
         );
         let ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            ack,
-            Frame::new(Address::Unicast(0x01), 0x22, FramePayload::Ack(0x22))
-        );
+        assert_eq!(ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(ack.from_address(), 0x22);
+        assert_eq!(ack.payload(), &FramePayload::Ack(42));
         let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         assert_eq!(hello.to_address(), Address::Unicast(0x01));
         assert_eq!(hello.from_address(), 0x22);
@@ -702,8 +798,8 @@ mod tests {
         let mut device = device();
         assign_address(&mut device, 0x02);
         let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
-        let _hello = device.next_wire_frame().unwrap().unwrap();
-        let hello_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 20);
         assert!(
             device
                 .receive_bytes(&encode_frame(&hello_ack).unwrap())
@@ -716,7 +812,7 @@ mod tests {
             event: ControlValue::RequestDeviceHello,
         }))
         .unwrap();
-        let request = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Set(request));
+        let request = Frame::with_seq(Address::Unicast(0x02), 0x01, 50, FramePayload::Set(request));
         assert_eq!(
             device
                 .receive_bytes(&encode_frame(&request).unwrap())
@@ -725,10 +821,9 @@ mod tests {
         );
 
         let ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            ack,
-            Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Ack(0x02))
-        );
+        assert_eq!(ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(ack.from_address(), 0x02);
+        assert_eq!(ack.payload(), &FramePayload::Ack(50));
         let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         assert!(matches!(hello.payload(), FramePayload::Set(_)));
     }
@@ -738,8 +833,8 @@ mod tests {
         let mut device = device();
         assign_address(&mut device, 0x02);
         let _assignment_ack = device.next_wire_frame().unwrap().unwrap();
-        let _hello = device.next_wire_frame().unwrap().unwrap();
-        let hello_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        let hello_ack = master_ack_to(0x02, &hello, 20);
         device
             .receive_bytes(&encode_frame(&hello_ack).unwrap())
             .unwrap();
@@ -759,7 +854,7 @@ mod tests {
             event: ControlValue::RequestDeviceHello,
         }))
         .unwrap();
-        let request = Frame::new(Address::Broadcast, 0x01, FramePayload::Set(request));
+        let request = Frame::with_seq(Address::Broadcast, 0x01, 60, FramePayload::Set(request));
         assert_eq!(
             device
                 .receive_bytes(&encode_frame(&request).unwrap())
@@ -776,17 +871,16 @@ mod tests {
                 decode_set_packet(payload.as_slice()),
                 Ok(AppPacketKind::ControlEvent(event)) if event.seq == expected_seq
             ));
-            let event_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+            let event_ack = master_ack_to(0x02, &event, 21);
             device
                 .receive_bytes(&encode_frame(&event_ack).unwrap())
                 .unwrap();
         }
 
         let request_ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(
-            request_ack,
-            Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Ack(0xFF))
-        );
+        assert_eq!(request_ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(request_ack.from_address(), 0x02);
+        assert_eq!(request_ack.payload(), &FramePayload::Ack(60));
         let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         let FramePayload::Set(payload) = hello.payload() else {
             panic!("expected DeviceHello Set");
@@ -796,7 +890,7 @@ mod tests {
             Ok(AppPacketKind::DeviceHello(hello)) if hello.device_id == DEFAULT_DEVICE_ID
         ));
 
-        let hello_ack = Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ack(0x01));
+        let hello_ack = master_ack_to(0x02, &hello, 63);
         device
             .receive_bytes(&encode_frame(&hello_ack).unwrap())
             .unwrap();

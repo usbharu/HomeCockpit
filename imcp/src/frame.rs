@@ -6,7 +6,7 @@ use defmt::Format;
 
 pub const MAX_PAYLOAD_SIZE: usize = 128;
 /// フレーム境界を除いた、スタッフィング前の最大フレーム長。
-pub const MAX_FRAME_SIZE: usize = 5 + MAX_PAYLOAD_SIZE + 1;
+pub const MAX_FRAME_SIZE: usize = 9 + MAX_PAYLOAD_SIZE + 1;
 /// SOF/EOF と、全バイトがスタッフィングされた場合の最大フレーム長。
 pub const MAX_ENCODED_FRAME_SIZE: usize = 2 + (MAX_FRAME_SIZE * 2);
 
@@ -54,17 +54,24 @@ pub enum FrameType {
     SetAddress = 4,
     Data = 5,
     Set = 6,
+    ReleaseAddress = 7,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FramePayload {
     Ping,
-    Pong,
-    Ack(u8),
+    /// Pong carries the sequence number of the Ping it answers.
+    Pong(u32),
+    /// Ack carries the sequence number of the frame it acknowledges.
+    Ack(u32),
     Join(u32),
-    SetAddress { address: u8, id: u32 },
+    SetAddress {
+        address: u8,
+        id: u32,
+    },
     Data(Vec<u8, MAX_PAYLOAD_SIZE>),
     Set(Vec<u8, MAX_PAYLOAD_SIZE>),
+    ReleaseAddress(u8),
 }
 
 #[cfg(feature = "defmt")]
@@ -72,8 +79,8 @@ impl Format for FramePayload {
     fn format(&self, fmt: defmt::Formatter) {
         match self {
             FramePayload::Ping => defmt::write!(fmt, "Ping"),
-            FramePayload::Pong => defmt::write!(fmt, "Pong"),
-            FramePayload::Ack(a) => defmt::write!(fmt, "Ack address: {0}", a),
+            FramePayload::Pong(seq) => defmt::write!(fmt, "Pong ping_seq: {0}", seq),
+            FramePayload::Ack(seq) => defmt::write!(fmt, "Ack acked_seq: {0}", seq),
             FramePayload::Join(a) => defmt::write!(fmt, "Join id: {0}", a),
             FramePayload::SetAddress { address, id } => {
                 defmt::write!(fmt, "SetAddress address: {0} id: {1} ", address, id)
@@ -83,6 +90,9 @@ impl Format for FramePayload {
             }
             FramePayload::Set(vec_inner) => {
                 defmt::write!(fmt, "Set vec: {0}", vec_inner.as_slice())
+            }
+            FramePayload::ReleaseAddress(address) => {
+                defmt::write!(fmt, "ReleaseAddress address: {0}", address)
             }
         }
     }
@@ -100,6 +110,7 @@ impl FrameType {
             4 => Ok(FrameType::SetAddress),
             5 => Ok(FrameType::Data),
             6 => Ok(FrameType::Set),
+            7 => Ok(FrameType::ReleaseAddress),
             // 一致しない場合は UnknownFrameType エラー
             _ => Err(DecodeError::UnknownFrameType(byte)),
         }
@@ -110,26 +121,29 @@ impl FramePayload {
     pub fn frame_type(&self) -> FrameType {
         match self {
             FramePayload::Ping => FrameType::Ping,
-            FramePayload::Pong => FrameType::Pong,
+            FramePayload::Pong(_) => FrameType::Pong,
             FramePayload::Ack(_) => FrameType::Ack,
             FramePayload::Join(_) => FrameType::Join,
             FramePayload::SetAddress { .. } => FrameType::SetAddress,
             FramePayload::Data(_) => FrameType::Data,
             FramePayload::Set(_) => FrameType::Set,
+            FramePayload::ReleaseAddress(_) => FrameType::ReleaseAddress,
         }
     }
     pub fn len(&self) -> u16 {
         #[allow(clippy::expect_used)]
         match self {
-            FramePayload::Ping | FramePayload::Pong => 0,
+            FramePayload::Ping => 0,
+            FramePayload::Pong(_) => 4,
             FramePayload::Join(_) => 4,
-            FramePayload::Ack(_) => 1,
+            FramePayload::Ack(_) => 4,
             FramePayload::Set(data) => data
                 .len()
                 .try_into()
                 .expect("FramePayload::Set data.len() is too large."),
 
             FramePayload::SetAddress { .. } => 5,
+            FramePayload::ReleaseAddress(_) => 1,
 
             FramePayload::Data(data) => data
                 .len()
@@ -163,16 +177,20 @@ impl FramePayload {
                 Ok(FramePayload::Ping)
             }
             FrameType::Pong => {
-                if payload_len != 0 {
+                if payload_len != 4 {
                     return Err(DecodeError::InvalidPayloadLength);
                 }
-                Ok(FramePayload::Pong)
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(payload_slice);
+                Ok(FramePayload::Pong(u32::from_le_bytes(bytes)))
             }
             FrameType::Ack => {
-                if payload_len != 1 {
+                if payload_len != 4 {
                     return Err(DecodeError::InvalidPayloadLength);
                 }
-                Ok(FramePayload::Ack(payload_slice[0]))
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(payload_slice);
+                Ok(FramePayload::Ack(u32::from_le_bytes(bytes)))
             }
             FrameType::Join => {
                 if payload_len != 4 {
@@ -198,6 +216,13 @@ impl FramePayload {
                 })
             }
 
+            FrameType::ReleaseAddress => {
+                if payload_len != 1 {
+                    return Err(DecodeError::InvalidPayloadLength);
+                }
+                Ok(FramePayload::ReleaseAddress(payload_slice[0]))
+            }
+
             // --- 任意のペイロード長を許可するタイプ ---
             FrameType::Data => heapless::Vec::from_slice(payload_slice)
                 .map_err(|_| DecodeError::FrameBufferTooSmall)
@@ -210,6 +235,7 @@ impl FramePayload {
 pub struct Frame {
     to_address: Address,
     from_address: u8,
+    sequence: u32,
     payload: FramePayload,
 }
 
@@ -218,19 +244,37 @@ impl Format for Frame {
     fn format(&self, fmt: defmt::Formatter) {
         defmt::write!(
             fmt,
-            "Frame to: {} from: {} payload: {}",
+            "Frame to: {} from: {} seq: {} payload: {}",
             self.to_address,
             self.from_address,
+            self.sequence,
             self.payload
         )
     }
 }
 
 impl Frame {
+    /// Creates a frame whose sequence number is assigned by `Imcp::write_tick`
+    /// before it is transmitted. Use [`Frame::with_seq`] when encoding a frame
+    /// outside the IMCP state machine.
     pub fn new(to: Address, from: u8, payload: FramePayload) -> Self {
         Self {
             to_address: to,
             from_address: from,
+            sequence: 0,
+            payload,
+        }
+    }
+
+    /// Creates a frame with an explicit management sequence number.
+    ///
+    /// Use this for frames encoded outside [`crate::Imcp`]. Frames sent through
+    /// `Imcp::write_tick` are renumbered with the sender's next sequence.
+    pub fn with_seq(to: Address, from: u8, sequence: u32, payload: FramePayload) -> Self {
+        Self {
+            to_address: to,
+            from_address: from,
+            sequence,
             payload,
         }
     }
@@ -241,6 +285,14 @@ impl Frame {
 
     pub fn from_address(&self) -> u8 {
         self.from_address
+    }
+
+    pub fn sequence(&self) -> u32 {
+        self.sequence
+    }
+
+    pub(crate) fn assign_sequence(&mut self, sequence: u32) {
+        self.sequence = sequence;
     }
 
     pub fn payload(&self) -> &FramePayload {
@@ -255,7 +307,7 @@ impl Frame {
         self.payload
     }
 
-    pub const HEADER_LEN: usize = 1 + 1 + 1 + 2; // 5 bytes
+    pub const HEADER_LEN: usize = 1 + 1 + 1 + 4 + 2; // 9 bytes
     /// チェックサムの長さ
     pub const CHECKSUM_LEN: usize = 1;
 
@@ -272,6 +324,9 @@ impl Frame {
         add_byte(self.to_address.as_byte());
         add_byte(self.from_address);
         add_byte(self.payload.frame_type() as u8);
+        for byte in self.sequence.to_le_bytes() {
+            add_byte(byte);
+        }
         for byte in self.payload.len().to_le_bytes() {
             add_byte(byte);
         }
@@ -293,8 +348,13 @@ impl Frame {
                     add_byte(*byte);
                 }
             }
-            FramePayload::Ack(address) => add_byte(*address),
-            FramePayload::Ping | FramePayload::Pong => {}
+            FramePayload::Ack(sequence) | FramePayload::Pong(sequence) => {
+                for byte in sequence.to_le_bytes() {
+                    add_byte(byte);
+                }
+            }
+            FramePayload::ReleaseAddress(address) => add_byte(*address),
+            FramePayload::Ping => {}
         }
 
         length + Self::stuffed_len(checksum)
@@ -346,9 +406,14 @@ impl Frame {
         header_bytes[0] = self.to_address.as_byte();
         header_bytes[1] = self.from_address;
         header_bytes[2] = self.payload.frame_type() as u8;
+        let sequence_bytes = self.sequence.to_le_bytes();
+        header_bytes[3] = sequence_bytes[0];
+        header_bytes[4] = sequence_bytes[1];
+        header_bytes[5] = sequence_bytes[2];
+        header_bytes[6] = sequence_bytes[3];
         let len_bytes = payload_len.to_le_bytes();
-        header_bytes[3] = len_bytes[0];
-        header_bytes[4] = len_bytes[1];
+        header_bytes[7] = len_bytes[0];
+        header_bytes[8] = len_bytes[1];
 
         for &byte in &header_bytes {
             checksum ^= byte;
@@ -383,11 +448,17 @@ impl Frame {
                     write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
                 }
             }
-            FramePayload::Ack(address) => {
-                checksum ^= address;
+            FramePayload::Ack(sequence) | FramePayload::Pong(sequence) => {
+                for &byte in &sequence.to_le_bytes() {
+                    checksum ^= byte;
+                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+                }
+            }
+            FramePayload::ReleaseAddress(address) => {
+                checksum ^= *address;
                 write_idx = write_stuffed_byte(*address, write_idx, buffer)?;
             }
-            _ => {}
+            FramePayload::Ping => {}
         }
 
         // 4. Checksum (C)
@@ -424,7 +495,8 @@ impl Frame {
         let to_address = Address::from_byte(buffer[0]);
         let from_address = buffer[1];
         let frame_type_byte = buffer[2];
-        let payload_len = u16::from_le_bytes([buffer[3], buffer[4]]);
+        let sequence = u32::from_le_bytes([buffer[3], buffer[4], buffer[5], buffer[6]]);
+        let payload_len = u16::from_le_bytes([buffer[7], buffer[8]]);
 
         // 4. ヘッダーのペイロード長と実際のペイロード長が一致するか検証
         let actual_payload_len = data_len - Self::HEADER_LEN;
@@ -443,6 +515,7 @@ impl Frame {
         Ok(Frame {
             to_address,
             from_address,
+            sequence,
             payload,
         })
     }
@@ -479,13 +552,14 @@ mod tests {
 
     #[test]
     fn encoded_size_limits_match_the_worst_case_stuffed_frame() {
-        assert_eq!(MAX_FRAME_SIZE, 5 + MAX_PAYLOAD_SIZE + 1);
+        assert_eq!(MAX_FRAME_SIZE, 9 + MAX_PAYLOAD_SIZE + 1);
         assert_eq!(MAX_ENCODED_FRAME_SIZE, 2 + (MAX_FRAME_SIZE * 2));
 
         let payload = [SOF; MAX_PAYLOAD_SIZE];
-        let frame = Frame::new(
+        let frame = Frame::with_seq(
             Address::Broadcast,
             SOF,
+            u32::MAX,
             FramePayload::Data(Vec::from_slice(&payload).unwrap()),
         );
         let mut buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
@@ -497,9 +571,41 @@ mod tests {
     #[test]
     fn payload_is_empty_only_when_the_length_is_zero() {
         assert!(FramePayload::Ping.is_empty());
-        assert!(FramePayload::Pong.is_empty());
+        assert!(!FramePayload::Pong(0).is_empty());
         assert!(!FramePayload::Ack(0x02).is_empty());
+        assert!(!FramePayload::ReleaseAddress(0x02).is_empty());
         assert!(!FramePayload::Data(Vec::from_slice(&[0x01]).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn sequence_and_new_payloads_roundtrip() {
+        let frames = [
+            Frame::with_seq(
+                Address::Unicast(0x02),
+                0x01,
+                0xDEAD_BEEF,
+                FramePayload::Pong(0x0102_0304),
+            ),
+            Frame::with_seq(
+                Address::Unicast(0x01),
+                0x02,
+                0x1020_3040,
+                FramePayload::Ack(0x5566_7788),
+            ),
+            Frame::with_seq(
+                Address::Unicast(0x02),
+                0x01,
+                0x9988_7766,
+                FramePayload::ReleaseAddress(0x02),
+            ),
+        ];
+
+        for frame in frames {
+            let mut buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
+            let encoded_len = frame.encode(&mut buffer).unwrap();
+            let decoded = Frame::decode(&buffer[1..encoded_len - 1]).unwrap();
+            assert_eq!(decoded, frame);
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ runtime や board 固有の型を core に持ち込まず、adapter 側で chann
 - frame の検証が終わる前に protocol state を変更しないでください。重複 SetAddress / ACK のような正当な再送と malformed frame を区別します。
 - wire format、checksum、stuffing、payload length、予約 address、frame type、ACK target、retry/state semantics の変更は単なる refactor ではなく protocol migration です。
 - `defmt` の有無、および adapter の feature gate を壊さないでください。feature 定義は各 crate の `Cargo.toml` を参照します。
+- `MasterState` は ACK/Pong 待ちを 8 件 inline で保持します。そのため `Imcp` は client 専用 firmware でも約 1.6 KB になります。RAM 制約が厳しい board では `MAX_PENDING_RESPONSES` の削減、または client/master の型分割を検討してください。
 
 ## テストと完了条件
 

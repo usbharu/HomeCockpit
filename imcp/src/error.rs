@@ -31,6 +31,7 @@ pub enum ProtocolError {
     InvalidAddress(u8),
     UnexpectedAck,
     NodeNotReady,
+    AddressNotAssigned,
     AddressPoolExhausted,
 }
 

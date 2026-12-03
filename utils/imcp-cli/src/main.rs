@@ -65,6 +65,15 @@ struct PackArgs {
     id: Option<u32>,
     #[arg(long, value_parser = clap_num::maybe_hex::<u8>)]
     address: Option<u8>,
+    /// Header sequence number. Imcp assigns one when a frame is sent through a node.
+    #[arg(long, value_parser = clap_num::maybe_hex::<u32>, default_value_t = 0)]
+    seq: u32,
+    /// Sequence number acknowledged by an ACK frame.
+    #[arg(long, value_parser = clap_num::maybe_hex::<u32>)]
+    acked_seq: Option<u32>,
+    /// Ping sequence number answered by a Pong frame.
+    #[arg(long, value_parser = clap_num::maybe_hex::<u32>)]
+    ping_seq: Option<u32>,
     #[arg(long)]
     data: Option<String>,
 }
@@ -144,12 +153,13 @@ enum PacketType {
     SetAddress,
     Data,
     Set,
+    #[value(name = "release-address", alias = "releaseaddress")]
+    ReleaseAddress,
 }
 
 type FrameQueue = Rc<RefCell<VecDeque<Frame>>>;
 
 const MASTER_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-const MASTER_MAX_RETRIES: u8 = 3;
 
 #[derive(Clone)]
 struct FrameQueueSender(FrameQueue);
@@ -167,10 +177,7 @@ enum StdinEvent {
 
 #[derive(Debug, Default)]
 struct MasterRetryState {
-    expected_ack: Option<u8>,
-    attempts: u8,
     next_retry_at: Option<Instant>,
-    pending_set: bool,
 }
 
 impl MasterRetryState {
@@ -178,39 +185,16 @@ impl MasterRetryState {
         self.next_retry_at.is_some_and(|deadline| now >= deadline)
     }
 
-    fn clear(&mut self) {
-        self.expected_ack = None;
-        self.attempts = 0;
-        self.next_retry_at = None;
-        self.pending_set = false;
-    }
-
-    fn observe_ack(&mut self, address: u8) {
-        if self.expected_ack == Some(address) {
-            self.clear();
+    fn schedule_if_idle(&mut self, now: Instant, pending_count: usize) {
+        if pending_count == 0 {
+            self.next_retry_at = None;
+        } else if self.next_retry_at.is_none() {
+            self.next_retry_at = Some(now + MASTER_RETRY_INTERVAL);
         }
     }
 
-    fn observe_transmit(&mut self, frame: &Frame, now: Instant) {
-        match frame.payload() {
-            FramePayload::SetAddress { .. } => {
-                self.expected_ack = Some(0x00);
-                self.attempts = self.attempts.saturating_add(1);
-                self.next_retry_at = Some(now + MASTER_RETRY_INTERVAL);
-                self.pending_set = false;
-            }
-            FramePayload::Set(_) => {
-                self.expected_ack = Some(frame.to_address().as_byte());
-                self.attempts = self.attempts.saturating_add(1);
-                self.next_retry_at = Some(now + MASTER_RETRY_INTERVAL);
-                self.pending_set = true;
-            }
-            FramePayload::Join(_) => {
-                self.expected_ack = Some(frame.to_address().as_byte());
-                self.next_retry_at = None;
-            }
-            _ => {}
-        }
+    fn schedule_after_retry(&mut self, now: Instant, pending_count: usize) {
+        self.next_retry_at = (pending_count != 0).then_some(now + MASTER_RETRY_INTERVAL);
     }
 }
 
@@ -267,6 +251,7 @@ fn print_frame(format: OutputFormat, direction: &str, frame: &Frame) {
                 "to": frame.to_address().as_byte(),
                 "to_kind": address_kind(frame.to_address()),
                 "from": frame.from_address(),
+                "seq": frame.sequence(),
                 "frame_type": frame_type_name(frame.payload()),
                 "payload": payload_json(frame.payload()),
             })
@@ -313,24 +298,27 @@ fn address_kind(address: Address) -> &'static str {
 fn frame_type_name(payload: &FramePayload) -> &'static str {
     match payload {
         FramePayload::Ping => "ping",
-        FramePayload::Pong => "pong",
+        FramePayload::Pong(_) => "pong",
         FramePayload::Ack(_) => "ack",
         FramePayload::Join(_) => "join",
         FramePayload::SetAddress { .. } => "set_address",
         FramePayload::Data(_) => "data",
         FramePayload::Set(_) => "set",
+        FramePayload::ReleaseAddress(_) => "release_address",
     }
 }
 
 fn payload_json(payload: &FramePayload) -> serde_json::Value {
     match payload {
-        FramePayload::Ping | FramePayload::Pong => json!({}),
-        FramePayload::Ack(address) => json!({ "address": address }),
+        FramePayload::Ping => json!({}),
+        FramePayload::Pong(ping_seq) => json!({ "pingSeq": ping_seq }),
+        FramePayload::Ack(acked_seq) => json!({ "ackedSeq": acked_seq }),
         FramePayload::Join(id) => json!({ "id": id }),
         FramePayload::SetAddress { address, id } => json!({
             "address": address,
             "id": id,
         }),
+        FramePayload::ReleaseAddress(address) => json!({ "address": address }),
         FramePayload::Data(data) | FramePayload::Set(data) => {
             json!({ "data": hex::encode_upper(data.as_slice()) })
         }
@@ -444,6 +432,18 @@ fn unpack(unpack_args: UnpackArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_address(value: &str) -> Result<u8, String> {
+    if let Some(hex) = value.strip_prefix("0x") {
+        u8::from_str_radix(hex, 16).map_err(|_| format!("invalid address: {value}"))
+    } else if let Some(hex) = value.strip_prefix("0X") {
+        u8::from_str_radix(hex, 16).map_err(|_| format!("invalid address: {value}"))
+    } else {
+        value
+            .parse::<u8>()
+            .map_err(|_| format!("invalid address: {value}"))
+    }
+}
+
 fn pack(pack_args: PackArgs) -> Result<(), String> {
     let to_address = if pack_args.broadcast {
         Address::Broadcast
@@ -457,11 +457,15 @@ fn pack(pack_args: PackArgs) -> Result<(), String> {
 
     let frame_payload = match pack_args.packet_type {
         PacketType::Ping => FramePayload::Ping,
-        PacketType::Pong => FramePayload::Pong,
+        PacketType::Pong => FramePayload::Pong(
+            pack_args
+                .ping_seq
+                .ok_or_else(|| "--ping-seq is required for pong".to_string())?,
+        ),
         PacketType::Ack => FramePayload::Ack(
             pack_args
-                .address
-                .ok_or_else(|| "--address is required for ack".to_string())?,
+                .acked_seq
+                .ok_or_else(|| "--acked-seq is required for ack".to_string())?,
         ),
         PacketType::Join => FramePayload::Join(
             pack_args
@@ -478,9 +482,14 @@ fn pack(pack_args: PackArgs) -> Result<(), String> {
         },
         PacketType::Data => FramePayload::Data(parse_payload(pack_args.data, "data")?),
         PacketType::Set => FramePayload::Set(parse_payload(pack_args.data, "set")?),
+        PacketType::ReleaseAddress => FramePayload::ReleaseAddress(
+            pack_args
+                .address
+                .ok_or_else(|| "--address is required for release-address".to_string())?,
+        ),
     };
 
-    let frame = Frame::new(to_address, pack_args.from, frame_payload);
+    let frame = Frame::with_seq(to_address, pack_args.from, pack_args.seq, frame_payload);
     let mut buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
     let size = frame
         .encode(&mut buffer)
@@ -600,6 +609,18 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
                             if trimmed.is_empty() {
                                 continue;
                             }
+                            if let Some(address) = trimmed.strip_prefix("release ") {
+                                match parse_address(address.trim()) {
+                                    Ok(address) => {
+                                        if let Err(error) = block_on(imcp.release_address(address))
+                                        {
+                                            print_error(format, "control", &error);
+                                        }
+                                    }
+                                    Err(error) => print_error(format, "control", &error),
+                                }
+                                continue;
+                            }
                             let frame_hex = trimmed.strip_prefix("send ").unwrap_or(trimmed);
                             match decode_single_wire_frame(frame_hex) {
                                 Ok(frame) => enqueue_frames(&queue, &[frame]),
@@ -641,17 +662,14 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
 
             if retry_state.is_due(Instant::now()) {
                 let mut transmit = |bytes: &[u8]| transmit_serial(&mut *port, format, bytes);
-                let can_flush_queue =
-                    retry_master_frame(&mut imcp, &mut retry_state, Instant::now(), &mut transmit)?;
-                if can_flush_queue {
-                    flush_master_tx(
-                        &mut imcp,
-                        &queue,
-                        &mut retry_state,
-                        Instant::now(),
-                        &mut transmit,
-                    )?;
-                }
+                retry_master_frame(&mut imcp, &mut retry_state, Instant::now(), &mut transmit)?;
+                flush_master_tx(
+                    &mut imcp,
+                    &queue,
+                    &mut retry_state,
+                    Instant::now(),
+                    &mut transmit,
+                )?;
             }
         }
     }
@@ -704,11 +722,8 @@ fn run_master_stdin(
         }
 
         if retry_state.is_due(Instant::now()) {
-            let can_flush_queue =
-                retry_master_frame(imcp, retry_state, Instant::now(), &mut transmit)?;
-            if can_flush_queue {
-                flush_master_tx(imcp, queue, retry_state, Instant::now(), &mut transmit)?;
-            }
+            retry_master_frame(imcp, retry_state, Instant::now(), &mut transmit)?;
+            flush_master_tx(imcp, queue, retry_state, Instant::now(), &mut transmit)?;
         }
 
         if input_closed && retry_state.next_retry_at.is_none() {
@@ -818,12 +833,7 @@ fn process_master_bytes(
             .encode(&mut encoded)
             .map_err(|error| format!("failed to re-encode received frame: {error:?}"))?;
         match block_on(imcp.read_tick(&encoded[..encoded_len])) {
-            Ok(Some(_)) => {
-                if let FramePayload::Ack(address) = frame.payload() {
-                    retry_state.observe_ack(*address);
-                }
-            }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => print_error(format, "protocol", &error),
         }
 
@@ -886,11 +896,15 @@ fn flush_master_tx(
             frames
                 .iter()
                 .position(|frame| {
-                    matches!(frame.payload(), FramePayload::Ack(_) | FramePayload::Pong)
+                    matches!(
+                        frame.payload(),
+                        FramePayload::Ack(_) | FramePayload::Pong(_)
+                    )
                 })
                 .and_then(|index| frames.remove(index))
         };
-        let Some(response) = response else { break };
+        let Some(mut response) = response else { break };
+        imcp.assign_frame_sequence(&mut response);
         let mut bytes = [0u8; MAX_ENCODED_FRAME_SIZE];
         let len = response
             .encode(&mut bytes)
@@ -898,28 +912,13 @@ fn flush_master_tx(
         transmit(&bytes[..len])?;
     }
 
-    if retry_state.expected_ack.is_some() {
-        return Ok(());
-    }
-
     while queue_has_frames(queue) {
         let encoded = block_on(imcp.write_tick())
             .map_err(|error| format!("failed to encode master response: {error:?}"))?;
-        let frame = decode_single_wire_bytes(encoded.as_slice())?;
         transmit(encoded.as_slice())?;
-        retry_state.observe_transmit(&frame, now);
-        if frame_requires_ack(&frame) {
-            break;
-        }
     }
+    retry_state.schedule_if_idle(now, imcp.pending_response_count());
     Ok(())
-}
-
-fn frame_requires_ack(frame: &Frame) -> bool {
-    matches!(
-        frame.payload(),
-        FramePayload::Join(_) | FramePayload::SetAddress { .. } | FramePayload::Set(_)
-    )
 }
 
 fn retry_master_frame(
@@ -927,37 +926,15 @@ fn retry_master_frame(
     retry_state: &mut MasterRetryState,
     now: Instant,
     transmit: &mut impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<bool, String> {
-    if retry_state.attempts < MASTER_MAX_RETRIES {
-        let encoded = block_on(imcp.write_tick())
-            .map_err(|error| format!("failed to encode master retry: {error:?}"))?;
-        let frame = decode_single_wire_bytes(encoded.as_slice())?;
+) -> Result<(), String> {
+    if let Some(encoded) = imcp
+        .retry_tick()
+        .map_err(|error| format!("failed to encode master retry: {error:?}"))?
+    {
         transmit(encoded.as_slice())?;
-        retry_state.observe_transmit(&frame, now);
-        return Ok(false);
     }
-
-    if retry_state.pending_set {
-        if !imcp.abandon_pending_set() {
-            return Err("failed to expire pending Set: protocol state changed".to_string());
-        }
-        retry_state.clear();
-        return Ok(true);
-    }
-
-    // Let the core state machine consume its exhausted SetAddress pending
-    // frame. It reports an empty queue after clearing that state.
-    retry_state.clear();
-    match block_on(imcp.write_tick()) {
-        Err(imcp::error::ImcpError::ReceiveError(FrameQueueEmpty)) => Ok(true),
-        Ok(encoded) => {
-            let frame = decode_single_wire_bytes(encoded.as_slice())?;
-            transmit(encoded.as_slice())?;
-            retry_state.observe_transmit(&frame, now);
-            Ok(!frame_requires_ack(&frame))
-        }
-        Err(error) => Err(format!("failed to expire master retry: {error:?}")),
-    }
+    retry_state.schedule_after_retry(now, imcp.pending_response_count());
+    Ok(())
 }
 
 fn queue_has_frames(queue: &FrameQueue) -> bool {
@@ -967,41 +944,102 @@ fn queue_has_frames(queue: &FrameQueue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Commands, GlobalOptions, MasterArgs, MasterRetryState, OutputFormat, PackArgs,
+        Commands, GlobalOptions, MasterArgs, MasterRetryState, OutputFormat, PackArgs, PacketType,
         flush_master_tx, process_master_bytes, retry_master_frame,
     };
     use clap::Parser;
     use imcp::{
         Imcp,
-        frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE},
+        frame::{Address, Frame, FramePayload, MAX_FRAME_SIZE},
         parser::FrameParser,
     };
-    use std::{
-        cell::RefCell,
-        collections::VecDeque,
-        rc::Rc,
-        time::{Duration, Instant},
-    };
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Instant};
 
     fn encode(frame: &Frame) -> Vec<u8> {
-        let mut buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
-        let size = frame.encode(&mut buffer).expect("test frame fits");
-        buffer[..size].to_vec()
+        let mut bytes = [0u8; imcp::frame::MAX_ENCODED_FRAME_SIZE];
+        let len = frame.encode(&mut bytes).expect("frame fits");
+        bytes[..len].to_vec()
     }
 
     fn decode(bytes: &[u8]) -> Frame {
-        let mut rx_buffer = vec![0; MAX_ENCODED_FRAME_SIZE];
-        let mut frame_buffer = vec![0; MAX_ENCODED_FRAME_SIZE];
-        let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
-        parser.write_data(bytes).expect("test bytes fit");
-        parser
-            .next_frame()
-            .expect("test frame exists")
-            .expect("test frame is valid")
+        let mut rx = [0u8; imcp::frame::MAX_ENCODED_FRAME_SIZE * 2];
+        let mut frame = [0u8; MAX_FRAME_SIZE];
+        let mut parser = FrameParser::new(&mut rx, &mut frame);
+        parser.write_data(bytes).expect("wire frame fits");
+        parser.next_frame().unwrap().unwrap()
+    }
+
+    struct MasterFixture {
+        imcp: Imcp<'static, 'static, super::FrameQueueReceiver, super::FrameQueueSender>,
+        queue: Rc<RefCell<VecDeque<Frame>>>,
+        wire_parser: FrameParser<'static, 'static>,
+        retry_state: MasterRetryState,
+        transmitted: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl MasterFixture {
+        fn new(frames: impl IntoIterator<Item = Frame>) -> Self {
+            let queue = Rc::new(RefCell::new(frames.into_iter().collect::<VecDeque<_>>()));
+            let sender = super::FrameQueueSender(Rc::clone(&queue));
+            let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
+            Self {
+                imcp: Imcp::new_master(
+                    receiver,
+                    sender,
+                    Box::leak(Box::new([0u8; 256])),
+                    Box::leak(Box::new([0u8; 256])),
+                ),
+                queue,
+                wire_parser: FrameParser::new(
+                    Box::leak(Box::new([0u8; 256])),
+                    Box::leak(Box::new([0u8; 256])),
+                ),
+                retry_state: MasterRetryState::default(),
+                transmitted: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn flush(&mut self, now: Instant) -> Result<(), String> {
+            let mut transmit = |bytes: &[u8]| {
+                self.transmitted.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            };
+            flush_master_tx(
+                &mut self.imcp,
+                &self.queue,
+                &mut self.retry_state,
+                now,
+                &mut transmit,
+            )
+        }
+
+        fn process(&mut self, wire: &[u8]) -> Result<(), String> {
+            let mut transmit = |bytes: &[u8]| {
+                self.transmitted.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            };
+            process_master_bytes(
+                &mut self.imcp,
+                &mut self.wire_parser,
+                &self.queue,
+                wire,
+                OutputFormat::Debug,
+                &mut self.retry_state,
+                &mut transmit,
+            )
+        }
+
+        fn retry(&mut self, now: Instant) -> Result<(), String> {
+            let mut transmit = |bytes: &[u8]| {
+                self.transmitted.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            };
+            retry_master_frame(&mut self.imcp, &mut self.retry_state, now, &mut transmit)
+        }
     }
 
     #[test]
-    fn parses_pack_arguments_with_hex_addresses_and_id() {
+    fn parses_pack_arguments_for_release_and_sequence() {
         let parsed = GlobalOptions::try_parse_from([
             "imcp-cli",
             "pack",
@@ -1010,22 +1048,27 @@ mod tests {
             "--to",
             "0x02",
             "--packet-type",
-            "join",
-            "--id",
-            "0xCAFEBABE",
-        ]);
+            "release-address",
+            "--address",
+            "0x02",
+            "--seq",
+            "0x10",
+        ])
+        .expect("pack args should parse");
 
         assert!(matches!(
             parsed,
-            Ok(GlobalOptions {
+            GlobalOptions {
                 command: Commands::Pack(PackArgs {
                     from: 0x01,
                     to: Some(0x02),
-                    id: Some(0xCAFE_BABE),
+                    address: Some(0x02),
+                    seq: 0x10,
+                    packet_type: PacketType::ReleaseAddress,
                     ..
                 }),
                 ..
-            })
+            }
         ));
     }
 
@@ -1038,7 +1081,7 @@ mod tests {
             "--format",
             "json",
             "--send",
-            "FE020100000003FF",
+            "FE02010000000000000003FF",
         ])
         .expect("master args should parse");
 
@@ -1049,45 +1092,24 @@ mod tests {
                 format: OutputFormat::Json,
                 send,
                 ..
-            }) if send == vec!["FE020100000003FF".to_string()]
+            }) if send == vec!["FE02010000000000000003FF".to_string()]
         ));
     }
 
     #[test]
     fn master_emits_set_address_for_join() {
-        let queue = Rc::new(RefCell::new(VecDeque::new()));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let imcp_rx_buffer = Box::leak(Box::new([0u8; 128]));
-        let imcp_frame_buffer = Box::leak(Box::new([0u8; 128]));
-        let mut imcp = Imcp::new_master(receiver, sender, imcp_rx_buffer, imcp_frame_buffer);
-        let wire_rx_buffer = Box::leak(Box::new([0u8; 128]));
-        let wire_frame_buffer = Box::leak(Box::new([0u8; 128]));
-        let mut wire_parser = FrameParser::new(wire_rx_buffer, wire_frame_buffer);
-        let join = encode(&Frame::new(
+        let mut fixture = MasterFixture::new([]);
+        let join = encode(&Frame::with_seq(
             Address::Unicast(0x01),
             0x00,
+            10,
             FramePayload::Join(0xCAFE_BABE),
         ));
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
 
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &join,
-            super::OutputFormat::Debug,
-            &mut MasterRetryState::default(),
-            &mut transmit,
-        )
-        .expect("master should process join");
+        fixture.process(&join).expect("master should process join");
 
-        assert_eq!(transmitted.borrow().len(), 1);
-        let transmitted = transmitted.borrow();
+        assert_eq!(fixture.transmitted.borrow().len(), 1);
+        let transmitted = fixture.transmitted.borrow();
         assert_eq!(
             decode(&transmitted[0]).payload(),
             &FramePayload::SetAddress {
@@ -1095,306 +1117,106 @@ mod tests {
                 id: 0xCAFE_BABE,
             }
         );
+        assert_eq!(fixture.imcp.pending_response_count(), 1);
     }
 
     #[test]
-    fn master_emits_pong_for_ping() {
-        let queue = Rc::new(RefCell::new(VecDeque::new()));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let mut imcp = Imcp::new_master(
-            receiver,
-            sender,
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut wire_parser = FrameParser::new(
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let ping = encode(&Frame::new(
+    fn master_emits_pong_for_ping_with_the_ping_sequence() {
+        let mut fixture = MasterFixture::new([]);
+        let ping = encode(&Frame::with_seq(
             Address::Unicast(0x01),
             0x02,
+            11,
             FramePayload::Ping,
         ));
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
 
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &ping,
-            super::OutputFormat::Debug,
-            &mut MasterRetryState::default(),
-            &mut transmit,
-        )
-        .expect("master should process ping");
+        fixture.process(&ping).expect("master should process ping");
 
-        assert_eq!(transmitted.borrow().len(), 1);
-        let pong = decode(&transmitted.borrow()[0]);
+        assert_eq!(fixture.transmitted.borrow().len(), 1);
+        let pong = decode(&fixture.transmitted.borrow()[0]);
         assert_eq!(pong.to_address(), Address::Unicast(0x02));
         assert_eq!(pong.from_address(), 0x01);
-        assert_eq!(pong.payload(), &FramePayload::Pong);
+        assert_eq!(pong.payload(), &FramePayload::Pong(11));
     }
 
     #[test]
-    fn master_does_not_retry_pending_frame_while_flushing_queue() {
-        let queue = Rc::new(RefCell::new(VecDeque::from([
-            Frame::new(
-                Address::Unicast(0x00),
-                0x01,
-                FramePayload::SetAddress {
-                    address: 0x02,
-                    id: 0xCAFE_BABE,
-                },
-            ),
-            Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ping),
-        ])));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let mut imcp = Imcp::new_master(
-            receiver,
-            sender,
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut retry_state = MasterRetryState::default();
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
-
-        flush_master_tx(
-            &mut imcp,
-            &queue,
-            &mut retry_state,
-            Instant::now(),
-            &mut transmit,
-        )
-        .expect("master should send the first pending frame");
-        flush_master_tx(
-            &mut imcp,
-            &queue,
-            &mut retry_state,
-            Instant::now(),
-            &mut transmit,
-        )
-        .expect("master should wait for the pending frame ACK");
-
-        assert_eq!(transmitted.borrow().len(), 1);
-        assert_eq!(queue.borrow().len(), 1);
-    }
-
-    #[test]
-    fn master_retries_set_address_after_lost_ack() {
-        let queue = Rc::new(RefCell::new(VecDeque::new()));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let mut imcp = Imcp::new_master(
-            receiver,
-            sender,
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut wire_parser = FrameParser::new(
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let join = encode(&Frame::new(
-            Address::Unicast(0x01),
-            0x00,
-            FramePayload::Join(0xCAFE_BABE),
-        ));
-        let mut retry_state = MasterRetryState::default();
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
-        let now = Instant::now();
-
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &join,
-            super::OutputFormat::Debug,
-            &mut retry_state,
-            &mut transmit,
-        )
-        .expect("master should process join");
-        assert_eq!(transmitted.borrow().len(), 1);
-
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &join,
-            super::OutputFormat::Debug,
-            &mut retry_state,
-            &mut transmit,
-        )
-        .expect("master should process duplicate join");
-        assert_eq!(transmitted.borrow().len(), 1);
-
-        retry_state.next_retry_at = Some(now - Duration::from_millis(1));
-        retry_master_frame(&mut imcp, &mut retry_state, Instant::now(), &mut transmit)
-            .expect("master should retry set address");
-        assert_eq!(transmitted.borrow().len(), 2);
-        assert_eq!(transmitted.borrow()[0], transmitted.borrow()[1]);
-
-        retry_state.next_retry_at = Some(now - Duration::from_millis(1));
-        retry_master_frame(&mut imcp, &mut retry_state, Instant::now(), &mut transmit)
-            .expect("master should send the final retry");
-        assert_eq!(transmitted.borrow().len(), 3);
-
-        retry_state.next_retry_at = Some(now - Duration::from_millis(1));
-        let can_flush_queue =
-            retry_master_frame(&mut imcp, &mut retry_state, Instant::now(), &mut transmit)
-                .expect("master should expire the retry");
-        assert!(can_flush_queue);
-        assert!(retry_state.expected_ack.is_none());
-    }
-
-    #[test]
-    fn master_acks_incoming_set_while_outgoing_set_awaits_ack() {
-        let queue = Rc::new(RefCell::new(VecDeque::from([Frame::new(
-            Address::Unicast(0x02),
-            0x01,
-            FramePayload::Set([0x01].into()),
-        )])));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let mut imcp = Imcp::new_master(
-            receiver,
-            sender,
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut wire_parser = FrameParser::new(
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut retry_state = MasterRetryState::default();
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
-
-        flush_master_tx(
-            &mut imcp,
-            &queue,
-            &mut retry_state,
-            Instant::now(),
-            &mut transmit,
-        )
-        .expect("outgoing Set should be sent");
-        queue
-            .borrow_mut()
-            .push_back(Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ping));
-        let incoming = encode(&Frame::new(
-            Address::Unicast(0x01),
-            0x02,
-            FramePayload::Set([0x02].into()),
-        ));
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &incoming,
-            OutputFormat::Debug,
-            &mut retry_state,
-            &mut transmit,
-        )
-        .expect("incoming Set should be processed");
-
-        let sent = transmitted.borrow();
-        assert_eq!(sent.len(), 2, "incoming Set must be ACKed immediately");
-        assert_eq!(decode(&sent[1]).payload(), &FramePayload::Ack(0x01));
-        assert_eq!(retry_state.expected_ack, Some(0x02));
-        assert_eq!(queue.borrow().len(), 1, "queued Ping must remain pending");
-        drop(sent);
-
-        let reply_ack = encode(&Frame::new(
-            Address::Unicast(0x01),
-            0x02,
-            FramePayload::Ack(0x02),
-        ));
-        process_master_bytes(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            &reply_ack,
-            OutputFormat::Debug,
-            &mut retry_state,
-            &mut transmit,
-        )
-        .expect("matching ACK should release outgoing Set");
-        assert!(retry_state.expected_ack.is_none());
-        assert_eq!(
-            decode(transmitted.borrow().last().unwrap()).payload(),
-            &FramePayload::Ping
-        );
-    }
-
-    #[test]
-    fn master_expires_unacked_outgoing_set_after_finite_retries() {
-        let queue = Rc::new(RefCell::new(VecDeque::from([
+    fn master_flushes_all_queued_frames_into_the_lru() {
+        let mut fixture = MasterFixture::new([
             Frame::new(
                 Address::Unicast(0x02),
                 0x01,
                 FramePayload::Set([0x01].into()),
             ),
-            Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ping),
-        ])));
-        let sender = super::FrameQueueSender(Rc::clone(&queue));
-        let receiver = super::FrameQueueReceiver(Rc::clone(&queue));
-        let mut imcp = Imcp::new_master(
-            receiver,
-            sender,
-            Box::leak(Box::new([0u8; 128])),
-            Box::leak(Box::new([0u8; 128])),
-        );
-        let mut retry_state = MasterRetryState::default();
-        let transmitted = RefCell::new(Vec::new());
-        let mut transmit = |bytes: &[u8]| {
-            transmitted.borrow_mut().push(bytes.to_vec());
-            Ok(())
-        };
+            Frame::new(Address::Unicast(0x03), 0x01, FramePayload::Ping),
+        ]);
         let now = Instant::now();
-        flush_master_tx(&mut imcp, &queue, &mut retry_state, now, &mut transmit)
-            .expect("outgoing Set should be sent");
-        assert!(
-            retry_state.next_retry_at.is_some(),
-            "Set needs a retry deadline"
-        );
 
-        for _ in 1..super::MASTER_MAX_RETRIES {
-            retry_state.next_retry_at = Some(now);
-            retry_master_frame(&mut imcp, &mut retry_state, now, &mut transmit)
-                .expect("Set should retry within the limit");
-        }
-        retry_state.next_retry_at = Some(now);
-        let can_flush = retry_master_frame(&mut imcp, &mut retry_state, now, &mut transmit)
-            .expect("Set should expire at the retry limit");
-        assert!(can_flush);
-        assert_eq!(
-            transmitted.borrow().len(),
-            usize::from(super::MASTER_MAX_RETRIES)
-        );
-        assert!(retry_state.expected_ack.is_none());
+        fixture
+            .flush(now)
+            .expect("master should send queued frames");
 
-        flush_master_tx(&mut imcp, &queue, &mut retry_state, now, &mut transmit)
-            .expect("next frame should proceed after expiration");
-        assert_eq!(
-            decode(transmitted.borrow().last().unwrap()).payload(),
-            &FramePayload::Ping
-        );
+        assert_eq!(fixture.transmitted.borrow().len(), 2);
+        assert_eq!(fixture.imcp.pending_response_count(), 2);
+        assert!(fixture.retry_state.next_retry_at.is_some());
+    }
+
+    #[test]
+    fn master_retries_lru_and_expires_after_three_transmissions() {
+        let mut fixture = MasterFixture::new([Frame::new(
+            Address::Unicast(0x02),
+            0x01,
+            FramePayload::Set([0x01].into()),
+        )]);
+        let now = Instant::now();
+        fixture.flush(now).expect("outgoing Set should be sent");
+        assert_eq!(fixture.transmitted.borrow().len(), 1);
+
+        fixture.retry(now).expect("first retry");
+        fixture.retry(now).expect("second retry");
+        assert_eq!(fixture.transmitted.borrow().len(), 3);
+        assert_eq!(fixture.imcp.pending_response_count(), 1);
+
+        fixture.retry(now).expect("retry limit should expire");
+        assert_eq!(fixture.transmitted.borrow().len(), 3);
+        assert_eq!(fixture.imcp.pending_response_count(), 0);
+        assert!(fixture.retry_state.next_retry_at.is_none());
+    }
+
+    #[test]
+    fn master_acks_incoming_set_without_disturbing_its_outgoing_lru() {
+        let mut fixture = MasterFixture::new([Frame::new(
+            Address::Unicast(0x02),
+            0x01,
+            FramePayload::Set([0x01].into()),
+        )]);
+        let now = Instant::now();
+        fixture.flush(now).expect("outgoing Set should be sent");
+        let outgoing = decode(&fixture.transmitted.borrow()[0]);
+        assert_eq!(fixture.imcp.pending_response_count(), 1);
+
+        let incoming = encode(&Frame::with_seq(
+            Address::Unicast(0x01),
+            0x02,
+            12,
+            FramePayload::Set([0x02].into()),
+        ));
+        fixture
+            .process(&incoming)
+            .expect("incoming Set should be ACKed");
+
+        let sent = fixture.transmitted.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(decode(&sent[1]).payload(), &FramePayload::Ack(12));
+        drop(sent);
+        assert_eq!(fixture.imcp.pending_response_count(), 1);
+
+        let reply_ack = encode(&Frame::with_seq(
+            Address::Unicast(0x01),
+            0x02,
+            13,
+            FramePayload::Ack(outgoing.sequence()),
+        ));
+        fixture.process(&reply_ack).expect("matching ACK");
+        assert_eq!(fixture.imcp.pending_response_count(), 0);
     }
 }
