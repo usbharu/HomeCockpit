@@ -114,7 +114,9 @@ function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
     section.push(`| ${cells.join(' | ')} |`, '');
     if (entry.errors.before || entry.errors.after) {
       section.push('画像を生成できなかった版があります。Actions の実行ログを確認してください。', '');
-    } else if (['before', 'after'].some((side) => entry[side] && !Object.keys(entry.images[side]).length)) {
+    }
+    if (['before', 'after'].some((side) =>
+      entry[side] && !entry.errors[side] && !Object.keys(entry.images[side]).length)) {
       section.push('画像が生成されていません。Actions の実行ログを確認してください。', '');
     }
     if (lines.join('\n').length + section.join('\n').length > 58000) {
