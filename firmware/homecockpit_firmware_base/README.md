@@ -21,10 +21,13 @@ HomeCockpit の各 firmware crate で共通利用するランタイム補助 cra
 - `build_button_control_event`
 - `encode_set_frame`
 - `try_assign_address_from_frame`
+- `try_release_address_from_frame`
 - `apply_master_application_frame`
 - `control_id_from_matrix_position`
 
 表示 Data の適用と `RequestDeviceHello` への応答は、`apply_master_application_frame` が送信元マスター `0x01` のフレームだけに行います。直接接続には送信元を書き換えるハブがないためです。IMCP の Data / Set 配送自体はマスター限定ではありません。
+
+Master から `ReleaseAddress` を受けた場合、`try_release_address_from_frame` が runtime state の address と ControlEvent sequence を破棄します。IMCP の client state 自体は core が `Ready` から `NotReady` へ遷移させます。自動再 Join は行わないため、再参加は device の再起動または transport 再接続で行います。
 
 ## 含めないもの
 

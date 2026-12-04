@@ -129,7 +129,9 @@ mod tests {
 
     #[test]
     fn pending_transport_read_preserves_exact_bytes_until_parsed() {
-        let wire = [0xfe, 0x01, 0x02, 0x00, 0x00, 0x00, 0x03, 0xff];
+        let wire = [
+            0xfe, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xff,
+        ];
         let mut pending = PendingRead::<USB_MAX_PACKET_SIZE>::new();
         assert!(pending.store(&wire));
         assert!(pending.is_pending());

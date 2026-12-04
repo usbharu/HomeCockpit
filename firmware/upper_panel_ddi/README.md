@@ -100,6 +100,10 @@ probe-rs run --chip RP2040 --always-print-stacktrace `
 4. ボタン操作で制御イベントが送信される。
 5. USB CDC または UART 経由の通信が継続する。
 
+Master から `ReleaseAddress` を受けると ACK を返して IMCP address を破棄し、
+`NotReady` に戻ります。この firmware は自動で再 Join しないため、再参加させる場合は
+device を再起動するか、USB CDC / UART の transport を再接続してください。
+
 Manager などのホストから HCP の `RequestDeviceHello` を受信した場合、デバイスは
 現在の IMCP address から `DeviceHello` を再送します。これにより、デバイスが既に
 `Ready` 状態で起動した Manager に接続された場合も再発見できます。

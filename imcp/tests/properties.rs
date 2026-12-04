@@ -33,8 +33,8 @@ fn arb_bytes(max_len: usize) -> impl Strategy<Value = Vec<u8>> {
 fn arb_payload() -> impl Strategy<Value = FramePayload> {
     prop_oneof![
         Just(FramePayload::Ping),
-        Just(FramePayload::Pong),
-        any::<u8>().prop_map(FramePayload::Ack),
+        any::<u32>().prop_map(FramePayload::Pong),
+        any::<u32>().prop_map(FramePayload::Ack),
         any::<u32>().prop_map(FramePayload::Join),
         (any::<u8>(), any::<u32>())
             .prop_map(|(address, id)| FramePayload::SetAddress { address, id }),
@@ -44,12 +44,13 @@ fn arb_payload() -> impl Strategy<Value = FramePayload> {
         arb_bytes(32).prop_map(|bytes| {
             FramePayload::Set(heapless::Vec::from_slice(&bytes).expect("payload fits"))
         }),
+        any::<u8>().prop_map(FramePayload::ReleaseAddress),
     ]
 }
 
 fn arb_frame() -> impl Strategy<Value = Frame> {
-    (arb_address(), any::<u8>(), arb_payload())
-        .prop_map(|(to, from, payload)| Frame::new(to, from, payload))
+    (arb_address(), any::<u8>(), any::<u32>(), arb_payload())
+        .prop_map(|(to, from, sequence, payload)| Frame::with_seq(to, from, sequence, payload))
 }
 
 fn encode_frame(frame: &Frame) -> Vec<u8> {
@@ -130,16 +131,18 @@ proptest! {
     ) {
         let encoded = encode_frame(&frame);
         let mut stream = vec![0x11u8; noise_len];
-        // Header says the payload is 1 byte, but the body ends at the checksum.
-        // The checksum matches, and none of the body bytes are SOF, EOF, or ESC.
-        stream.extend_from_slice(&[SOF, 0x01, 0x02, 0x00, 0x01, 0x00, 0x02, EOF]);
+        // Header says the payload is 1 byte, but the body has an extra byte.
+        // The checksum does not match the logical bytes.
+        stream.extend_from_slice(&[
+            SOF, 0x01, 0x02, 0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, EOF,
+        ]);
         stream.extend_from_slice(&encoded);
 
         let frames = parse_chunks(&stream, &[stream.len()]);
         prop_assert_eq!(
             frames,
             vec![
-                Err(imcp::error::DecodeError::InvalidPayloadLength),
+                Err(imcp::error::DecodeError::InvalidChecksum),
                 Ok(frame),
             ]
         );
@@ -208,7 +211,7 @@ proptest! {
                 let mut set_bytes = master.write_tick().await.unwrap();
                 let extra = extra_retries[index % extra_retries.len()];
                 for _ in 0..extra {
-                    set_bytes = master.write_tick().await.unwrap();
+                    set_bytes = master.retry_tick().unwrap().unwrap();
                 }
                 let set_frame = decode_single_encoded_frame(&set_bytes).unwrap();
                 prop_assert_eq!(assignment(&set_frame), Some((expected_address, id)));
@@ -258,13 +261,14 @@ proptest! {
 
             // The client's own write queue would retry the first Join. Feed the
             // second Join on the wire so only the master's assignment rule is tested.
-            let other_join = encode_frame(&Frame::new(
+            let other_join = encode_frame(&Frame::with_seq(
                 Address::Unicast(0x01),
                 0x00,
+                999,
                 FramePayload::Join(second),
             ));
             prop_assert!(master.read_tick(&other_join).await.unwrap().is_none());
-            let retried = decode_single_encoded_frame(&master.write_tick().await.unwrap()).unwrap();
+            let retried = decode_single_encoded_frame(&master.retry_tick().unwrap().unwrap()).unwrap();
             prop_assert_eq!(assignment(&retried), Some((0x02, first)));
             Ok(())
         })?;
@@ -278,25 +282,25 @@ fn abandon_pending_set_clears_only_an_unacknowledged_set() {
         let mut injector = tx.clone();
         let mut rx_buf = [0u8; 256];
         let mut frame_buf = [0u8; 256];
-        let mut master = Imcp::new_master(rx, tx, &mut rx_buf, &mut frame_buf);
+        let mut client = Imcp::new_client(rx, tx, &mut rx_buf, &mut frame_buf);
 
         injector
             .send(Frame::new(
                 Address::Unicast(0x01),
-                0x22,
+                0x02,
                 FramePayload::Set(heapless::Vec::from_slice(&[0x10, 0x20]).unwrap()),
             ))
             .await
             .unwrap();
-        master.write_tick().await.unwrap();
-        assert!(master.abandon_pending_set());
-        assert!(!master.abandon_pending_set());
+        client.write_tick().await.unwrap();
+        assert!(client.abandon_pending_set());
+        assert!(!client.abandon_pending_set());
 
         injector
-            .send(Frame::new(Address::Broadcast, 0x22, FramePayload::Ping))
+            .send(Frame::new(Address::Broadcast, 0x02, FramePayload::Ping))
             .await
             .unwrap();
-        master.write_tick().await.unwrap();
-        assert!(!master.abandon_pending_set());
+        client.write_tick().await.unwrap();
+        assert!(!client.abandon_pending_set());
     });
 }

@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -60,6 +60,16 @@ const DEFAULT_DEVICE_ENDPOINT_BAUD_RATE: u32 = 115200;
 const DCS_BIOS_AIRCRAFT_NAME_ADDRESS: u16 = 0;
 const DCS_BIOS_AIRCRAFT_NAME_LENGTH: usize = 24;
 const IMCP_MASTER_ADDRESS: u8 = 0x01;
+
+static NEXT_IMCP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+fn next_imcp_sequence() -> u32 {
+    NEXT_IMCP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn new_frame(to: Address, from: u8, payload: FramePayload) -> Frame {
+    Frame::with_seq(to, from, next_imcp_sequence(), payload)
+}
 const IMCP_ROOT_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const IMCP_CHILD_ENUMERATION_TIMEOUT: Duration = Duration::from_millis(600);
 const IMCP_READ_TIMEOUT: Duration = Duration::from_millis(50);
@@ -110,17 +120,22 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn frame_json(frame: &Frame) -> Value {
     let (kind, extra) = match frame.payload() {
         FramePayload::Ping => ("ping", json!({})),
-        FramePayload::Pong => ("pong", json!({})),
-        FramePayload::Ack(address) => ("ack", json!({"address":address})),
+        FramePayload::Pong(ping_seq) => ("pong", json!({"pingSeq":ping_seq})),
+        FramePayload::Ack(acked_seq) => ("ack", json!({"ackedSeq":acked_seq})),
         FramePayload::Join(id) => ("join", json!({"id":id})),
         FramePayload::SetAddress { address, id } => {
             ("setAddress", json!({"address":address,"id":id}))
         }
         FramePayload::Data(data) => ("data", json!({"payloadHex":hex_encode(data.as_slice())})),
         FramePayload::Set(data) => ("set", json!({"payloadHex":hex_encode(data.as_slice())})),
+        FramePayload::ReleaseAddress(address) => ("releaseAddress", json!({"address":address})),
     };
-    let mut result =
-        json!({"to":frame.to_address().as_byte(),"from":frame.from_address(),"kind":kind});
+    let mut result = json!({
+        "to":frame.to_address().as_byte(),
+        "from":frame.from_address(),
+        "seq":frame.sequence(),
+        "kind":kind
+    });
     if let (Some(result), Some(extra)) = (result.as_object_mut(), extra.as_object()) {
         result.extend(extra.clone());
     }
@@ -2978,7 +2993,7 @@ fn probe_endpoint_root_device_on_port(
                             assigned_address = Some(next_address);
                             write_frame(
                                 &mut *port,
-                                &Frame::new(
+                                &new_frame(
                                     Address::Unicast(0x00),
                                     IMCP_MASTER_ADDRESS,
                                     FramePayload::SetAddress {
@@ -2996,10 +3011,10 @@ fn probe_endpoint_root_device_on_port(
                             )? {
                                 write_frame(
                                     &mut *port,
-                                    &Frame::new(
+                                    &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.to_address().as_byte()),
+                                        FramePayload::Ack(frame.sequence()),
                                     ),
                                 )?;
                                 return Ok(EndpointProbe { port, root: probed });
@@ -3065,10 +3080,10 @@ fn enumerate_children_via_hub(
                         )? {
                             write_frame(
                                 port,
-                                &Frame::new(
+                                &new_frame(
                                     Address::Unicast(frame.from_address()),
                                     IMCP_MASTER_ADDRESS,
-                                    FramePayload::Ack(frame.to_address().as_byte()),
+                                    FramePayload::Ack(frame.sequence()),
                                 ),
                             )?;
 
@@ -3448,7 +3463,7 @@ fn device_hello_request_frame() -> Result<Frame, String> {
     }))
     .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
 
-    Ok(Frame::new(
+    Ok(new_frame(
         Address::Broadcast,
         IMCP_MASTER_ADDRESS,
         FramePayload::Set(request),
@@ -3832,7 +3847,7 @@ fn request_child_device_hello(
 
     write_frame(
         port,
-        &Frame::new(
+        &new_frame(
             Address::Unicast(hub_address),
             IMCP_MASTER_ADDRESS,
             FramePayload::Set(request),
@@ -4051,7 +4066,7 @@ fn drain_display_commands(
             .map_err(|error| format!("Failed to encode HCP DisplayData: {error:?}"))?;
         write_frame(
             port,
-            &Frame::new(
+            &new_frame(
                 Address::Unicast(address),
                 IMCP_MASTER_ADDRESS,
                 FramePayload::Data(payload),
@@ -4208,7 +4223,7 @@ fn run_endpoint_listener_session(
                             let address = address_allocator.allocate_for_join(*join_id)?;
                             write_frame(
                                 &mut *port,
-                                &Frame::new(
+                                &new_frame(
                                     Address::Unicast(0x00),
                                     IMCP_MASTER_ADDRESS,
                                     FramePayload::SetAddress {
@@ -4233,10 +4248,10 @@ fn run_endpoint_listener_session(
                             )? {
                                 write_frame(
                                     &mut *port,
-                                    &Frame::new(
+                                    &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.to_address().as_byte()),
+                                        FramePayload::Ack(frame.sequence()),
                                     ),
                                 )?;
 
@@ -4332,10 +4347,10 @@ fn run_endpoint_listener_session(
                             if let AppPacketKind::ControlEvent(control_event) = kind {
                                 write_frame(
                                     &mut *port,
-                                    &Frame::new(
+                                    &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.to_address().as_byte()),
+                                        FramePayload::Ack(frame.sequence()),
                                     ),
                                 )?;
                                 let source_address = frame.from_address();
@@ -5222,7 +5237,7 @@ mod tests {
                     },
                 }))
                 .expect("DeviceHello should encode");
-                let hello_frame = Frame::new(
+                let hello_frame = new_frame(
                     Address::Unicast(IMCP_MASTER_ADDRESS),
                     0x02,
                     FramePayload::Set(hello),

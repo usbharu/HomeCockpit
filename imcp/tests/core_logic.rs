@@ -2,603 +2,417 @@
 
 use futures::executor::block_on;
 use imcp::{
-    Imcp,
+    ClientState, Imcp, MAX_PENDING_RESPONSES, NodeType,
     channel::Sender,
     error::{ImcpError, ProtocolError},
-    frame::{Address, Frame, FramePayload},
-    imcp_test::{decode_single_encoded_frame, memory_channel},
+    frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE, MAX_FRAME_SIZE},
+    imcp_test::{MemoryReceiver, MemorySender, memory_channel},
+    parser::FrameParser,
 };
 
-struct Harness {
-    master: Imcp<'static, 'static, imcp::imcp_test::MemoryReceiver, imcp::imcp_test::MemorySender>,
-    client: Imcp<'static, 'static, imcp::imcp_test::MemoryReceiver, imcp::imcp_test::MemorySender>,
-    master_injector: imcp::imcp_test::MemorySender,
+struct MasterHarness {
+    master: Imcp<'static, 'static, MemoryReceiver, MemorySender>,
+    injector: MemorySender,
 }
 
-fn new_harness() -> Harness {
-    let (master_tx_sender, master_tx_receiver) = memory_channel();
-    let master_injector = master_tx_sender.clone();
-    let (client_tx_sender, client_tx_receiver) = memory_channel();
-    let master_rx_buf = Box::leak(Box::new([0u8; 128]));
-    let master_frame_buf = Box::leak(Box::new([0u8; 128]));
-    let client_rx_buf = Box::leak(Box::new([0u8; 128]));
-    let client_frame_buf = Box::leak(Box::new([0u8; 128]));
+type Client = Imcp<'static, 'static, MemoryReceiver, MemorySender>;
 
+fn new_master() -> MasterHarness {
+    let (sender, receiver) = memory_channel();
+    let injector = sender.clone();
     let master = Imcp::new_master(
-        master_tx_receiver,
-        master_tx_sender,
-        master_rx_buf,
-        master_frame_buf,
+        receiver,
+        sender,
+        Box::leak(Box::new([0u8; 256])),
+        Box::leak(Box::new([0u8; 256])),
     );
+    MasterHarness { master, injector }
+}
+
+fn new_client() -> (Client, MemorySender) {
+    let (sender, receiver) = memory_channel();
+    let injector = sender.clone();
     let client = Imcp::new_client(
-        client_tx_receiver,
-        client_tx_sender,
-        client_rx_buf,
-        client_frame_buf,
+        receiver,
+        sender,
+        Box::leak(Box::new([0u8; 256])),
+        Box::leak(Box::new([0u8; 256])),
     );
-
-    Harness {
-        master,
-        client,
-        master_injector,
-    }
+    (client, injector)
 }
 
-async fn join_client(harness: &mut Harness, id: u32) {
-    harness.client.send_join(id).await.unwrap();
-    let join_bytes = harness.client.write_tick().await.unwrap();
-    harness.master.read_tick(&join_bytes).await.unwrap();
-    let set_address_bytes = harness.master.write_tick().await.unwrap();
-    harness.client.read_tick(&set_address_bytes).await.unwrap();
-    let ack_bytes = harness.client.write_tick().await.unwrap();
-    harness.master.read_tick(&ack_bytes).await.unwrap();
+fn decode_frame(bytes: &[u8]) -> Frame {
+    let mut rx = [0u8; 512];
+    let mut frame_buf = [0u8; MAX_FRAME_SIZE];
+    let mut parser = FrameParser::new(&mut rx, &mut frame_buf);
+    parser.write_data(bytes).unwrap();
+    parser.next_frame().unwrap().unwrap()
+}
+
+fn encode_frame(frame: &Frame) -> Vec<u8> {
+    let mut bytes = [0u8; MAX_ENCODED_FRAME_SIZE];
+    let len = frame.encode(&mut bytes).unwrap();
+    bytes[..len].to_vec()
+}
+
+async fn join(
+    master: &mut Imcp<'static, 'static, MemoryReceiver, MemorySender>,
+    client: &mut Client,
+    id: u32,
+) -> u8 {
+    client.send_join(id).await.unwrap();
+    let join_bytes = client.write_tick().await.unwrap();
+    master.read_tick(&join_bytes).await.unwrap();
+    let set_address_bytes = master.write_tick().await.unwrap();
+    let set_address = decode_frame(&set_address_bytes);
+    let FramePayload::SetAddress { address, .. } = set_address.payload() else {
+        panic!("expected SetAddress");
+    };
+    let assigned = *address;
+    client.read_tick(&set_address_bytes).await.unwrap();
+    let ack_bytes = client.write_tick().await.unwrap();
+    let ack = decode_frame(&ack_bytes);
+    assert_eq!(ack.payload(), &FramePayload::Ack(set_address.sequence()));
+    master.read_tick(&ack_bytes).await.unwrap();
+    assert_eq!(master.pending_response_count(), 0);
+    assigned
 }
 
 #[test]
-fn join_and_set_address_roundtrip_works_on_os() {
+fn join_release_and_reuse_work_end_to_end() {
     block_on(async {
-        let mut harness = new_harness();
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
 
-        harness.client.send_join(0xCAFE_BABE).await.unwrap();
-        let join_bytes = harness.client.write_tick().await.unwrap();
-        let join = decode_single_encoded_frame(&join_bytes).unwrap();
-        assert_eq!(join.payload(), &FramePayload::Join(0xCAFE_BABE));
+        assert_eq!(
+            join(&mut master.master, &mut client, 0x1111_1111).await,
+            0x02
+        );
+        assert!(master.master.master_address_in_use(0x02));
 
-        let master_seen = harness
-            .master
-            .read_tick(&join_bytes)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(master_seen.payload(), &FramePayload::Join(0xCAFE_BABE));
+        master.master.release_address(0x02).await.unwrap();
+        let release_bytes = master.master.write_tick().await.unwrap();
+        let release = decode_frame(&release_bytes);
+        assert_eq!(release.payload(), &FramePayload::ReleaseAddress(0x02));
 
-        let set_address_bytes = harness.master.write_tick().await.unwrap();
-        let set_address = decode_single_encoded_frame(&set_address_bytes).unwrap();
+        client.read_tick(&release_bytes).await.unwrap();
+        assert_eq!(client.address(), 0x00);
         assert!(matches!(
-            set_address.payload(),
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0xCAFE_BABE
-            }
+            client.node_type(),
+            NodeType::Client(ClientState::NotReady)
         ));
+        let ack_bytes = client.write_tick().await.unwrap();
+        let ack = decode_frame(&ack_bytes);
+        assert_eq!(ack.payload(), &FramePayload::Ack(release.sequence()));
+        master.master.read_tick(&ack_bytes).await.unwrap();
+        assert!(!master.master.master_address_in_use(0x02));
 
-        let client_seen = harness
-            .client
-            .read_tick(&set_address_bytes)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            client_seen.payload(),
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0xCAFE_BABE
-            }
-        ));
-
-        let ack_bytes = harness.client.write_tick().await.unwrap();
-        let ack = decode_single_encoded_frame(&ack_bytes).unwrap();
-        assert_eq!(ack.payload(), &FramePayload::Ack(0x00));
-
-        let master_ack = harness.master.read_tick(&ack_bytes).await.unwrap().unwrap();
-        assert_eq!(master_ack.payload(), &FramePayload::Ack(0x00));
+        let (mut next_client, _injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut next_client, 0x2222_2222).await,
+            0x02
+        );
     });
 }
 
 #[test]
-fn rejoin_uses_the_unassigned_source_address_on_os() {
+fn release_without_ack_keeps_the_address_reserved() {
     block_on(async {
-        let mut harness = new_harness();
-        join_client(&mut harness, 0xCAFE_BABE).await;
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut client, 0x1111_1111).await,
+            0x02
+        );
 
-        harness.client.send_join(0xDEAD_BEEF).await.unwrap();
-        let join_bytes = harness.client.write_tick().await.unwrap();
-        let join = decode_single_encoded_frame(&join_bytes).unwrap();
+        master.master.release_address(0x02).await.unwrap();
+        let release = decode_frame(&master.master.write_tick().await.unwrap());
+        assert_eq!(master.master.pending_response_count(), 1);
 
-        assert_eq!(join.to_address(), Address::Unicast(0x01));
-        assert_eq!(join.from_address(), 0x00);
-        assert_eq!(join.payload(), &FramePayload::Join(0xDEAD_BEEF));
+        for _ in 0..2 {
+            let retry = decode_frame(&master.master.retry_tick().unwrap().unwrap());
+            assert_eq!(retry.sequence(), release.sequence());
+        }
+        assert!(master.master.retry_tick().unwrap().is_none());
+        assert_eq!(master.master.pending_response_count(), 0);
+        assert!(master.master.master_address_in_use(0x02));
+
+        let (mut next_client, _injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut next_client, 0x2222_2222).await,
+            0x03
+        );
     });
 }
 
 #[test]
-fn set_frame_gets_ack_on_os() {
+fn master_lru_tracks_multiple_sets_out_of_order() {
     block_on(async {
-        let mut harness = new_harness();
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let address = join(&mut master.master, &mut client, 0x1111_1111).await;
 
-        join_client(&mut harness, 0xDEAD_BEEF).await;
+        for payload in [&[0x10][..], &[0x20][..]] {
+            master
+                .injector
+                .send(Frame::new(
+                    Address::Unicast(address),
+                    0x01,
+                    FramePayload::Set(heapless::Vec::from_slice(payload).unwrap()),
+                ))
+                .await
+                .unwrap();
+        }
+        let first = decode_frame(&master.master.write_tick().await.unwrap());
+        let second = decode_frame(&master.master.write_tick().await.unwrap());
+        assert_eq!(master.master.pending_response_count(), 2);
 
-        harness
-            .master_injector
+        let ack = Frame::with_seq(
+            Address::Unicast(0x01),
+            address,
+            100,
+            FramePayload::Ack(second.sequence()),
+        );
+        let mut raw = [0u8; 64];
+        let len = ack.encode(&mut raw).unwrap();
+        master.master.read_tick(&raw[..len]).await.unwrap();
+        assert_eq!(master.master.pending_response_count(), 1);
+
+        let retry = decode_frame(&master.master.retry_tick().unwrap().unwrap());
+        assert_eq!(retry.sequence(), first.sequence());
+    });
+}
+
+#[test]
+fn lru_evicts_the_oldest_response() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let address = join(&mut master.master, &mut client, 0x1111_1111).await;
+
+        let mut first_sequence = None;
+        for value in 0..=MAX_PENDING_RESPONSES {
+            master
+                .injector
+                .send(Frame::new(
+                    Address::Unicast(address),
+                    0x01,
+                    FramePayload::Set(
+                        heapless::Vec::from_slice(&[u8::try_from(value).unwrap()]).unwrap(),
+                    ),
+                ))
+                .await
+                .unwrap();
+            let sent = decode_frame(&master.master.write_tick().await.unwrap());
+            if first_sequence.is_none() {
+                first_sequence = Some(sent.sequence());
+            }
+        }
+        assert_eq!(
+            master.master.pending_response_count(),
+            MAX_PENDING_RESPONSES
+        );
+
+        let stale_ack = Frame::with_seq(
+            Address::Unicast(0x01),
+            address,
+            200,
+            FramePayload::Ack(first_sequence.unwrap()),
+        );
+        let mut raw = [0u8; 64];
+        let len = stale_ack.encode(&mut raw).unwrap();
+        master.master.read_tick(&raw[..len]).await.unwrap();
+        assert_eq!(
+            master.master.pending_response_count(),
+            MAX_PENDING_RESPONSES
+        );
+    });
+}
+
+#[test]
+fn release_address_rejects_unassigned_and_non_client_addresses() {
+    block_on(async {
+        let mut master = new_master();
+        assert_eq!(
+            master.master.release_address(0x02).await,
+            Err(ImcpError::ProtocolError(ProtocolError::AddressNotAssigned))
+        );
+        assert_eq!(
+            master.master.release_address(0x01).await,
+            Err(ImcpError::ProtocolError(ProtocolError::InvalidAddress(
+                0x01
+            )))
+        );
+    });
+}
+
+#[test]
+fn client_release_acknowledges_and_stops_answering_the_old_address() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut client, 0xAAAA_0001).await,
+            0x02
+        );
+
+        master.master.release_address(0x02).await.unwrap();
+        let release_bytes = master.master.write_tick().await.unwrap();
+        let release = decode_frame(&release_bytes);
+        let seen = client.read_tick(&release_bytes).await.unwrap().unwrap();
+        assert_eq!(seen.payload(), &FramePayload::ReleaseAddress(0x02));
+        let ack_bytes = client.write_tick().await.unwrap();
+        let ack = decode_frame(&ack_bytes);
+        assert_eq!(ack.from_address(), 0x02);
+        assert_eq!(ack.payload(), &FramePayload::Ack(release.sequence()));
+
+        let old_address_ping =
+            Frame::with_seq(Address::Unicast(0x02), 0x01, 999, FramePayload::Ping);
+        let mut raw = [0u8; 64];
+        let len = old_address_ping.encode(&mut raw).unwrap();
+        assert_eq!(client.read_tick(&raw[..len]).await.unwrap(), None);
+
+        assert_eq!(client.read_tick(&release_bytes).await.unwrap(), None);
+        assert_eq!(client.pending_response_count(), 0);
+    });
+}
+
+#[test]
+fn wrong_ack_sender_is_rejected_but_unknown_ack_is_ignored() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let address = join(&mut master.master, &mut client, 0x1111_1111).await;
+
+        master
+            .injector
             .send(Frame::new(
-                Address::Unicast(0x02),
+                Address::Unicast(address),
                 0x01,
-                FramePayload::Set(heapless::Vec::from_slice(&[0x10, 0x20]).unwrap()),
+                FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
             ))
             .await
             .unwrap();
+        let set = decode_frame(&master.master.write_tick().await.unwrap());
 
-        let set_bytes = harness.master.write_tick().await.unwrap();
-        let seen = harness.client.read_tick(&set_bytes).await.unwrap().unwrap();
-        assert_eq!(
-            seen.payload(),
-            &FramePayload::Set(heapless::Vec::from_slice(&[0x10, 0x20]).unwrap())
+        let wrong = Frame::with_seq(
+            Address::Unicast(0x01),
+            0x77,
+            300,
+            FramePayload::Ack(set.sequence()),
         );
+        let mut raw = [0u8; 64];
+        let len = wrong.encode(&mut raw).unwrap();
+        assert_eq!(
+            master.master.read_tick(&raw[..len]).await,
+            Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck))
+        );
+        assert_eq!(master.master.pending_response_count(), 1);
 
-        let ack_bytes = harness.client.write_tick().await.unwrap();
-        let ack = decode_single_encoded_frame(&ack_bytes).unwrap();
-        assert_eq!(ack.payload(), &FramePayload::Ack(0x02));
+        let unknown = Frame::with_seq(
+            Address::Unicast(0x01),
+            address,
+            301,
+            FramePayload::Ack(0xDEAD_BEEF),
+        );
+        let len = unknown.encode(&mut raw).unwrap();
+        assert!(
+            master
+                .master
+                .read_tick(&raw[..len])
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(master.master.pending_response_count(), 1);
     });
 }
 
 #[test]
-fn ping_gets_pong_on_os() {
+fn ping_pong_carries_the_ping_sequence() {
     block_on(async {
-        let mut harness = new_harness();
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        join(&mut master.master, &mut client, 0x1111_1111).await;
 
-        join_client(&mut harness, 0xFACE_CAFE).await;
-
-        harness
-            .master_injector
+        master
+            .injector
             .send(Frame::new(Address::Unicast(0x02), 0x01, FramePayload::Ping))
             .await
             .unwrap();
-
-        let ping_bytes = harness.master.write_tick().await.unwrap();
-        let seen = harness
-            .client
-            .read_tick(&ping_bytes)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(seen.payload(), &FramePayload::Ping);
-
-        let pong_bytes = harness.client.write_tick().await.unwrap();
-        let pong = decode_single_encoded_frame(&pong_bytes).unwrap();
-        assert_eq!(pong.payload(), &FramePayload::Pong);
-        assert_eq!(pong.from_address(), 0x02);
-        assert_eq!(pong.to_address(), Address::Unicast(0x01));
+        let ping_bytes = master.master.write_tick().await.unwrap();
+        let ping = decode_frame(&ping_bytes);
+        client.read_tick(&ping_bytes).await.unwrap();
+        let pong_bytes = client.write_tick().await.unwrap();
+        let pong = decode_frame(&pong_bytes);
+        assert_eq!(pong.payload(), &FramePayload::Pong(ping.sequence()));
+        master.master.read_tick(&pong_bytes).await.unwrap();
+        assert_eq!(master.master.pending_response_count(), 0);
     });
 }
 
 #[test]
-fn unrelated_unicast_is_ignored_on_os() {
+fn client_acknowledges_a_broadcast_set() {
     block_on(async {
-        let mut harness = new_harness();
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let address = join(&mut master.master, &mut client, 0x1111_1111).await;
 
-        let frame = Frame::new(Address::Unicast(0x77), 0x01, FramePayload::Ping);
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
-
-        let seen = harness.client.read_tick(&raw[..len]).await.unwrap();
-
-        assert!(seen.is_none());
-    });
-}
-
-#[test]
-fn duplicate_set_address_is_reacked_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        join_client(&mut harness, 0x1234_ABCD).await;
-
-        let duplicate_set_address = Frame::new(
-            // Master は割り当て前アドレス宛てに同じフレームを再送する。
-            Address::Unicast(0x00),
-            0x01,
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0x1234_ABCD,
-            },
-        );
-        let mut raw = [0u8; 32];
-        let len = duplicate_set_address.encode(&mut raw).unwrap();
-
-        let seen = harness.client.read_tick(&raw[..len]).await.unwrap();
-        assert!(seen.is_none());
-
-        let ack_bytes = harness.client.write_tick().await.unwrap();
-        let ack = decode_single_encoded_frame(&ack_bytes).unwrap();
-        assert_eq!(ack.payload(), &FramePayload::Ack(0x00));
-        assert_eq!(ack.from_address(), 0x02);
-        assert_eq!(ack.to_address(), Address::Unicast(0x01));
-    });
-}
-
-#[test]
-fn duplicate_set_address_ack_is_ignored_by_master_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-        join_client(&mut harness, 0x1234_ABCD).await;
-
-        let duplicate_set_address = Frame::new(
-            Address::Unicast(0x00),
-            0x01,
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0x1234_ABCD,
-            },
-        );
-        let mut raw = [0u8; 32];
-        let len = duplicate_set_address.encode(&mut raw).unwrap();
-
-        harness.client.read_tick(&raw[..len]).await.unwrap();
-        let ack_bytes = harness.client.write_tick().await.unwrap();
-
-        let master_seen = harness.master.read_tick(&ack_bytes).await.unwrap();
-        assert!(matches!(
-            master_seen,
-            Some(ref frame) if frame.payload() == &FramePayload::Ack(0x00)
-        ));
-    });
-}
-
-#[test]
-fn different_join_is_ignored_while_assignment_is_pending_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        harness.client.send_join(0xAAAA_0001).await.unwrap();
-        let first_join_bytes = harness.client.write_tick().await.unwrap();
-        let first_seen = harness.master.read_tick(&first_join_bytes).await.unwrap();
-        assert!(matches!(
-            first_seen.unwrap().payload(),
-            FramePayload::Join(0xAAAA_0001)
-        ));
-
-        let mut other_client = new_harness().client;
-        other_client.send_join(0xBBBB_0002).await.unwrap();
-        let second_join_bytes = other_client.write_tick().await.unwrap();
-
-        let second_seen = harness.master.read_tick(&second_join_bytes).await.unwrap();
-        assert!(second_seen.is_none());
-
-        let set_address_bytes = harness.master.write_tick().await.unwrap();
-        let set_address = decode_single_encoded_frame(&set_address_bytes).unwrap();
-        assert!(matches!(
-            set_address.payload(),
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0xAAAA_0001,
-            }
-        ));
-    });
-}
-
-#[test]
-fn late_ack_from_abandoned_address_does_not_complete_next_assignment_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        // The first station joins, but no ACK ever arrives.
-        harness.client.send_join(0x1111_1111).await.unwrap();
-        let join_bytes = harness.client.write_tick().await.unwrap();
-        harness.master.read_tick(&join_bytes).await.unwrap();
-
-        // Transmit the initial SetAddress and every retry.
-        for _ in 0..3 {
-            let set_bytes = harness.master.write_tick().await.unwrap();
-            let set = decode_single_encoded_frame(&set_bytes).unwrap();
-            assert_eq!(
-                set.payload(),
-                &FramePayload::SetAddress {
-                    address: 0x02,
-                    id: 0x1111_1111,
-                }
-            );
-        }
-
-        // The next write_tick sees the exhausted retry count, discards the
-        // assignment, and proceeds to the next queued frame.
-        harness
-            .master_injector
-            .send(Frame::new(Address::Broadcast, 0x01, FramePayload::Ping))
-            .await
-            .unwrap();
-        let fallback_bytes = harness.master.write_tick().await.unwrap();
-        assert_eq!(
-            decode_single_encoded_frame(&fallback_bytes)
-                .unwrap()
-                .payload(),
-            &FramePayload::Ping
-        );
-
-        // A new station must not receive the abandoned address 0x02.
-        let mut second_client = new_harness().client;
-        second_client.send_join(0x2222_2222).await.unwrap();
-        let second_join_bytes = second_client.write_tick().await.unwrap();
-        harness.master.read_tick(&second_join_bytes).await.unwrap();
-        let set_bytes = harness.master.write_tick().await.unwrap();
-        let set = decode_single_encoded_frame(&set_bytes).unwrap();
-        assert_eq!(
-            set.payload(),
-            &FramePayload::SetAddress {
-                address: 0x03,
-                id: 0x2222_2222,
-            }
-        );
-
-        // A late ACK from the station that adopted the abandoned SetAddress
-        // must not complete the new assignment.
-        let stale_ack = Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Ack(0x00));
-        let mut raw = [0u8; 32];
-        let len = stale_ack.encode(&mut raw).unwrap();
-        assert_eq!(
-            harness.master.read_tick(&raw[..len]).await,
-            Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck))
-        );
-
-        // The new assignment is still pending, so its retry continues.
-        let retried_bytes = harness.master.write_tick().await.unwrap();
-        let retried = decode_single_encoded_frame(&retried_bytes).unwrap();
-        assert_eq!(
-            retried.payload(),
-            &FramePayload::SetAddress {
-                address: 0x03,
-                id: 0x2222_2222,
-            }
-        );
-
-        // The station at 0x03 completes the assignment.
-        let ack = Frame::new(Address::Unicast(0x01), 0x03, FramePayload::Ack(0x00));
-        let mut raw = [0u8; 32];
-        let len = ack.encode(&mut raw).unwrap();
-        let seen = harness
-            .master
-            .read_tick(&raw[..len])
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(seen.payload(), &FramePayload::Ack(0x00));
-
-        // A successful assignment still advances the pool for the next join.
-        let mut third_client = new_harness().client;
-        third_client.send_join(0x3333_3333).await.unwrap();
-        let third_join_bytes = third_client.write_tick().await.unwrap();
-        harness.master.read_tick(&third_join_bytes).await.unwrap();
-        let next_set_bytes = harness.master.write_tick().await.unwrap();
-        let next_set = decode_single_encoded_frame(&next_set_bytes).unwrap();
-        assert_eq!(
-            next_set.payload(),
-            &FramePayload::SetAddress {
-                address: 0x04,
-                id: 0x3333_3333,
-            }
-        );
-    });
-}
-
-#[test]
-fn late_ack_without_pending_assignment_is_ignored_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        // Exhaust the assignment to 0x02 without ever delivering an ACK.
-        harness.client.send_join(0x1111_1111).await.unwrap();
-        let join_bytes = harness.client.write_tick().await.unwrap();
-        harness.master.read_tick(&join_bytes).await.unwrap();
-        for _ in 0..3 {
-            harness.master.write_tick().await.unwrap();
-        }
-
-        // A fallback frame makes the next write_tick observe the exhausted
-        // retry count and discard the assignment.
-        harness
-            .master_injector
-            .send(Frame::new(Address::Broadcast, 0x01, FramePayload::Ping))
-            .await
-            .unwrap();
-        harness.master.write_tick().await.unwrap();
-
-        // With no SetAddress pending, the late ACK is a duplicate and must not
-        // fail the master or advance the pool a second time.
-        let stale_ack = Frame::new(Address::Unicast(0x01), 0x02, FramePayload::Ack(0x00));
-        let mut raw = [0u8; 32];
-        let len = stale_ack.encode(&mut raw).unwrap();
-        let ignored = harness.master.read_tick(&raw[..len]).await.unwrap();
-        assert!(matches!(
-            ignored,
-            Some(ref frame) if frame.payload() == &FramePayload::Ack(0x00)
-        ));
-
-        // The next join still receives the address after the retired 0x02.
-        let mut second_client = new_harness().client;
-        second_client.send_join(0x2222_2222).await.unwrap();
-        let second_join_bytes = second_client.write_tick().await.unwrap();
-        harness.master.read_tick(&second_join_bytes).await.unwrap();
-        let set_bytes = harness.master.write_tick().await.unwrap();
-        let set = decode_single_encoded_frame(&set_bytes).unwrap();
-        assert_eq!(
-            set.payload(),
-            &FramePayload::SetAddress {
-                address: 0x03,
-                id: 0x2222_2222,
-            }
-        );
-    });
-}
-
-#[test]
-fn broadcast_ping_is_ponged_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        let frame = Frame::new(Address::Broadcast, 0x44, FramePayload::Ping);
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
-
-        let seen = harness.client.read_tick(&raw[..len]).await.unwrap();
-        assert!(matches!(seen, Some(ref frame) if frame.payload() == &FramePayload::Ping));
-
-        let pong_bytes = harness.client.write_tick().await.unwrap();
-        let pong = decode_single_encoded_frame(&pong_bytes).unwrap();
-        assert_eq!(pong.payload(), &FramePayload::Pong);
-        assert_eq!(pong.from_address(), 0x00);
-        assert_eq!(pong.to_address(), Address::Unicast(0x44));
-    });
-}
-
-#[test]
-fn broadcast_set_is_acknowledged_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-        join_client(&mut harness, 0x1111_2222).await;
-
-        let frame = Frame::new(
+        let broadcast = Frame::with_seq(
             Address::Broadcast,
             0x01,
-            FramePayload::Set(heapless::Vec::from_slice(&[0xAA, 0xBB]).unwrap()),
+            77,
+            FramePayload::Set(heapless::Vec::from_slice(&[0xAA]).unwrap()),
         );
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
+        let seen = client
+            .read_tick(&encode_frame(&broadcast))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen.payload(), broadcast.payload());
 
-        let seen = harness.client.read_tick(&raw[..len]).await.unwrap();
-        assert!(matches!(
-            seen,
-            Some(ref frame) if frame.payload()
-                == &FramePayload::Set(heapless::Vec::from_slice(&[0xAA, 0xBB]).unwrap())
-        ));
-
-        let ack_bytes = harness.client.write_tick().await.unwrap();
-        let ack = decode_single_encoded_frame(&ack_bytes).unwrap();
-        assert_eq!(ack.payload(), &FramePayload::Ack(0xFF));
-
-        let master_seen = harness.master.read_tick(&ack_bytes).await.unwrap().unwrap();
-        assert_eq!(master_seen.payload(), &FramePayload::Ack(0xFF));
+        let ack = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(ack.from_address(), address);
+        assert_eq!(ack.payload(), &FramePayload::Ack(77));
     });
 }
 
 #[test]
-fn client_rejects_set_address_when_not_ready_on_os() {
+fn client_pongs_a_broadcast_ping_with_the_ping_sequence() {
     block_on(async {
-        let mut harness = new_harness();
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let address = join(&mut master.master, &mut client, 0x2222_2222).await;
 
-        let frame = Frame::new(
-            Address::Unicast(0x00),
-            0x01,
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0x1111_2222,
-            },
-        );
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
+        let ping = Frame::with_seq(Address::Broadcast, 0x01, 78, FramePayload::Ping);
+        client.read_tick(&encode_frame(&ping)).await.unwrap();
 
-        let result = harness.client.read_tick(&raw[..len]).await;
+        let pong = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(pong.to_address(), Address::Unicast(0x01));
+        assert_eq!(pong.from_address(), address);
+        assert_eq!(pong.payload(), &FramePayload::Pong(78));
+    });
+}
 
+#[test]
+fn address_pool_exhausts_after_all_client_addresses() {
+    block_on(async {
+        let mut master = new_master();
+        let mut clients = Vec::new();
+        for index in 0..253u32 {
+            let (mut client, _injector) = new_client();
+            let assigned = join(&mut master.master, &mut client, 0x1000 + index).await;
+            clients.push((client, assigned));
+        }
+        let (mut overflow, _injector) = new_client();
+        overflow.send_join(0xFFFF_FFFF).await.unwrap();
+        let join_bytes = overflow.write_tick().await.unwrap();
         assert_eq!(
-            result,
-            Err(ImcpError::ProtocolError(ProtocolError::NodeNotReady))
-        );
-    });
-}
-
-#[test]
-fn master_rejects_set_address_frame_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        let frame = Frame::new(
-            Address::Unicast(0x01),
-            0x02,
-            FramePayload::SetAddress {
-                address: 0x02,
-                id: 0x1111_2222,
-            },
-        );
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
-
-        let result = harness.master.read_tick(&raw[..len]).await;
-
-        assert_eq!(
-            result,
-            Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
-                imcp::frame::FrameType::SetAddress
-            )))
-        );
-    });
-}
-
-#[test]
-fn client_rejects_join_frame_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        let frame = Frame::new(
-            Address::Unicast(0x00),
-            0x01,
-            FramePayload::Join(0x1111_2222),
-        );
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
-
-        let result = harness.client.read_tick(&raw[..len]).await;
-
-        assert_eq!(
-            result,
-            Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
-                imcp::frame::FrameType::Join
-            )))
-        );
-    });
-}
-
-#[test]
-fn master_returns_duplicate_join_while_assignment_is_pending_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        harness.client.send_join(0xAAAA_0001).await.unwrap();
-        let join_bytes = harness.client.write_tick().await.unwrap();
-
-        let first = harness.master.read_tick(&join_bytes).await.unwrap();
-        assert!(
-            matches!(first, Some(ref frame) if frame.payload() == &FramePayload::Join(0xAAAA_0001))
-        );
-
-        let second = harness.master.read_tick(&join_bytes).await.unwrap();
-        assert!(
-            matches!(second, Some(ref frame) if frame.payload() == &FramePayload::Join(0xAAAA_0001))
-        );
-    });
-}
-
-#[test]
-fn unexpected_ack_without_pending_is_rejected_on_os() {
-    block_on(async {
-        let mut harness = new_harness();
-
-        let frame = Frame::new(Address::Unicast(0x00), 0x03, FramePayload::Ack(0x03));
-        let mut raw = [0u8; 32];
-        let len = frame.encode(&mut raw).unwrap();
-
-        let result = harness.client.read_tick(&raw[..len]).await;
-
-        assert_eq!(
-            result,
-            Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck))
+            master.master.read_tick(&join_bytes).await,
+            Err(ImcpError::ProtocolError(
+                ProtocolError::AddressPoolExhausted
+            ))
         );
     });
 }

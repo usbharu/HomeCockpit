@@ -249,7 +249,7 @@ impl McpHandler {
                 } else {
                     FramePayload::Set(payload)
                 };
-                let frame = Frame::new(
+                let frame = crate::new_frame(
                     Address::Unicast(address),
                     IMCP_MASTER_ADDRESS,
                     frame_payload,
@@ -428,16 +428,18 @@ fn encode_hcp(kind: &str, packet: Value) -> Result<Vec<u8>, String> {
 fn parse_frame(args: &Value) -> Result<Frame, String> {
     let to: u8 = field(args, "to")?;
     let from: u8 = field(args, "from")?;
+    let seq: u32 = field(args, "seq")?;
     let kind: String = field(args, "kind")?;
     let payload = match kind.as_str() {
         "ping" => FramePayload::Ping,
-        "pong" => FramePayload::Pong,
-        "ack" => FramePayload::Ack(field(args, "address")?),
+        "pong" => FramePayload::Pong(field(args, "pingSeq")?),
+        "ack" => FramePayload::Ack(field(args, "ackedSeq")?),
         "join" => FramePayload::Join(field(args, "id")?),
         "setAddress" => FramePayload::SetAddress {
             address: field(args, "address")?,
             id: field(args, "id")?,
         },
+        "releaseAddress" => FramePayload::ReleaseAddress(field(args, "address")?),
         "data" | "set" => {
             let data = hex_decode(&field::<String>(args, "payloadHex")?)?;
             let data =
@@ -448,9 +450,14 @@ fn parse_frame(args: &Value) -> Result<Frame, String> {
                 FramePayload::Set(data)
             }
         }
-        _ => return Err("kind must be ping, pong, ack, join, setAddress, data, or set".into()),
+        _ => {
+            return Err(
+                "kind must be ping, pong, ack, join, setAddress, releaseAddress, data, or set"
+                    .into(),
+            );
+        }
     };
-    Ok(Frame::new(Address::from_byte(to), from, payload))
+    Ok(Frame::with_seq(Address::from_byte(to), from, seq, payload))
 }
 
 fn encode_frame_hex(frame: &Frame) -> Result<String, String> {
@@ -645,12 +652,12 @@ fn tool_catalog() -> Vec<Tool> {
         json!({"deviceId":text,"kind":{"type":"string","enum":["data","set"]},"packet":object}),
         &["deviceId", "kind", "packet"]
     );
-    let frame_fields = json!({"to":byte,"from":byte,"kind":{"type":"string","enum":["ping","pong","ack","join","setAddress","data","set"]},"address":byte,"id":{"type":"integer","minimum":0,"maximum":4294967295u64},"payloadHex":hex});
+    let frame_fields = json!({"to":byte,"from":byte,"seq":{"type":"integer","minimum":0,"maximum":4294967295u64},"kind":{"type":"string","enum":["ping","pong","ack","join","setAddress","releaseAddress","data","set"]},"address":byte,"id":{"type":"integer","minimum":0,"maximum":4294967295u64},"ackedSeq":{"type":"integer","minimum":0,"maximum":4294967295u64},"pingSeq":{"type":"integer","minimum":0,"maximum":4294967295u64},"payloadHex":hex});
     add!(
         "imcp_encode",
         "Validate and encode one IMCP frame as stuffed wire hex without sending",
         frame_fields.clone(),
-        &["to", "from", "kind"]
+        &["to", "from", "seq", "kind"]
     );
     add!(
         "imcp_decode",
@@ -661,7 +668,7 @@ fn tool_catalog() -> Vec<Tool> {
     add!(
         "imcp_send",
         "Send IMCP frame on a saved serial endpoint; ok means bytes written only—not IMCP ACK; fails if endpoint listener is not active",
-        json!({"endpointId":text,"frame":{"type":"object","properties":frame_fields,"required":["to","from","kind"]}}),
+        json!({"endpointId":text,"frame":{"type":"object","properties":frame_fields,"required":["to","from","seq","kind"]}}),
         &["endpointId", "frame"]
     );
     let mut endpoint_trace_fields = trace_fields.as_object().cloned().unwrap_or_default();
@@ -924,7 +931,7 @@ mod tests {
                 response.contains("deviceEndpoints") && response.contains("dcsbiosConfig"),
                 "{response}"
             );
-            let encode_call = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"imcp_encode","arguments":{"to":255,"from":1,"kind":"ping"}}}"#;
+            let encode_call = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"imcp_encode","arguments":{"to":255,"from":1,"seq":7,"kind":"ping"}}}"#;
             let response = tokio::task::spawn_blocking({
                 let host = host.clone();
                 let origin = origin.clone();
@@ -1079,7 +1086,8 @@ mod tests {
     #[test]
     fn imcp_wire_round_trip_and_payload_limit() {
         let frame =
-            parse_frame(&json!({"to":255,"from":1,"kind":"data","payloadHex":"FDFEFF"})).unwrap();
+            parse_frame(&json!({"to":255,"from":1,"seq":7,"kind":"data","payloadHex":"FDFEFF"}))
+                .unwrap();
         let encoded = hex_decode(&encode_frame_hex(&frame).unwrap()).unwrap();
         let mut rx = [0u8; 512];
         let mut decoded = [0u8; 256];
@@ -1088,12 +1096,12 @@ mod tests {
         let decoded = parser.next_frame().unwrap().unwrap();
         assert_eq!(
             frame_json(&decoded),
-            json!({"to":255,"from":1,"kind":"data","payloadHex":"FDFEFF"})
+            json!({"to":255,"from":1,"seq":7,"kind":"data","payloadHex":"FDFEFF"})
         );
-        assert!(
-            parse_frame(&json!({"to":2,"from":1,"kind":"set","payloadHex":"AA".repeat(129)}))
-                .is_err()
-        );
+        assert!(parse_frame(
+            &json!({"to":2,"from":1,"seq":8,"kind":"set","payloadHex":"AA".repeat(129)})
+        )
+        .is_err());
         assert!(hex_decode("FFあ").is_err());
     }
 

@@ -46,6 +46,13 @@ impl DeviceRuntimeState {
         self.last_display_seq = None;
     }
 
+    pub fn release_address(&mut self) -> Option<u8> {
+        let address = self.address.take()?;
+        self.next_control_seq = 0;
+        self.last_display_seq = None;
+        Some(address)
+    }
+
     pub fn take_next_control_seq(&mut self) -> Result<u16, FirmwareBaseError> {
         if self.address.is_none() {
             return Err(FirmwareBaseError::DeviceAddressUnassigned);
@@ -99,6 +106,18 @@ pub fn try_assign_address_from_frame(state: &mut DeviceRuntimeState, frame: &Fra
         FramePayload::SetAddress { address, .. } => {
             state.assign_address(*address);
             Some(*address)
+        }
+        _ => None,
+    }
+}
+
+pub fn try_release_address_from_frame(state: &mut DeviceRuntimeState, frame: &Frame) -> Option<u8> {
+    if frame.from_address() != IMCP_MASTER_ADDRESS {
+        return None;
+    }
+    match frame.payload() {
+        FramePayload::ReleaseAddress(address) if state.address() == Some(*address) => {
+            state.release_address()
         }
         _ => None,
     }
@@ -212,6 +231,38 @@ mod tests {
         state.assign_address(0x21);
         assert_eq!(state.address(), Some(0x21));
         assert_eq!(state.take_next_control_seq().unwrap(), 0);
+    }
+
+    #[test]
+    fn release_address_clears_the_runtime_address_and_sequences() {
+        let mut state = DeviceRuntimeState::new();
+        state.assign_address(0x22);
+        assert_eq!(state.take_next_control_seq().unwrap(), 0);
+
+        let release = Frame::new(
+            Address::Unicast(0x22),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        let wrong_address = Frame::new(
+            Address::Unicast(0x22),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x23),
+        );
+        assert_eq!(
+            try_release_address_from_frame(&mut state, &wrong_address),
+            None
+        );
+        assert_eq!(state.address(), Some(0x22));
+        assert_eq!(state.take_next_control_seq().unwrap(), 1);
+
+        assert_eq!(
+            try_release_address_from_frame(&mut state, &release),
+            Some(0x22)
+        );
+        assert_eq!(state.address(), None);
+        assert!(state.take_next_control_seq().is_err());
+        assert_eq!(try_release_address_from_frame(&mut state, &release), None);
     }
 
     #[test]

@@ -212,6 +212,9 @@ fn print_notices(notices: Vec<DeviceNotice>) {
             DeviceNotice::AddressAssigned(address) => {
                 println!("IMCP address assigned: 0x{address:02X}");
             }
+            DeviceNotice::AddressReleased(address) => {
+                println!("IMCP address released: 0x{address:02X}");
+            }
             DeviceNotice::DisplayData { data, accepted } => {
                 println!(
                     "DisplayData seq={} target={:?} payload={:?} {}",
