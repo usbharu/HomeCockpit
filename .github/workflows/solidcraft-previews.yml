@@ -1,0 +1,85 @@
+name: SolidCraft previews
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+    paths:
+      - '*.solidcraft'
+      - '**/*.solidcraft'
+      - '*.sc'
+      - '**/*.sc'
+      - '.github/workflows/solidcraft-previews.yml'
+      - '.github/workflows/solidcraft-preview-comment.yml'
+      - '.github/scripts/render-solidcraft-previews.py'
+      - '.github/scripts/comment-solidcraft-previews.cjs'
+      - '.github/scripts/tests/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solidcraft-previews-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  SOLIDCRAFT_VERSION: '0.54.1'
+  SOLIDCRAFT_SHA256: '1307018e1ff9d4b783f4e2b6bb3535dc55bc2e67484cfca24a7a05d1e07b77d2'
+
+jobs:
+  render:
+    name: Render changed SolidCraft designs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test preview detection and comments
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts/tests -p 'test_*.py'
+          node --test .github/scripts/tests/*.test.cjs
+      - name: Detect designs
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OUTPUT_DIR: ${{ runner.temp }}/solidcraft-previews
+        run: |
+          python3 .github/scripts/render-solidcraft-previews.py \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --output "$OUTPUT_DIR" --plan-only
+          python3 -c 'import json, os; print("count=" + str(len(json.load(open(os.environ["OUTPUT_DIR"] + "/manifest.json"))["entries"])))' >> "$GITHUB_OUTPUT"
+      - name: Install software Vulkan driver
+        if: steps.plan.outputs.count != '0'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y mesa-vulkan-drivers libvulkan1
+      - name: Install solidcraft-cli
+        if: steps.plan.outputs.count != '0'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/solidcraft-cli.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "$archive" \
+            "https://github.com/tangency-labs/solidcraft/releases/download/v${SOLIDCRAFT_VERSION}/solidcraft-cli-${SOLIDCRAFT_VERSION}-linux-x86_64.tar.gz"
+          echo "${SOLIDCRAFT_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/solidcraft-cli" "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/solidcraft-cli"
+          binary="$(find "$RUNNER_TEMP/solidcraft-cli" -type f -name solidcraft-cli -print -quit)"
+          test -n "$binary"
+          install -m 0755 "$binary" "$RUNNER_TEMP/bin/solidcraft-cli"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Render before and after images
+        if: steps.plan.outputs.count != '0'
+        env:
+          SOLIDCRAFT_GPU: auto
+          OUTPUT_DIR: ${{ runner.temp }}/solidcraft-previews
+        run: |
+          python3 .github/scripts/render-solidcraft-previews.py --output "$OUTPUT_DIR"
+      - name: Upload previews
+        if: always() && steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: solidcraft-previews
+          path: ${{ runner.temp }}/solidcraft-previews
+          if-no-files-found: error
