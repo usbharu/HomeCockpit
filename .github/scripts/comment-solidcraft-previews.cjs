@@ -87,6 +87,11 @@ function imageNames(manifest) {
     Object.values(entry.images).flatMap((views) => Object.values(views))))].sort();
 }
 
+function codeSpan(text) {
+  // A code span is literal Markdown: only its delimiters and line breaks need removing.
+  return `\`${String(text).replace(/[`\r\n]/g, ' ').slice(0, 200)}\``;
+}
+
 function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
   const lines = [
     MARKER, '## SolidCraft 変更プレビュー', '',
@@ -109,6 +114,8 @@ function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
     section.push(`| ${cells.join(' | ')} |`, '');
     if (entry.errors.before || entry.errors.after) {
       section.push('画像を生成できなかった版があります。Actions の実行ログを確認してください。', '');
+    } else if (['before', 'after'].some((side) => entry[side] && !Object.keys(entry.images[side]).length)) {
+      section.push('画像が生成されていません。Actions の実行ログを確認してください。', '');
     }
     if (lines.join('\n').length + section.join('\n').length > 58000) {
       lines.push('残りの画像はダウンロードした artifact で確認してください。');
@@ -117,12 +124,12 @@ function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
     lines.push(...section);
   }
   if (manifest.skipped.length) {
-    const shown = manifest.skipped.slice(0, 10).map((source) => `\`${escape(source)}\``).join(', ');
+    const shown = manifest.skipped.slice(0, 10).map(codeSpan).join(', ');
     const more = manifest.skipped.length > 10 ? ` ほか${manifest.skipped.length - 10}件` : '';
-    lines.push(
-      `一度にプレビューできる数を超えたため、次のファイルはレンダリングしていません: ${shown}${more}`,
-      '',
-    );
+    const note = `一度にプレビューできる数を超えたため、次のファイルはレンダリングしていません: ${shown}${more}`;
+    // The entries above stop at 58,000; keep the skipped note inside GitHub's 65,536 limit too.
+    if (lines.join('\n').length + note.length + 200 < 60000) lines.push(note, '');
+    else lines.push('一度にプレビューできる数を超えたため、残りのファイルは artifact で確認してください。', '');
   }
   if (manifest.entries.some((entry) => [entry.renderer?.before, entry.renderer?.after].includes('cpu'))) {
     lines.push('GPUが使えなかったため、一部の画像はCPUラスタライザで描画しています。', '');
@@ -191,7 +198,8 @@ module.exports = async function publish({ github, context, core, directory }) {
   const body = buildBody(manifest, `${rootUrl}/raw/${imageCommit}`, runUrl,
     `${runUrl}/artifacts/${artifact.id}`, run.run_number);
   const latest = await github.rest.pulls.get({ ...repo, pull_number: pr.number });
-  if (latest.data.state !== 'open' || latest.data.head.sha !== run.head_sha) {
+  if (latest.data.state !== 'open' || latest.data.base.ref !== 'master'
+      || latest.data.head.sha !== run.head_sha) {
     core.info('Skipping a PR that changed while its images were being uploaded');
     return;
   }

@@ -41,16 +41,27 @@ test('before and after, deletion, missing images and failed renders are explicit
   assert.match(publish.buildBody(data, '', '', '', 1), /画像生成に失敗/);
 });
 
-test('cpu fallback, skipped files and paths are reported and escaped', () => {
+test('cpu fallback, skipped files and paths are reported literally', () => {
   const data = manifest();
   data.entries[0].renderer.after = 'cpu';
-  data.skipped = ['mechanical/other.solidcraft'];
+  data.skipped = ['mechanical/under_score.solidcraft'];
   let body = publish.buildBody(data, '', '', '', 1);
   assert.match(body, /CPUラスタライザ/);
-  assert.match(body, /mechanical\/other\.solidcraft/);
+  const note = body.split('\n').find((line) => line.includes('レンダリングしていません'));
+  assert.match(note, /`mechanical\/under_score\.solidcraft`/);
+  assert.doesNotMatch(note, /&#95;/);
   data.entries[0].source = '<img>|`\n';
   body = publish.buildBody(data, '', '', '', 1);
   assert.doesNotMatch(body, /<img>/);
+});
+
+test('a long skipped list cannot push the comment past the GitHub limit', () => {
+  const data = manifest();
+  data.skipped = Array.from({ length: 12 }, (_, index) => `mechanical/${'a_'.repeat(600)}${index}.sc`);
+  const body = publish.buildBody(data, 'https://images', 'https://run', 'https://artifact', 1);
+  assert.ok(body.length < 60000);
+  assert.match(body, /ほか2件/);
+  assert.ok(body.split('\n').find((line) => line.includes('レンダリングしていません')).length < 5000);
 });
 
 test('large comments stay within GitHub limits', () => {
@@ -63,7 +74,7 @@ test('large comments stay within GitHub limits', () => {
 
 async function withMock(data, {
   comments = [], currentHead = data.head, headAfterUpload = currentHead,
-  branchExists = false, runOverrides = {}, prOverrides = {},
+  baseAfterUpload = 'master', branchExists = false, runOverrides = {}, prOverrides = {},
   artifacts = [{ name: 'solidcraft-previews', id: 3 }],
   imageContent = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=', 'base64'),
   prepareDirectory, expectedError,
@@ -79,7 +90,7 @@ async function withMock(data, {
       calls.push({ name: 'pulls.get', args });
       pullReads += 1;
       return { data: {
-        number: 152, state: 'open', base: { sha: data.base, ref: 'master' },
+        number: 152, state: 'open', base: { sha: data.base, ref: pullReads === 1 ? 'master' : baseAfterUpload },
         head: { sha: pullReads === 1 ? currentHead : headAfterUpload, repo: { full_name: 'usbharu/HomeCockpit' } },
         ...prOverrides,
       } };
@@ -121,6 +132,15 @@ async function withMock(data, {
   }
 }
 
+test('missing images without a recorded error are called out', () => {
+  const data = manifest();
+  data.entries[0].before = true;
+  data.entries[0].status = 'modified';
+  data.entries[0].images.before.iso = image.replace('-after-', '-before-');
+  data.entries[0].images.after = {};
+  assert.match(publish.buildBody(data, '', '', '', 1), /画像が生成されていません/);
+});
+
 test('publishes PNG to a separate branch and leaves the KiCad comment untouched', async () => {
   await withMock(manifest(), { comments: [
     { id: 1, user: { login: 'github-actions[bot]' }, body: '<!-- homecockpit-kicad-previews -->' },
@@ -152,6 +172,13 @@ test('outdated run does not write images or comments', async () => {
 
 test('PR updated during image upload does not receive a stale comment', async () => {
   await withMock(manifest(), { headAfterUpload: 'c'.repeat(40) }, (calls) => {
+    assert.ok(calls.find((c) => c.name === 'createBlob'));
+    assert.ok(!calls.find((c) => c.name === 'createComment' || c.name === 'updateComment'));
+  });
+});
+
+test('PR retargeted during image upload does not receive a stale comment', async () => {
+  await withMock(manifest(), { baseAfterUpload: 'other-branch' }, (calls) => {
     assert.ok(calls.find((c) => c.name === 'createBlob'));
     assert.ok(!calls.find((c) => c.name === 'createComment' || c.name === 'updateComment'));
   });

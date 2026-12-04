@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/solidcraft-cli.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "$archive" \
             "https://github.com/tangency-labs/solidcraft/releases/download/v${SOLIDCRAFT_VERSION}/solidcraft-cli-${SOLIDCRAFT_VERSION}-linux-x86_64.tar.gz"
           echo "${SOLIDCRAFT_SHA256}  ${archive}" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/solidcraft-cli" "$RUNNER_TEMP/bin"
