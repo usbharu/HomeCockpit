@@ -33,12 +33,13 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod adapter_catalog;
+mod falcon_bms;
 mod mapping;
 pub mod mcp;
 
 use adapter_catalog::{
-    infer_role_bindings, normalize_aircraft_name, AdapterCatalog, AdapterProfile,
-    AdapterProfileConfig,
+    infer_role_bindings, normalize_aircraft_name, order_profile_controls_for_role_slots,
+    AdapterCatalog, AdapterProfile, AdapterProfileConfig,
 };
 use mapping::{
     control_event_kinds, default_role_definitions, resolve_adapter_actions,
@@ -53,6 +54,9 @@ const DEFAULT_EXPORT_HOST: &str = "239.255.50.10";
 const DEFAULT_EXPORT_PORT: u16 = 5010;
 const DEFAULT_COMMAND_HOST: &str = "127.0.0.1";
 const DEFAULT_COMMAND_PORT: u16 = 7778;
+const DEFAULT_FALCON_BMS_CALLBACK_HOST: &str = "127.0.0.1";
+const DEFAULT_FALCON_BMS_CALLBACK_PORT: u16 = 9027;
+const FALCON_BMS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_LOG_ENTRIES: usize = 250;
 const MAX_PROTOCOL_TRACE_ENTRIES: usize = 128;
 const MAX_DCS_PACKET_PREVIEW_BYTES: usize = 256;
@@ -285,6 +289,108 @@ impl Default for DcsBiosStatus {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct FalconBmsConnectionConfig {
+    #[serde(default = "default_falcon_bms_callback_host")]
+    callback_host: String,
+    #[serde(default = "default_falcon_bms_callback_port")]
+    callback_port: u16,
+}
+
+fn default_falcon_bms_callback_host() -> String {
+    DEFAULT_FALCON_BMS_CALLBACK_HOST.to_string()
+}
+
+fn default_falcon_bms_callback_port() -> u16 {
+    DEFAULT_FALCON_BMS_CALLBACK_PORT
+}
+
+impl Default for FalconBmsConnectionConfig {
+    fn default() -> Self {
+        Self {
+            callback_host: DEFAULT_FALCON_BMS_CALLBACK_HOST.to_string(),
+            callback_port: DEFAULT_FALCON_BMS_CALLBACK_PORT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct FalconBmsStatus {
+    connection_state: String,
+    last_seen_at: Option<String>,
+    last_update_at: Option<String>,
+    updates_per_second: u32,
+    total_updates: u64,
+    aircraft_name: Option<String>,
+    vehicle_acd: Option<i16>,
+    flight_state: Option<String>,
+    bms_version: Option<String>,
+    key_file: Option<String>,
+    flight_data_version: Option<u32>,
+    flight_data2_version: Option<u32>,
+    light_bits: u32,
+    light_bits2: u32,
+    light_bits3: u32,
+    blink_bits: u32,
+    power_bits: u32,
+    hsi_bits: u32,
+    active_lamps: Vec<String>,
+    error: Option<String>,
+    diagnostics: Vec<String>,
+}
+
+impl Default for FalconBmsStatus {
+    fn default() -> Self {
+        Self {
+            connection_state: "stopped".to_string(),
+            last_seen_at: None,
+            last_update_at: None,
+            updates_per_second: 0,
+            total_updates: 0,
+            aircraft_name: None,
+            vehicle_acd: None,
+            flight_state: None,
+            bms_version: None,
+            key_file: None,
+            flight_data_version: None,
+            flight_data2_version: None,
+            light_bits: 0,
+            light_bits2: 0,
+            light_bits3: 0,
+            blink_bits: 0,
+            power_bits: 0,
+            hsi_bits: 0,
+            active_lamps: Vec::new(),
+            error: None,
+            diagnostics: vec!["Falcon BMS shared memory listener is stopped.".to_string()],
+        }
+    }
+}
+
+impl FalconBmsStatus {
+    fn clear_runtime_state(&mut self) {
+        self.last_seen_at = None;
+        self.last_update_at = None;
+        self.updates_per_second = 0;
+        self.aircraft_name = None;
+        self.vehicle_acd = None;
+        self.flight_state = None;
+        self.bms_version = None;
+        self.key_file = None;
+        self.flight_data_version = None;
+        self.flight_data2_version = None;
+        self.light_bits = 0;
+        self.light_bits2 = 0;
+        self.light_bits3 = 0;
+        self.blink_bits = 0;
+        self.power_bits = 0;
+        self.hsi_bits = 0;
+        self.active_lamps.clear();
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ManagerLogEntry {
@@ -390,6 +496,8 @@ struct AppSnapshot {
     mcp_status: McpStatus,
     dcsbios_config: DcsBiosConnectionConfig,
     dcsbios_status: DcsBiosStatus,
+    falcon_bms_config: FalconBmsConnectionConfig,
+    falcon_bms_status: FalconBmsStatus,
     adapter_catalog: AdapterCatalog,
     logs: Vec<ManagerLogEntry>,
     devices: Vec<ManagedDeviceSummary>,
@@ -464,6 +572,8 @@ struct PersistedManagerState {
     #[serde(default)]
     dcsbios_config: DcsBiosConnectionConfig,
     #[serde(default)]
+    falcon_bms_config: FalconBmsConnectionConfig,
+    #[serde(default)]
     mcp_config: McpConfig,
     #[serde(default)]
     device_endpoints: Vec<DeviceEndpointConfig>,
@@ -480,6 +590,7 @@ impl Default for PersistedManagerState {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             dcsbios_config: DcsBiosConnectionConfig::default(),
+            falcon_bms_config: FalconBmsConnectionConfig::default(),
             mcp_config: McpConfig::default(),
             device_endpoints: Vec::new(),
             device_role_assignments: Vec::new(),
@@ -709,10 +820,16 @@ impl DcsBiosStreamDecoder {
     }
 }
 
-trait InputAdapter: Send {
+#[derive(Debug, Clone)]
+struct AdapterRuntimeConfig {
+    dcsbios: DcsBiosConnectionConfig,
+    falcon_bms: FalconBmsConnectionConfig,
+}
+
+trait InputAdapter: Send + Sync {
     fn dispatch_input(
         &self,
-        config: &DcsBiosConnectionConfig,
+        config: &AdapterRuntimeConfig,
         action: &AdapterActionConfig,
         event: &LogicalInputEvent,
     ) -> Result<(), String>;
@@ -723,13 +840,94 @@ struct DcsBiosAdapter;
 impl InputAdapter for DcsBiosAdapter {
     fn dispatch_input(
         &self,
-        config: &DcsBiosConnectionConfig,
+        config: &AdapterRuntimeConfig,
         action: &AdapterActionConfig,
         event: &LogicalInputEvent,
     ) -> Result<(), String> {
         let payload = encode_dcsbios_action_payload(action, event)?;
-        send_command_to_dcsbios(config, &payload)
+        send_command_to_dcsbios(&config.dcsbios, &payload)
     }
+}
+
+struct FalconBmsAdapter;
+
+impl InputAdapter for FalconBmsAdapter {
+    fn dispatch_input(
+        &self,
+        config: &AdapterRuntimeConfig,
+        action: &AdapterActionConfig,
+        _event: &LogicalInputEvent,
+    ) -> Result<(), String> {
+        let callback = encode_falcon_bms_action_callback(action)?;
+        send_falcon_bms_callback(&config.falcon_bms, &callback)
+    }
+}
+
+fn encode_falcon_bms_action_callback(action: &AdapterActionConfig) -> Result<String, String> {
+    match action.action_id.as_str() {
+        "callback" | "control-command" | "control-pulse" => {
+            let callback = action
+                .parameters
+                .get("identifier")
+                .or_else(|| action.parameters.get("callback"))
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    "Falcon BMS action is missing identifier/callback parameter.".to_string()
+                })?
+                .trim();
+            validate_falcon_bms_callback_name(callback)?;
+            Ok(callback.to_string())
+        }
+        _ => Err(format!(
+            "Unsupported Falcon BMS action '{}'.",
+            action.action_id
+        )),
+    }
+}
+
+fn validate_falcon_bms_callback_name(callback: &str) -> Result<(), String> {
+    if callback.is_empty() {
+        return Err("Falcon BMS callback name must not be empty.".to_string());
+    }
+    if callback.len() > 128 {
+        return Err("Falcon BMS callback name is too long.".to_string());
+    }
+    if !callback
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(format!(
+            "Falcon BMS callback '{callback}' contains unsupported characters."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_falcon_bms_config(config: &FalconBmsConnectionConfig) -> Result<(), String> {
+    if config.callback_host.trim().is_empty() {
+        return Err("Falcon BMS callback host must not be empty.".to_string());
+    }
+    if config.callback_port == 0 {
+        return Err("Falcon BMS callback port must be 1..65535.".to_string());
+    }
+    Ok(())
+}
+
+fn send_falcon_bms_callback(
+    config: &FalconBmsConnectionConfig,
+    callback: &str,
+) -> Result<(), String> {
+    validate_falcon_bms_config(config)?;
+    let callback = callback.trim();
+    validate_falcon_bms_callback_name(callback)?;
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|error| format!("Falcon BMS callback socket bind failed: {error}"))?;
+    let target = format!("{}:{}", config.callback_host.trim(), config.callback_port);
+    let payload = format!("{callback}\n");
+    socket
+        .send_to(payload.as_bytes(), target.as_str())
+        .map_err(|error| format!("Falcon BMS callback send to {target} failed: {error}"))?;
+    Ok(())
 }
 
 fn encode_dcsbios_action_payload(
@@ -780,6 +978,7 @@ impl AdapterRegistry {
     fn new() -> Self {
         let mut adapters: HashMap<&'static str, Box<dyn InputAdapter>> = HashMap::new();
         adapters.insert("dcs-bios", Box::new(DcsBiosAdapter));
+        adapters.insert("falcon-bms", Box::new(FalconBmsAdapter));
         Self { adapters }
     }
 
@@ -1137,6 +1336,9 @@ pub struct RuntimeState {
     mcp_server: Mutex<Option<mcp::McpServerHandle>>,
     config: Mutex<DcsBiosConnectionConfig>,
     status: Mutex<DcsBiosStatus>,
+    falcon_bms_config: Mutex<FalconBmsConnectionConfig>,
+    falcon_bms_status: Mutex<FalconBmsStatus>,
+    falcon_bms_listener: Mutex<Option<ListenerHandle>>,
     adapter_catalog: AdapterCatalog,
     logs: Mutex<VecDeque<ManagerLogEntry>>,
     dcs_packet_trace: Mutex<VecDeque<DcsPacketTrace>>,
@@ -1173,6 +1375,9 @@ impl RuntimeState {
             mcp_server: Mutex::new(None),
             config: Mutex::new(DcsBiosConnectionConfig::default()),
             status: Mutex::new(DcsBiosStatus::default()),
+            falcon_bms_config: Mutex::new(FalconBmsConnectionConfig::default()),
+            falcon_bms_status: Mutex::new(FalconBmsStatus::default()),
+            falcon_bms_listener: Mutex::new(None),
             adapter_catalog: AdapterCatalog::builtin(),
             logs: Mutex::new(VecDeque::new()),
             dcs_packet_trace: Mutex::new(VecDeque::new()),
@@ -1262,6 +1467,8 @@ impl RuntimeState {
             mcp_status: self.mcp_status.lock().unwrap().clone(),
             dcsbios_config: self.config.lock().unwrap().clone(),
             dcsbios_status: self.status.lock().unwrap().clone(),
+            falcon_bms_config: self.falcon_bms_config.lock().unwrap().clone(),
+            falcon_bms_status: self.falcon_bms_status.lock().unwrap().clone(),
             adapter_catalog: self.adapter_catalog.with_custom_profiles(&adapter_profiles),
             logs: self.logs.lock().unwrap().iter().cloned().collect(),
             devices: self.devices.lock().unwrap().clone(),
@@ -1283,6 +1490,7 @@ impl RuntimeState {
         PersistedManagerState {
             schema_version: STATE_SCHEMA_VERSION,
             dcsbios_config: self.config.lock().unwrap().clone(),
+            falcon_bms_config: self.falcon_bms_config.lock().unwrap().clone(),
             mcp_config: self.mcp_config.lock().unwrap().clone(),
             device_endpoints: self.device_endpoints.lock().unwrap().clone(),
             device_role_assignments: self.device_role_assignments.lock().unwrap().clone(),
@@ -1414,6 +1622,32 @@ impl RuntimeState {
         let _ = app.emit("dcsbios-status-changed", status);
     }
 
+    fn set_falcon_bms_status(&self, app: &AppHandle, mut status: FalconBmsStatus) {
+        let config = self.falcon_bms_config.lock().unwrap().clone();
+        status.diagnostics = build_falcon_bms_diagnostics(&config, &status);
+        *self.falcon_bms_status.lock().unwrap() = status.clone();
+        let _ = app.emit("falcon-bms-status-changed", status);
+    }
+
+    fn update_falcon_bms_status<F>(&self, app: &AppHandle, mutator: F)
+    where
+        F: FnOnce(&mut FalconBmsStatus),
+    {
+        let config = self.falcon_bms_config.lock().unwrap().clone();
+        let mut status = self.falcon_bms_status.lock().unwrap().clone();
+        mutator(&mut status);
+        status.diagnostics = build_falcon_bms_diagnostics(&config, &status);
+        *self.falcon_bms_status.lock().unwrap() = status.clone();
+        let _ = app.emit("falcon-bms-status-changed", status);
+    }
+
+    fn adapter_runtime_config(&self) -> AdapterRuntimeConfig {
+        AdapterRuntimeConfig {
+            dcsbios: self.config.lock().unwrap().clone(),
+            falcon_bms: self.falcon_bms_config.lock().unwrap().clone(),
+        }
+    }
+
     fn push_log(&self, app: &AppHandle, level: &str, source: &str, message: impl Into<String>) {
         let entry = ManagerLogEntry {
             id: self.log_counter.fetch_add(1, Ordering::Relaxed) + 1,
@@ -1521,44 +1755,56 @@ impl RuntimeState {
     }
 
     fn active_adapter_mappings(&self) -> Vec<AdapterMappingConfig> {
-        let aircraft_name = self.status.lock().unwrap().aircraft_name.clone();
+        let dcs_aircraft = self.status.lock().unwrap().aircraft_name.clone();
+        let bms_aircraft = self.falcon_bms_status.lock().unwrap().aircraft_name.clone();
         let catalog = self.effective_adapter_catalog();
         let persisted = self.adapter_mappings.lock().unwrap().clone();
 
-        if let Some(profile) =
-            catalog.find_profile_for_aircraft("dcs-bios", aircraft_name.as_deref())
+        let mut active = Vec::new();
+        for (adapter_id, aircraft_name) in
+            [("dcs-bios", dcs_aircraft), ("falcon-bms", bms_aircraft)]
         {
-            let custom = persisted
-                .iter()
-                .filter(|config| {
-                    config.adapter_id == "dcs-bios"
-                        && config.profile_id == profile.profile_id
-                        && config.aircraft_name.as_deref().is_some_and(|name| {
-                            normalize_aircraft_name(name)
-                                == normalize_aircraft_name(
-                                    aircraft_name.as_deref().unwrap_or_default(),
-                                )
-                        })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if !custom.is_empty() {
-                return custom;
+            if let Some(profile) =
+                catalog.find_profile_for_aircraft(adapter_id, aircraft_name.as_deref())
+            {
+                let custom = persisted
+                    .iter()
+                    .filter(|config| {
+                        config.adapter_id == adapter_id
+                            && config.profile_id == profile.profile_id
+                            && config.aircraft_name.as_deref().is_some_and(|name| {
+                                normalize_aircraft_name(name)
+                                    == normalize_aircraft_name(
+                                        aircraft_name.as_deref().unwrap_or_default(),
+                                    )
+                            })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !custom.is_empty() {
+                    active.extend(custom);
+                } else {
+                    active.push(build_profile_adapter_mapping(adapter_id, profile));
+                }
+                continue;
             }
 
-            return vec![build_profile_adapter_mapping("dcs-bios", profile)];
-        }
-
-        persisted
-            .into_iter()
-            .filter(|config| {
-                config.aircraft_name.as_deref().is_none_or(|name| {
-                    aircraft_name.as_deref().is_some_and(|current| {
-                        normalize_aircraft_name(name) == normalize_aircraft_name(current)
+            active.extend(
+                persisted
+                    .iter()
+                    .filter(|config| {
+                        config.adapter_id == adapter_id
+                            && config.aircraft_name.as_deref().is_none_or(|name| {
+                                aircraft_name.as_deref().is_some_and(|current| {
+                                    normalize_aircraft_name(name)
+                                        == normalize_aircraft_name(current)
+                                })
+                            })
                     })
-                })
-            })
-            .collect()
+                    .cloned(),
+            );
+        }
+        active
     }
 
     fn register_display_sender(&self, device_id: String, sender: SyncSender<DisplayCommand>) {
@@ -1680,7 +1926,7 @@ impl RuntimeState {
                     continue;
                 }
                 let Some((address, length)) =
-                    resolve_dcsbios_output_range(&catalog, config, mapping)
+                    resolve_adapter_output_range(&catalog, config, mapping)
                 else {
                     self.push_log(
                         app,
@@ -1720,6 +1966,77 @@ impl RuntimeState {
                         "display",
                         format!(
                             "DCS-BIOS output mapping {}:{} payload is too large.",
+                            mapping.role_id, mapping.logical_control_id
+                        ),
+                    );
+                    continue;
+                }
+                self.dispatch_logical_output_event(
+                    app,
+                    &assignments,
+                    &LogicalOutputEvent {
+                        role_id: mapping.role_id.clone(),
+                        logical_control_id: mapping.logical_control_id.clone(),
+                        payload: DisplayPayload::Bytes { encoding, data },
+                    },
+                );
+            }
+        }
+    }
+
+    fn dispatch_falcon_bms_osb_update(
+        &self,
+        app: &AppHandle,
+        previous: Option<&[u8]>,
+        current: &[u8],
+    ) {
+        let adapter_mappings = self.active_adapter_mappings();
+        let catalog = self.effective_adapter_catalog();
+        let assignments = self.device_role_assignments.lock().unwrap().clone();
+        for config in adapter_mappings
+            .iter()
+            .filter(|config| config.adapter_id == "falcon-bms")
+        {
+            for mapping in &config.output_mappings {
+                if mapping.source_id != "control-output" && mapping.source_id != "memory-range" {
+                    continue;
+                }
+                let Some((address, length)) =
+                    resolve_adapter_output_range(&catalog, config, mapping)
+                else {
+                    self.push_log(
+                        app,
+                        "WARN",
+                        "display",
+                        format!(
+                            "Ignoring Falcon BMS output mapping {}:{} because its reference output is unavailable.",
+                            mapping.role_id, mapping.logical_control_id
+                        ),
+                    );
+                    continue;
+                };
+                let Some(length) = length else {
+                    continue;
+                };
+                let Some(current_slice) = falcon_bms::osb_virtual_slice(current, address, length)
+                else {
+                    continue;
+                };
+                let previous_slice =
+                    previous.and_then(|data| falcon_bms::osb_virtual_slice(data, address, length));
+                if previous_slice == Some(current_slice) {
+                    continue;
+                }
+
+                let encoding = resolve_falcon_bms_output_encoding(&catalog, config, mapping);
+                let mut data = heapless::Vec::new();
+                if data.extend_from_slice(current_slice).is_err() {
+                    self.push_log(
+                        app,
+                        "WARN",
+                        "display",
+                        format!(
+                            "Falcon BMS output mapping {}:{} payload is too large.",
                             mapping.role_id, mapping.logical_control_id
                         ),
                     );
@@ -2186,6 +2503,197 @@ impl RuntimeState {
 
         Ok(())
     }
+
+    fn stop_falcon_bms_listener(&self, app: &AppHandle) {
+        let handle = self.falcon_bms_listener.lock().unwrap().take();
+        if let Some(mut handle) = handle {
+            handle.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = handle.join.take() {
+                let _ = join.join();
+            }
+            self.push_log(
+                app,
+                "INFO",
+                "falconbms",
+                "Stopped Falcon BMS shared memory listener.",
+            );
+        }
+        self.set_falcon_bms_status(app, FalconBmsStatus::default());
+    }
+
+    fn start_falcon_bms_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_falcon_bms_listener(&app);
+
+        if !cfg!(windows) {
+            let message = "Falcon BMS shared memory is only available on Windows.".to_string();
+            self.set_falcon_bms_status(
+                &app,
+                FalconBmsStatus {
+                    connection_state: "error".to_string(),
+                    error: Some(message.clone()),
+                    ..FalconBmsStatus::default()
+                },
+            );
+            self.push_log(&app, "ERROR", "falconbms", message);
+            return Ok(());
+        }
+
+        let config = self.falcon_bms_config.lock().unwrap().clone();
+        self.set_falcon_bms_status(
+            &app,
+            FalconBmsStatus {
+                connection_state: "connecting".to_string(),
+                ..FalconBmsStatus::default()
+            },
+        );
+        self.push_log(
+            &app,
+            "INFO",
+            "falconbms",
+            format!(
+                "Starting Falcon BMS shared memory listener (callbacks -> {}:{}).",
+                config.callback_host.trim(),
+                config.callback_port
+            ),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let state = Arc::clone(self);
+        let app_for_thread = app.clone();
+
+        let join = thread::spawn(move || {
+            let mut last_rate_tick = Instant::now();
+            let mut reads_in_window = 0_u32;
+            let mut previous_osb: Option<Vec<u8>> = None;
+            let mut last_connected = false;
+            let mut last_aircraft: Option<String> = None;
+
+            while !stop_for_thread.load(Ordering::Relaxed) {
+                match falcon_bms::read_shared_memory_snapshot() {
+                    Some(snapshot) => {
+                        reads_in_window = reads_in_window.saturating_add(1);
+                        if !last_connected {
+                            last_connected = true;
+                            let flight_data_version = snapshot.flight_data_version.map_or_else(
+                                || "unknown".to_string(),
+                                |version| version.to_string(),
+                            );
+                            let flight_data2_version = snapshot.flight_data2_version.map_or_else(
+                                || "unknown".to_string(),
+                                |version| version.to_string(),
+                            );
+                            state.push_log(
+                                &app_for_thread,
+                                "INFO",
+                                "falconbms",
+                                format!(
+                                    "Connected to Falcon BMS shared memory (FlightData v{flight_data_version}, FlightData2 v{flight_data2_version})."
+                                ),
+                            );
+                        }
+                        if snapshot.aircraft_name != last_aircraft {
+                            if let Some(name) = &snapshot.aircraft_name {
+                                state.push_log(
+                                    &app_for_thread,
+                                    "INFO",
+                                    "falconbms",
+                                    format!("Falcon BMS aircraft: {name}"),
+                                );
+                            }
+                            last_aircraft = snapshot.aircraft_name.clone();
+                        }
+
+                        if let Some(osb_data) = snapshot.osb_data.as_deref() {
+                            if previous_osb.as_deref() != Some(osb_data) {
+                                state.dispatch_falcon_bms_osb_update(
+                                    &app_for_thread,
+                                    previous_osb.as_deref(),
+                                    osb_data,
+                                );
+                                previous_osb = Some(osb_data.to_vec());
+                            }
+                        } else {
+                            previous_osb = None;
+                        }
+
+                        let now = now_iso8601();
+                        let active_lamps = falcon_bms::active_lamp_names(
+                            snapshot.light_bits,
+                            snapshot.light_bits2,
+                            snapshot.light_bits3,
+                        );
+                        let flight_state =
+                            falcon_bms::flight_state_label(snapshot.flying).to_string();
+                        state.update_falcon_bms_status(&app_for_thread, |status| {
+                            status.connection_state = "receiving".to_string();
+                            status.last_seen_at = Some(now.clone());
+                            status.last_update_at = Some(now);
+                            status.error = None;
+                            status.total_updates = status.total_updates.saturating_add(1);
+                            status.aircraft_name = snapshot.aircraft_name.clone();
+                            status.vehicle_acd = snapshot.vehicle_acd;
+                            status.flight_state = Some(flight_state);
+                            status.bms_version = snapshot.bms_version.clone();
+                            status.key_file = snapshot.key_file.clone();
+                            status.flight_data_version = snapshot.flight_data_version;
+                            status.flight_data2_version = snapshot.flight_data2_version;
+                            status.light_bits = snapshot.light_bits;
+                            status.light_bits2 = snapshot.light_bits2;
+                            status.light_bits3 = snapshot.light_bits3;
+                            status.blink_bits = snapshot.blink_bits;
+                            status.power_bits = snapshot.power_bits;
+                            status.hsi_bits = snapshot.hsi_bits;
+                            status.active_lamps = active_lamps;
+                        });
+                    }
+                    None => {
+                        previous_osb = None;
+                        if last_connected {
+                            last_connected = false;
+                            last_aircraft = None;
+                            state.push_log(
+                                &app_for_thread,
+                                "WARN",
+                                "falconbms",
+                                "Falcon BMS shared memory is unavailable; waiting for BMS.",
+                            );
+                            state.update_falcon_bms_status(&app_for_thread, |status| {
+                                status.connection_state = "connecting".to_string();
+                                status.clear_runtime_state();
+                            });
+                        }
+                    }
+                }
+
+                if last_rate_tick.elapsed() >= Duration::from_secs(1) {
+                    last_rate_tick = Instant::now();
+                    let reads_per_second = reads_in_window;
+                    reads_in_window = 0;
+                    let receiving =
+                        state.falcon_bms_status.lock().unwrap().connection_state == "receiving";
+                    if receiving {
+                        state.update_falcon_bms_status(&app_for_thread, |status| {
+                            status.updates_per_second = reads_per_second;
+                        });
+                    }
+                }
+
+                let sleep_started = Instant::now();
+                while !stop_for_thread.load(Ordering::Relaxed)
+                    && sleep_started.elapsed() < FALCON_BMS_POLL_INTERVAL
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        *self.falcon_bms_listener.lock().unwrap() = Some(ListenerHandle {
+            stop,
+            join: Some(join),
+        });
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -2277,6 +2785,74 @@ fn stop_dcsbios(app: AppHandle, state: State<'_, AppState>) -> AppSnapshot {
 }
 
 #[tauri::command]
+fn update_falcon_bms_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: FalconBmsConnectionConfig,
+) -> Result<AppSnapshot, String> {
+    update_falcon_bms_config_inner(&app, &state.inner, config)?;
+    Ok(state.inner.snapshot())
+}
+
+fn update_falcon_bms_config_inner(
+    app: &AppHandle,
+    state: &Arc<RuntimeState>,
+    config: FalconBmsConnectionConfig,
+) -> Result<(), String> {
+    validate_falcon_bms_config(&config)?;
+    let mut persisted = state.persisted_state();
+    persisted.falcon_bms_config = config.clone();
+    persist_manager_state(app, &persisted)?;
+    *state.falcon_bms_config.lock().unwrap() = config.clone();
+    state.update_falcon_bms_status(app, |_| {});
+    state.push_log(
+        app,
+        "INFO",
+        "settings",
+        format!(
+            "Updated Falcon BMS config: callbacks -> {}:{}.",
+            config.callback_host.trim(),
+            config.callback_port
+        ),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn start_falcon_bms(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.inner.start_falcon_bms_listener(app)?;
+    Ok(state.inner.snapshot())
+}
+
+#[tauri::command]
+fn stop_falcon_bms(app: AppHandle, state: State<'_, AppState>) -> AppSnapshot {
+    state.inner.stop_falcon_bms_listener(&app);
+    state.inner.snapshot()
+}
+
+fn send_falcon_bms_callback_inner(
+    app: &AppHandle,
+    state: &Arc<RuntimeState>,
+    callback: String,
+) -> Result<String, String> {
+    let config = state.falcon_bms_config.lock().unwrap().clone();
+    let callback = callback.trim().to_string();
+    send_falcon_bms_callback(&config, &callback)?;
+    state.push_log(
+        app,
+        "SUCCESS",
+        "falconbms",
+        format!(
+            "Sent Falcon BMS callback to {}:{}: {}",
+            config.callback_host.trim(),
+            config.callback_port,
+            callback
+        ),
+    );
+    Ok(callback)
+}
+
+#[tauri::command]
 fn send_dcsbios_command(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2332,7 +2908,7 @@ fn trigger_role_input_inner(
         ));
     }
 
-    let config = state.config.lock().unwrap().clone();
+    let config = state.adapter_runtime_config();
     let registry = AdapterRegistry::new();
     for resolved in &actions {
         let adapter = registry
@@ -2592,6 +3168,7 @@ fn parse_adapter_profile_request(
 
     let mut profile =
         adapter_catalog::parse_external_profile(&profile_id, &label, request.source.trim())?;
+    order_profile_controls_for_role_slots(&mut profile);
     profile.aircraft_names = request
         .aircraft_names
         .into_iter()
@@ -3347,6 +3924,7 @@ fn migrate_legacy_state(legacy: LegacyPersistedManagerState) -> PersistedManager
     normalize_persisted_state(PersistedManagerState {
         schema_version: STATE_SCHEMA_VERSION,
         dcsbios_config: DcsBiosConnectionConfig::default(),
+        falcon_bms_config: FalconBmsConnectionConfig::default(),
         mcp_config: McpConfig::default(),
         device_endpoints: legacy.device_endpoints,
         device_role_assignments: assignments,
@@ -3795,7 +4373,7 @@ fn parse_u16_value(value: &str) -> Option<u16> {
     }
 }
 
-fn resolve_dcsbios_output_range(
+fn resolve_adapter_output_range(
     catalog: &AdapterCatalog,
     config: &AdapterMappingConfig,
     mapping: &AdapterOutputMapping,
@@ -3834,6 +4412,45 @@ fn resolve_dcsbios_output_range(
         })
 }
 
+fn resolve_falcon_bms_output_encoding(
+    catalog: &AdapterCatalog,
+    config: &AdapterMappingConfig,
+    mapping: &AdapterOutputMapping,
+) -> ByteEncoding {
+    if let Some(encoding) = mapping
+        .parameters
+        .get("encoding")
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        return match encoding.as_str() {
+            "segment-map" => ByteEncoding::SegmentMap,
+            "utf8-text" | "utf8" => ByteEncoding::Utf8Text,
+            _ => ByteEncoding::MonoBitmap1bpp,
+        };
+    }
+
+    let output_type = mapping
+        .parameters
+        .get("referenceProfile")
+        .or_else(|| mapping.parameters.get("referenceModule"))
+        .zip(
+            mapping
+                .parameters
+                .get("referenceControl")
+                .or_else(|| mapping.parameters.get("identifier")),
+        )
+        .zip(mapping.parameters.get("referenceOutput"))
+        .and_then(|((profile_id, control_id), output_id)| {
+            catalog.find_output(&config.adapter_id, profile_id, control_id, output_id)
+        })
+        .map(|output| output.output_type.as_str());
+    if output_type == Some("string") {
+        ByteEncoding::Utf8Text
+    } else {
+        ByteEncoding::MonoBitmap1bpp
+    }
+}
+
 fn request_child_device_hello(
     port: &mut dyn serialport::SerialPort,
     hub_address: u8,
@@ -3858,7 +4475,7 @@ fn request_child_device_hello(
 struct ControlEventContext<'a> {
     state: &'a RuntimeState,
     app: &'a AppHandle,
-    config: &'a DcsBiosConnectionConfig,
+    config: &'a AdapterRuntimeConfig,
     device_role_assignments: &'a [DeviceRoleAssignment],
     adapter_mappings: &'a [AdapterMappingConfig],
     adapter_registry: &'a AdapterRegistry,
@@ -4006,7 +4623,7 @@ fn run_dispatch_worker(
     while !stop.load(Ordering::Relaxed) {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(physical_event) => {
-                let config = state.config.lock().unwrap().clone();
+                let config = state.adapter_runtime_config();
                 let assignments = state.device_role_assignments.lock().unwrap().clone();
                 let adapter_mappings = state.active_adapter_mappings();
                 let context = ControlEventContext {
@@ -4468,6 +5085,50 @@ fn build_diagnostics(config: &DcsBiosConnectionConfig, status: &DcsBiosStatus) -
     }
 }
 
+fn build_falcon_bms_diagnostics(
+    config: &FalconBmsConnectionConfig,
+    status: &FalconBmsStatus,
+) -> Vec<String> {
+    match status.connection_state.as_str() {
+        "stopped" => vec!["Falcon BMS shared memory listener is stopped.".to_string()],
+        "connecting" => vec![
+            "Waiting for Falcon BMS shared memory (FalconSharedMemoryArea).".to_string(),
+            "Start Falcon BMS 4.38 on this Windows PC; shared memory is read-only and local to this machine."
+                .to_string(),
+        ],
+        "receiving" => {
+            let flight_data_version = status
+                .flight_data_version
+                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
+            let flight_data2_version = status
+                .flight_data2_version
+                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
+            let mut diagnostics = vec![format!(
+                "Receiving Falcon BMS shared memory (FlightData v{flight_data_version}, FlightData2 v{flight_data2_version})."
+            )];
+            diagnostics.push(format!(
+                "Buttons invoke BMS callbacks via UDP {}:{} (falcon-bms-callbacker).",
+                config.callback_host.trim(),
+                config.callback_port
+            ));
+            if let Some(name) = &status.aircraft_name {
+                diagnostics.push(format!("Current aircraft: {name}."));
+            } else {
+                diagnostics.push(
+                    "Aircraft name is not available yet (FalconSharedMemoryAreaString / AcName)."
+                        .to_string(),
+                );
+            }
+            diagnostics
+        }
+        "error" => vec![status
+            .error
+            .clone()
+            .unwrap_or_else(|| "Unknown Falcon BMS error.".to_string())],
+        _ => Vec::new(),
+    }
+}
+
 fn extract_ascii_preview(buf: &[u8]) -> Option<String> {
     let mut current = String::new();
     let mut segments = Vec::new();
@@ -4540,6 +5201,8 @@ pub fn run() {
             match load_manager_state(&app_handle) {
                 Ok(manager_state) => {
                     *state.config.lock().unwrap() = manager_state.dcsbios_config.clone();
+                    *state.falcon_bms_config.lock().unwrap() =
+                        manager_state.falcon_bms_config.clone();
                     *state.mcp_config.lock().unwrap() = manager_state.mcp_config.clone();
                     state.set_device_endpoints(&app_handle, manager_state.device_endpoints.clone());
                     state.set_device_role_assignments(
@@ -4592,6 +5255,9 @@ pub fn run() {
             if let Err(error) = state.start_listener(app_handle.clone()) {
                 state.push_log(&app_handle, "ERROR", "dcsbios", error);
             }
+            if let Err(error) = state.start_falcon_bms_listener(app_handle.clone()) {
+                state.push_log(&app_handle, "ERROR", "falconbms", error);
+            }
 
             Ok(())
         })
@@ -4602,6 +5268,9 @@ pub fn run() {
             start_dcsbios,
             stop_dcsbios,
             send_dcsbios_command,
+            update_falcon_bms_config,
+            start_falcon_bms,
+            stop_falcon_bms,
             trigger_role_input,
             save_device_endpoints,
             save_device_role_assignments,
@@ -4668,9 +5337,14 @@ mod tests {
     fn old_manager_state_defaults_to_disabled_mcp() {
         let mut value = serde_json::to_value(PersistedManagerState::default()).unwrap();
         value.as_object_mut().unwrap().remove("mcpConfig");
+        value.as_object_mut().unwrap().remove("falconBmsConfig");
         let (loaded, migrated) = normalize_manager_state_json(&value.to_string()).unwrap();
         assert!(!migrated);
         assert_eq!(loaded.mcp_config, McpConfig::default());
+        assert_eq!(
+            loaded.falcon_bms_config,
+            FalconBmsConnectionConfig::default()
+        );
     }
 
     #[test]
@@ -4679,6 +5353,10 @@ mod tests {
         *state.mcp_config.lock().unwrap() = McpConfig {
             enabled: true,
             port: 9876,
+        };
+        *state.falcon_bms_config.lock().unwrap() = FalconBmsConnectionConfig {
+            callback_host: "192.168.1.50".to_string(),
+            callback_port: 9028,
         };
         *state.device_endpoints.lock().unwrap() = vec![DeviceEndpointConfig {
             id: "test-endpoint".to_string(),
@@ -5944,7 +6622,7 @@ mod tests {
     impl InputAdapter for FakeAdapter {
         fn dispatch_input(
             &self,
-            _config: &DcsBiosConnectionConfig,
+            _config: &AdapterRuntimeConfig,
             action: &AdapterActionConfig,
             _event: &LogicalInputEvent,
         ) -> Result<(), String> {
@@ -5998,6 +6676,7 @@ mod tests {
             },
         ];
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = RuntimeState::new();
         let mut registry = AdapterRegistry {
             adapters: HashMap::new(),
         };
@@ -6019,7 +6698,7 @@ mod tests {
                 .get(&resolved.adapter_id)
                 .expect("fake adapter is registered")
                 .dispatch_input(
-                    &DcsBiosConnectionConfig::default(),
+                    &state.adapter_runtime_config(),
                     &resolved.action,
                     &resolved.event,
                 )
@@ -6205,8 +6884,211 @@ mod tests {
     }
 
     #[test]
-    fn built_in_profile_generates_logical_button_actions_in_catalog_order() {
-        let profile = AdapterCatalog::builtin().adapters[0].profiles[0].clone();
+    fn falcon_bms_profile_maps_ddi_button_slots_to_osb_callbacks() {
+        let catalog = AdapterCatalog::builtin();
+        let profile = catalog
+            .adapters
+            .iter()
+            .find(|adapter| adapter.adapter_id == "falcon-bms")
+            .and_then(|adapter| adapter.profiles.first())
+            .expect("falcon-bms F-16C profile")
+            .clone();
+        let mapping = build_profile_adapter_mapping("falcon-bms", &profile);
+
+        assert_eq!(mapping.mappings.len(), 40);
+        let left_expected = [
+            "SimCBEOSB_16L",
+            "SimCBEOSB_17L",
+            "SimCBEOSB_18L",
+            "SimCBEOSB_19L",
+            "SimCBEOSB_20L",
+            "SimCBEOSB_1L",
+            "SimCBEOSB_2L",
+            "SimCBEOSB_3L",
+            "SimCBEOSB_4L",
+            "SimCBEOSB_5L",
+            "SimCBEOSB_6L",
+            "SimCBEOSB_7L",
+            "SimCBEOSB_8L",
+            "SimCBEOSB_9L",
+            "SimCBEOSB_10L",
+            "SimCBEOSB_11L",
+            "SimCBEOSB_12L",
+            "SimCBEOSB_13L",
+            "SimCBEOSB_14L",
+            "SimCBEOSB_15L",
+        ];
+        for (index, expected) in left_expected.iter().enumerate() {
+            assert_eq!(
+                mapping.mappings[index].logical_control_id,
+                format!("button-{index}")
+            );
+            assert_eq!(
+                mapping.mappings[index]
+                    .action
+                    .parameters
+                    .get("identifier")
+                    .map(String::as_str),
+                Some(*expected)
+            );
+        }
+        assert_eq!(
+            mapping.mappings[20].logical_control_id,
+            "button-0".to_string()
+        );
+        assert_eq!(
+            mapping.mappings[20]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_16R")
+        );
+        assert_eq!(
+            mapping.mappings[25].logical_control_id,
+            "button-5".to_string()
+        );
+        assert_eq!(
+            mapping.mappings[25]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_1R")
+        );
+        assert_eq!(
+            mapping.mappings[39]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_15R")
+        );
+        assert_eq!(mapping.mappings[0].event_kind, EventKind::ButtonPushed);
+        assert_eq!(mapping.mappings[0].action.action_id, "control-command");
+
+        let action = &mapping.mappings[5].action;
+        assert_eq!(
+            encode_falcon_bms_action_callback(action).expect("callback"),
+            "SimCBEOSB_1L"
+        );
+    }
+
+    #[test]
+    fn falcon_bms_callback_rejects_invalid_names() {
+        assert!(validate_falcon_bms_callback_name("SimCBEOSB_1L").is_ok());
+        assert!(validate_falcon_bms_callback_name("  ").is_err());
+        assert!(validate_falcon_bms_callback_name("SimDropFlare\n").is_err());
+        assert!(validate_falcon_bms_callback_name("Sim Drop Flare").is_err());
+        assert!(validate_falcon_bms_callback_name(&"A".repeat(129)).is_err());
+        assert!(encode_falcon_bms_action_callback(&AdapterActionConfig {
+            action_id: "unknown".to_string(),
+            parameters: HashMap::new(),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn falcon_bms_callback_sends_udp_datagram() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let port = receiver.local_addr().expect("receiver addr").port();
+        let config = FalconBmsConnectionConfig {
+            callback_host: "127.0.0.1".to_string(),
+            callback_port: port,
+        };
+
+        send_falcon_bms_callback(&config, "SimCBEOSB_1L").expect("send callback");
+
+        let mut buffer = [0_u8; 64];
+        let (size, _) = receiver.recv_from(&mut buffer).expect("receive callback");
+        assert_eq!(&buffer[..size], b"SimCBEOSB_1L\n");
+    }
+
+    #[test]
+    fn active_adapter_mappings_include_falcon_bms_profile_when_aircraft_detected() {
+        let state = RuntimeState::new();
+        state.falcon_bms_status.lock().unwrap().aircraft_name = Some("F-16C-50".to_string());
+
+        let mappings = state.active_adapter_mappings();
+        let bms = mappings
+            .iter()
+            .find(|mapping| mapping.adapter_id == "falcon-bms")
+            .expect("falcon-bms automatic mapping");
+        assert_eq!(bms.profile_id, "F-16C_50");
+        assert_eq!(bms.mappings.len(), 40);
+        assert_eq!(
+            bms.mappings[0]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_16L")
+        );
+        assert_eq!(
+            bms.mappings[5]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_1L")
+        );
+        assert_eq!(
+            bms.mappings[25]
+                .action
+                .parameters
+                .get("identifier")
+                .map(String::as_str),
+            Some("SimCBEOSB_1R")
+        );
+        assert!(mappings
+            .iter()
+            .all(|mapping| mapping.adapter_id != "dcs-bios"));
+
+        state.falcon_bms_status.lock().unwrap().aircraft_name = Some("F-15C".to_string());
+        assert!(state
+            .active_adapter_mappings()
+            .iter()
+            .all(|mapping| mapping.adapter_id != "falcon-bms"));
+    }
+
+    #[test]
+    fn falcon_bms_status_diagnostics_name_callback_endpoint() {
+        let config = FalconBmsConnectionConfig {
+            callback_host: "127.0.0.1".to_string(),
+            callback_port: 9027,
+        };
+        let status = FalconBmsStatus {
+            connection_state: "receiving".to_string(),
+            aircraft_name: Some("F-16C-50".to_string()),
+            flight_data_version: Some(118),
+            flight_data2_version: Some(22),
+            ..FalconBmsStatus::default()
+        };
+        let diagnostics = build_falcon_bms_diagnostics(&config, &status);
+        assert!(diagnostics
+            .iter()
+            .any(|line| line.contains("127.0.0.1:9027")));
+        assert!(diagnostics.iter().any(|line| line.contains("F-16C-50")));
+        assert!(diagnostics
+            .iter()
+            .any(|line| line.contains("FlightData v118")));
+
+        let connecting = FalconBmsStatus {
+            connection_state: "connecting".to_string(),
+            ..FalconBmsStatus::default()
+        };
+        assert!(build_falcon_bms_diagnostics(&config, &connecting)
+            .iter()
+            .any(|line| line.contains("Waiting for Falcon BMS shared memory")));
+    }
+
+    #[test]
+    fn built_in_profile_generates_logical_button_actions_in_ddi_role_slot_order() {
+        let catalog = AdapterCatalog::builtin();
+        let profile = catalog.adapters[0].profiles[0].clone();
         let mapping = build_profile_adapter_mapping("dcs-bios", &profile);
 
         assert_eq!(mapping.mappings.len(), 40);
@@ -6216,10 +7098,18 @@ mod tests {
                 .parameters
                 .get("referenceControl")
                 .map(String::as_str),
+            Some("MFD_L_16")
+        );
+        assert_eq!(
+            mapping.mappings[5]
+                .action
+                .parameters
+                .get("referenceControl")
+                .map(String::as_str),
             Some("MFD_L_1")
         );
         assert_eq!(
-            mapping.mappings[1]
+            mapping.mappings[6]
                 .action
                 .parameters
                 .get("referenceControl")
@@ -6232,12 +7122,20 @@ mod tests {
                 .parameters
                 .get("referenceControl")
                 .map(String::as_str),
+            Some("MFD_R_16")
+        );
+        assert_eq!(
+            mapping.mappings[25]
+                .action
+                .parameters
+                .get("referenceControl")
+                .map(String::as_str),
             Some("MFD_R_1")
         );
-        assert_eq!(mapping.mappings[0].event_kind, EventKind::ButtonPushed);
-        assert_eq!(mapping.mappings[0].action.action_id, "control-pulse");
+        assert_eq!(mapping.mappings[5].event_kind, EventKind::ButtonPushed);
+        assert_eq!(mapping.mappings[5].action.action_id, "control-pulse");
         assert_eq!(
-            mapping.mappings[0]
+            mapping.mappings[5]
                 .action
                 .parameters
                 .get("argument")
@@ -6245,12 +7143,31 @@ mod tests {
             Some("1")
         );
         assert_eq!(
-            mapping.mappings[0]
+            mapping.mappings[5]
                 .action
                 .parameters
                 .get("releaseArgument")
                 .map(String::as_str),
             Some("0")
+        );
+
+        let fa18_profile = catalog.adapters[0].profiles[1].clone();
+        let fa18_mapping = build_profile_adapter_mapping("dcs-bios", &fa18_profile);
+        assert_eq!(
+            fa18_mapping.mappings[0]
+                .action
+                .parameters
+                .get("referenceControl")
+                .map(String::as_str),
+            Some("LEFT_DDI_PB_01")
+        );
+        assert_eq!(
+            fa18_mapping.mappings[20]
+                .action
+                .parameters
+                .get("referenceControl")
+                .map(String::as_str),
+            Some("RIGHT_DDI_PB_01")
         );
     }
 
@@ -6306,7 +7223,7 @@ mod tests {
     }
 
     #[test]
-    fn dcsbios_output_mapping_resolves_address_from_adapter_identity() {
+    fn adapter_output_mapping_resolves_address_from_adapter_identity() {
         let catalog = AdapterCatalog::builtin();
         let config = AdapterMappingConfig {
             adapter_id: "dcs-bios".to_string(),
@@ -6331,8 +7248,38 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_dcsbios_output_range(&catalog, &config, &mapping),
+            resolve_adapter_output_range(&catalog, &config, &mapping),
             Some((17_502, Some(2)))
+        );
+
+        let bms_config = AdapterMappingConfig {
+            adapter_id: "falcon-bms".to_string(),
+            profile_id: "F-16C_50".to_string(),
+            aircraft_name: None,
+            profile_label: None,
+            mappings: Vec::new(),
+            output_mappings: Vec::new(),
+        };
+        let bms_mapping = AdapterOutputMapping {
+            role_id: "left-ddi".to_string(),
+            logical_control_id: "button-0".to_string(),
+            source_id: "control-output".to_string(),
+            parameters: HashMap::from([
+                ("referenceProfile".to_string(), "F-16C_50".to_string()),
+                ("referenceControl".to_string(), "SimCBEOSB_1L".to_string()),
+                (
+                    "referenceOutput".to_string(),
+                    "SimCBEOSB_1L_line1".to_string(),
+                ),
+            ]),
+        };
+        assert_eq!(
+            resolve_adapter_output_range(&catalog, &bms_config, &bms_mapping),
+            Some((0x1000, Some(8)))
+        );
+        assert_eq!(
+            resolve_falcon_bms_output_encoding(&catalog, &bms_config, &bms_mapping),
+            ByteEncoding::Utf8Text
         );
     }
 

@@ -109,6 +109,7 @@ export function normalizeAircraftName(value: string): string {
 export function findAdapterProfileForAircraft(
   adapterCatalog: AdapterCatalog,
   aircraftName: string | null,
+  adapterId?: string,
 ) {
   if (!aircraftName) {
     return null;
@@ -116,15 +117,35 @@ export function findAdapterProfileForAircraft(
 
   const normalizedAircraftName = normalizeAircraftName(aircraftName);
   for (const adapter of adapterCatalog.adapters) {
-    const profile = adapter.profiles.find((candidate) =>
-      candidate.aircraftNames.some(
-        (name) => normalizeAircraftName(name) === normalizedAircraftName,
-      ),
-    );
+    if (adapterId && adapter.adapterId !== adapterId) {
+      continue;
+    }
+    const profile = adapter.profiles.find((candidate) => {
+      if (
+        candidate.aircraftNames.some(
+          (name) => normalizeAircraftName(name) === normalizedAircraftName,
+        )
+      ) {
+        return true;
+      }
+      return (
+        adapter.adapterId === "falcon-bms" &&
+        candidate.profileId === "F-16C_50" &&
+        normalizedAircraftName.startsWith("f16")
+      );
+    });
     if (profile) {
       return { adapter, profile };
     }
   }
 
   return null;
+}
+
+export function findAdapterProfileForAdapterAircraft(
+  adapterCatalog: AdapterCatalog,
+  adapterId: string,
+  aircraftName: string | null,
+) {
+  return findAdapterProfileForAircraft(adapterCatalog, aircraftName, adapterId);
 }

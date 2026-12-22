@@ -43,14 +43,16 @@ struct McpHandler {
 }
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
-HomeCockpit Manager MCP exposes state, configuration, DCS-BIOS, and serial protocol tools. \
-Operations may change persisted settings, restart serial endpoint listeners, or send commands to DCS and hardware. \
-Serial writes (imcp_send, hcp_send) and DCS import (dcsbios_send_command) only confirm transport delivery, not IMCP ACK, device application, or simulator state. \
+HomeCockpit Manager MCP exposes state, configuration, DCS-BIOS, Falcon BMS, and serial protocol tools. \
+Operations may change persisted settings, restart serial endpoint listeners, or send commands to DCS, Falcon BMS callbacks, and hardware. \
+Serial writes (imcp_send, hcp_send), DCS import (dcsbios_send_command), and BMS callbacker UDP sends (falconbms_send_callback) only confirm transport delivery, not IMCP ACK, device application, or simulator state. \
+Falcon BMS shared memory is read-only on the local Windows PC; callback invocation requires falcon-bms-callbacker and a matching key binding in BMS. \
 Use manager_snapshot for full AppSnapshot; manager_logs is logs only. \
 manager_devices returns cached discovery results; call manager_refresh_devices to rescan endpoints (restarts listeners). \
 manager_save_* tools replace entire arrays from the snapshot—partial patches are not supported. \
 manager_preview_adapter_profile validates without saving; manager_save_adapter_profile persists. \
 manager_save_dcsbios_config persists export/command settings and restarts serial endpoint listeners; it does not rebind the export UDP listener—after export host/port changes, call dcsbios_stop then dcsbios_start. \
+manager_save_falcon_bms_config persists callback host/port; call falconbms_stop then falconbms_start to restart shared-memory polling. \
 Trace tools (dcsbios_recent_packets, imcp_recent_frames, hcp_recent_packets) poll in-memory rings (128 entries max) with sinceId; limit defaults to 50. \
 Use dcsbios_packet_read for full UDP payload bytes by trace id.";
 
@@ -181,6 +183,28 @@ impl McpHandler {
                 let config: DcsBiosConnectionConfig = field(&args, "config")?;
                 update_dcsbios_config_inner(&self.app, &self.state, config)?;
                 to_value(self.state.snapshot())
+            }
+            "manager_save_falcon_bms_config" => {
+                let config: FalconBmsConnectionConfig = field(&args, "config")?;
+                update_falcon_bms_config_inner(&self.app, &self.state, config)?;
+                to_value(self.state.snapshot())
+            }
+            "falconbms_status" => to_value(json!({
+                "config": self.state.falcon_bms_config.lock().unwrap().clone(),
+                "status": self.state.falcon_bms_status.lock().unwrap().clone()
+            })),
+            "falconbms_start" => {
+                self.state.start_falcon_bms_listener(self.app.clone())?;
+                to_value(self.state.falcon_bms_status.lock().unwrap().clone())
+            }
+            "falconbms_stop" => {
+                self.state.stop_falcon_bms_listener(&self.app);
+                to_value(self.state.falcon_bms_status.lock().unwrap().clone())
+            }
+            "falconbms_send_callback" => {
+                let callback: String = field(&args, "callback")?;
+                let sent = send_falcon_bms_callback_inner(&self.app, &self.state, callback)?;
+                Ok(json!({"sent":true,"callback":sent,"appliedInBms":null}))
             }
             "manager_save_endpoints" => {
                 save_device_endpoints_inner(
@@ -493,6 +517,7 @@ fn tool_catalog() -> Vec<Tool> {
     let hex = json!({"type":"string","pattern":"^(?:[0-9A-Fa-f]{2})*$"});
     let event_kind = json!({"type":"string","enum":["button-down","button-up","button-pushed","encoder-delta","absolute-changed","toggle-on","toggle-off"]});
     let dcs_config = json!({"type":"object","properties":{"exportHost":text,"exportPort":{"type":"integer","minimum":1,"maximum":65535},"commandHost":text,"commandPort":{"type":"integer","minimum":1,"maximum":65535},"commandTransport":{"type":"string","enum":["udp","tcp"]}},"required":["exportHost","exportPort","commandHost","commandPort","commandTransport"]});
+    let falcon_bms_config = json!({"type":"object","properties":{"callbackHost":text,"callbackPort":{"type":"integer","minimum":1,"maximum":65535}},"required":["callbackHost","callbackPort"]});
     let endpoint = json!({"type":"object","properties":{"id":text,"name":text,"transport":{"type":"string","const":"serial"},"address":text,"enabled":{"type":"boolean"},"baudRate":{"type":"integer","minimum":1},"roleHint":{"type":"string","enum":["auto","direct-device","imcp-hub"]}},"required":["id","name","transport","address","enabled","baudRate","roleHint"]});
     let assignment = json!({"type":"object","properties":{"deviceId":text,"roleId":text,"bindings":{"type":"array","items":{"type":"object","properties":{"physicalControlId":{"type":"integer","minimum":0,"maximum":65535},"logicalControlId":text},"required":["physicalControlId","logicalControlId"]}}},"required":["deviceId","roleId","bindings"]});
     add!(
@@ -521,7 +546,7 @@ fn tool_catalog() -> Vec<Tool> {
     );
     add!(
         "manager_preview_adapter_profile",
-        "Parse DCS-BIOS adapter profile JSON; fails if no category is supported by built-in Role bindings; validates only, does not persist",
+        "Parse DCS-BIOS or Falcon BMS adapter profile JSON; fails if no category is supported by built-in Role bindings; validates only, does not persist",
         json!({"request":{"type":"object"}}),
         &["request"]
     );
@@ -545,7 +570,7 @@ fn tool_catalog() -> Vec<Tool> {
     );
     add!(
         "manager_trigger_role_input",
-        "Dispatch Role logical input via adapter mappings; returns integer action count on success; errors if no mapping (DCS-BIOS commands today)",
+        "Dispatch Role logical input via adapter mappings; returns integer action count on success; errors if no mapping (DCS-BIOS import commands and Falcon BMS callbacker UDP sends)",
         json!({"roleId":text,"logicalControlId":text,"eventKind":event_kind}),
         &["roleId", "logicalControlId", "eventKind"]
     );
@@ -554,6 +579,36 @@ fn tool_catalog() -> Vec<Tool> {
         "Persist DCS-BIOS export and command settings; restarts serial endpoint listeners; use dcsbios_stop/start to rebind export UDP; returns AppSnapshot",
         json!({"config":dcs_config}),
         &["config"]
+    );
+    add!(
+        "manager_save_falcon_bms_config",
+        "Persist Falcon BMS callbacker host/port; call falconbms_stop/start to restart shared-memory polling; returns AppSnapshot",
+        json!({"config":falcon_bms_config}),
+        &["config"]
+    );
+    add!(
+        "falconbms_status",
+        "Get Falcon BMS connection config and shared-memory listener status only (connection state, lamps, aircraft, diagnostics); use manager_snapshot for full AppSnapshot",
+        json!({}),
+        &[]
+    );
+    add!(
+        "falconbms_start",
+        "Start Falcon BMS shared-memory polling using saved config (Windows only); returns FalconBmsStatus",
+        json!({}),
+        &[]
+    );
+    add!(
+        "falconbms_stop",
+        "Stop Falcon BMS shared-memory polling; returns FalconBmsStatus (connectionState reset)",
+        json!({}),
+        &[]
+    );
+    add!(
+        "falconbms_send_callback",
+        "Send one BMS callback name (ASCII letters/digits/underscore) to the saved falcon-bms-callbacker UDP endpoint; returns {sent, callback, appliedInBms:null}; sent does not confirm BMS state",
+        json!({"callback":text}),
+        &["callback"]
     );
     add!(
         "manager_save_endpoints",
@@ -1025,11 +1080,14 @@ mod tests {
         let tools = tool_catalog();
         let names: std::collections::HashSet<_> =
             tools.iter().map(|tool| tool.name.as_ref()).collect();
-        assert_eq!(tools.len(), 29);
+        assert_eq!(tools.len(), 34);
         assert_eq!(names.len(), tools.len());
         assert!(names.contains("imcp_send"));
         assert!(names.contains("dcsbios_memory_read"));
         assert!(names.contains("dcsbios_recent_packets"));
+        assert!(names.contains("falconbms_status"));
+        assert!(names.contains("falconbms_send_callback"));
+        assert!(names.contains("manager_save_falcon_bms_config"));
         assert!(names.contains("imcp_recent_frames"));
     }
 
@@ -1065,6 +1123,14 @@ mod tests {
             ),
             ("manager_trigger_role_input", ["action count", "DCS-BIOS"]),
             ("dcsbios_send_command", ["rawCommand", "does not confirm"]),
+            (
+                "manager_save_falcon_bms_config",
+                ["falconbms_stop", "shared-memory"],
+            ),
+            (
+                "falconbms_send_callback",
+                ["does not confirm", "falcon-bms-callbacker"],
+            ),
             ("imcp_send", ["bytes written", "ACK"]),
             ("hcp_send", ["transport write", "discovery cache"]),
             ("dcsbios_recent_packets", ["sinceId", "dcsbios_packet_read"]),
