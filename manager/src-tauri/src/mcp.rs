@@ -1,6 +1,7 @@
 use std::{io, net::TcpListener, sync::Arc};
 
 use axum::Router;
+use imcp::parser::FrameParser;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
