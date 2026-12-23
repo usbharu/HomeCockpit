@@ -23,10 +23,8 @@ use hcp::{
     ControlEvent, ControlValue, DeviceKind, DisplayData, DisplayPayload, DisplayTarget,
     CONTROL_ID_REQUEST_DEVICE_HELLO,
 };
-use imcp::{
-    frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE},
-    parser::FrameParser,
-};
+use imcp::frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE};
+use imcp_compat::{CompatFrameParser, ImcpWireFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -34,6 +32,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 mod adapter_catalog;
 mod falcon_bms;
+mod imcp_compat;
 mod mapping;
 pub mod mcp;
 
@@ -1187,6 +1186,7 @@ fn advance_hub_discovery(
     pending: &mut HashMap<u8, PendingHubDiscovery>,
     queued: &mut VecDeque<QueuedHubDiscovery>,
     now: Instant,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     if !hub_discovery_can_advance(pending, now) {
         return Ok(());
@@ -1195,7 +1195,7 @@ fn advance_hub_discovery(
     let Some(request) = queued.pop_front() else {
         return Ok(());
     };
-    request_child_device_hello(port, request.hub_address)?;
+    request_child_device_hello(port, request.hub_address, format)?;
     pending.insert(
         request.hub_address,
         PendingHubDiscovery::with_expiry(
@@ -3354,7 +3354,8 @@ fn enumerate_serial_endpoint(
 
     if should_enumerate_children {
         let mut probe = probe;
-        let children = enumerate_children_via_hub(&mut *probe.port, endpoint, &probe.root)?;
+        let children =
+            enumerate_children_via_hub(&mut *probe.port, endpoint, &probe.root, probe.wire_format)?;
         devices.extend(children.into_iter().map(|child| {
             probed_device_to_summary(
                 endpoint,
@@ -3398,6 +3399,7 @@ fn is_macos_pty_path(path: &str) -> bool {
 struct EndpointProbe {
     port: Box<dyn serialport::SerialPort>,
     root: ProbedImcpDevice,
+    wire_format: ImcpWireFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3483,10 +3485,11 @@ fn observe_runtime_device_hello(
 fn request_device_hello_if_due(
     port: &mut dyn serialport::SerialPort,
     retry: &mut DeviceHelloRetryState,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     let now = Instant::now();
     if retry.should_send(now) {
-        request_device_hello(port)?;
+        request_device_hello(port, format)?;
         retry.record_sent(Instant::now());
     }
     Ok(())
@@ -3496,10 +3499,11 @@ fn request_child_device_hello_if_due(
     port: &mut dyn serialport::SerialPort,
     hub_address: u8,
     retry: &mut DeviceHelloRetryState,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     let now = Instant::now();
     if retry.should_send(now) {
-        request_child_device_hello(port, hub_address)?;
+        request_child_device_hello(port, hub_address, format)?;
         retry.record_sent(Instant::now());
     }
     Ok(())
@@ -3508,6 +3512,7 @@ fn request_child_device_hello_if_due(
 fn request_due_child_device_hellos(
     port: &mut dyn serialport::SerialPort,
     retries: &mut HashMap<u8, DeviceHelloRetryState>,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     let now = Instant::now();
     let due_addresses = retries
@@ -3516,7 +3521,7 @@ fn request_due_child_device_hellos(
         .collect::<Vec<_>>();
 
     for address in due_addresses {
-        request_child_device_hello(port, address)?;
+        request_child_device_hello(port, address, format)?;
         if let Some(retry) = retries.get_mut(&address) {
             retry.record_sent(Instant::now());
         }
@@ -3539,36 +3544,45 @@ fn probe_endpoint_root_device_on_port(
 
     let started_at = Instant::now();
     let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
-    let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+    let mut parser = CompatFrameParser::new();
     let mut assigned_address: Option<u8> = None;
-    let mut hello_retry = DeviceHelloRetryState::new(started_at);
+    let mut wire_format: Option<ImcpWireFormat> = None;
+    let mut hello_retry: Option<DeviceHelloRetryState> = None;
+    let mut next_unknown_request_at = started_at;
+    let mut unknown_request_uses_legacy = false;
 
     while started_at.elapsed() < IMCP_ROOT_PROBE_TIMEOUT {
-        request_device_hello_if_due(&mut *port, &mut hello_retry)?;
+        if let Some(format) = wire_format {
+            let retry =
+                hello_retry.get_or_insert_with(|| DeviceHelloRetryState::new(Instant::now()));
+            request_device_hello_if_due(&mut *port, retry, format)?;
+        } else if Instant::now() >= next_unknown_request_at {
+            let format = if unknown_request_uses_legacy {
+                ImcpWireFormat::Legacy
+            } else {
+                ImcpWireFormat::Modern
+            };
+            request_device_hello(&mut *port, format)?;
+            unknown_request_uses_legacy = !unknown_request_uses_legacy;
+            next_unknown_request_at = Instant::now() + Duration::from_millis(150);
+        }
+
         match port.read(&mut serial_buffer) {
             Ok(bytes_read) if bytes_read > 0 => {
-                parser
-                    .write_data(&serial_buffer[..bytes_read])
-                    .map_err(|error| {
-                        format!(
-                            "Failed to parse IMCP frame on {}: {error:?}",
-                            endpoint.address
-                        )
-                    })?;
-
-                while let Some(frame) = parser.next_frame() {
-                    let frame = match frame {
-                        Ok(frame) => frame,
+                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
+                    let (frame_format, frame) = match parsed {
+                        Ok(parsed) => parsed,
                         Err(_) => continue,
                     };
+                    if wire_format.is_none() {
+                        wire_format = Some(frame_format);
+                    }
 
                     match frame.payload() {
                         FramePayload::Join(id) => {
                             let next_address = assigned_address.unwrap_or(0x02);
                             assigned_address = Some(next_address);
-                            write_frame(
+                            write_frame_with_format(
                                 &mut *port,
                                 &new_frame(
                                     Address::Unicast(0x00),
@@ -3578,6 +3592,7 @@ fn probe_endpoint_root_device_on_port(
                                         id: *id,
                                     },
                                 ),
+                                frame_format,
                             )?;
                         }
                         FramePayload::Set(payload) => {
@@ -3586,16 +3601,33 @@ fn probe_endpoint_root_device_on_port(
                                 assigned_address,
                                 frame.from_address(),
                             )? {
-                                write_frame(
+                                write_frame_with_format(
                                     &mut *port,
                                     &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
                                         FramePayload::Ack(frame.sequence()),
                                     ),
+                                    frame_format,
                                 )?;
-                                return Ok(EndpointProbe { port, root: probed });
+                                return Ok(EndpointProbe {
+                                    port,
+                                    root: probed,
+                                    wire_format: frame_format,
+                                });
                             }
+                            // A device may already have a pending button/control
+                            // frame while we probe. ACK it so legacy firmware can
+                            // clear its pending frame and answer our request.
+                            write_frame_with_format(
+                                &mut *port,
+                                &new_frame(
+                                    Address::Unicast(frame.from_address()),
+                                    IMCP_MASTER_ADDRESS,
+                                    FramePayload::Ack(frame.sequence()),
+                                ),
+                                frame_format,
+                            )?;
                         }
                         _ => {}
                     }
@@ -3615,14 +3647,13 @@ fn probe_endpoint_root_device_on_port(
 
 fn enumerate_children_via_hub(
     port: &mut dyn serialport::SerialPort,
-    endpoint: &DeviceEndpointConfig,
+    _endpoint: &DeviceEndpointConfig,
     hub: &ProbedImcpDevice,
+    format: ImcpWireFormat,
 ) -> Result<Vec<ProbedImcpDevice>, String> {
     let started_at = Instant::now();
     let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
-    let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+    let mut parser = CompatFrameParser::new();
     let mut children = Vec::new();
     let mut seen_device_ids = HashSet::new();
     let mut hello_retry = DeviceHelloRetryState::new(started_at);
@@ -3631,21 +3662,12 @@ fn enumerate_children_via_hub(
         .ok_or_else(|| "Hub IMCP address is missing.".to_string())?;
 
     while started_at.elapsed() < IMCP_CHILD_ENUMERATION_TIMEOUT {
-        request_child_device_hello_if_due(port, hub_address, &mut hello_retry)?;
+        request_child_device_hello_if_due(port, hub_address, &mut hello_retry, format)?;
         match port.read(&mut serial_buffer) {
             Ok(bytes_read) if bytes_read > 0 => {
-                parser
-                    .write_data(&serial_buffer[..bytes_read])
-                    .map_err(|error| {
-                        format!(
-                            "Failed to parse IMCP frame on {}: {error:?}",
-                            endpoint.address
-                        )
-                    })?;
-
-                while let Some(frame) = parser.next_frame() {
-                    let frame = match frame {
-                        Ok(frame) => frame,
+                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
+                    let (frame_format, frame) = match parsed {
+                        Ok(parsed) => parsed,
                         Err(_) => continue,
                     };
 
@@ -3655,13 +3677,14 @@ fn enumerate_children_via_hub(
                             Some(frame.from_address()),
                             frame.from_address(),
                         )? {
-                            write_frame(
+                            write_frame_with_format(
                                 port,
                                 &new_frame(
                                     Address::Unicast(frame.from_address()),
                                     IMCP_MASTER_ADDRESS,
                                     FramePayload::Ack(frame.sequence()),
                                 ),
+                                frame_format,
                             )?;
 
                             if probed.device_id != hub.device_id
@@ -4021,12 +4044,13 @@ fn manager_state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn write_frame(port: &mut dyn serialport::SerialPort, frame: &Frame) -> Result<(), String> {
-    let mut encoded = [0u8; MAX_ENCODED_FRAME_SIZE];
-    let encoded_len = frame
-        .encode(&mut encoded)
-        .map_err(|error| format!("Failed to encode IMCP frame: {error:?}"))?;
-    port.write_all(&encoded[..encoded_len])
+fn write_frame_with_format(
+    port: &mut dyn serialport::SerialPort,
+    frame: &Frame,
+    format: ImcpWireFormat,
+) -> Result<(), String> {
+    let encoded = imcp_compat::encode_frame(frame, format)?;
+    port.write_all(&encoded)
         .map_err(|error| format!("Failed to write IMCP frame: {error}"))?;
     port.flush()
         .map_err(|error| format!("Failed to flush IMCP frame: {error}"))?;
@@ -4048,9 +4072,12 @@ fn device_hello_request_frame() -> Result<Frame, String> {
     ))
 }
 
-fn request_device_hello(port: &mut dyn serialport::SerialPort) -> Result<(), String> {
+fn request_device_hello(
+    port: &mut dyn serialport::SerialPort,
+    format: ImcpWireFormat,
+) -> Result<(), String> {
     let frame = device_hello_request_frame()?;
-    write_frame(port, &frame)
+    write_frame_with_format(port, &frame, format)
 }
 
 fn decode_device_hello(
@@ -4454,6 +4481,7 @@ fn resolve_falcon_bms_output_encoding(
 fn request_child_device_hello(
     port: &mut dyn serialport::SerialPort,
     hub_address: u8,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     let request = encode_set_packet(&AppPacketKind::ControlEvent(ControlEvent {
         seq: 0,
@@ -4462,13 +4490,14 @@ fn request_child_device_hello(
     }))
     .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
 
-    write_frame(
+    write_frame_with_format(
         port,
         &new_frame(
             Address::Unicast(hub_address),
             IMCP_MASTER_ADDRESS,
             FramePayload::Set(request),
         ),
+        format,
     )
 }
 
@@ -4655,6 +4684,7 @@ fn drain_display_commands(
     known_devices: &HashMap<u8, KnownRuntimeDevice>,
     state: &RuntimeState,
     app: &AppHandle,
+    format: ImcpWireFormat,
 ) -> Result<(), String> {
     loop {
         let command = match receiver.try_recv() {
@@ -4681,13 +4711,14 @@ fn drain_display_commands(
         };
         let payload = encode_data_packet(&command.data)
             .map_err(|error| format!("Failed to encode HCP DisplayData: {error:?}"))?;
-        write_frame(
+        write_frame_with_format(
             port,
             &new_frame(
                 Address::Unicast(address),
                 IMCP_MASTER_ADDRESS,
                 FramePayload::Data(payload),
             ),
+            format,
         )?;
     }
 }
@@ -4759,15 +4790,17 @@ fn run_endpoint_listener_session(
     let _ = port.clear(serialport::ClearBuffer::All);
 
     let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
-    let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+    let mut parser = CompatFrameParser::new();
     let mut address_allocator = RuntimeAddressAllocator::from_known_devices(known_devices);
     let mut observed_hub_addresses: HashMap<String, u8> = HashMap::new();
     let mut pending_hub_discoveries: HashMap<u8, PendingHubDiscovery> = HashMap::new();
     let mut queued_hub_discoveries: VecDeque<QueuedHubDiscovery> = VecDeque::new();
     let session_started_at = Instant::now();
     let mut root_hello_retry = DeviceHelloRetryState::new(session_started_at);
+    root_hello_retry.complete();
+    let mut wire_format: Option<ImcpWireFormat> = None;
+    let mut next_unknown_request_at = session_started_at;
+    let mut unknown_request_uses_legacy = false;
     let mut child_hello_retries: HashMap<u8, DeviceHelloRetryState> = HashMap::new();
 
     state.push_log(
@@ -4785,20 +4818,37 @@ fn run_endpoint_listener_session(
                     .send(Err("Endpoint write was cancelled after timeout.".into()));
                 continue;
             }
-            let result = write_frame(&mut *port, &command.frame);
+            let result = write_frame_with_format(
+                &mut *port,
+                &command.frame,
+                wire_format.unwrap_or(ImcpWireFormat::Modern),
+            );
             if result.is_ok() {
                 state.record_imcp_frame(&endpoint.id, "tx", &command.frame);
             }
             let _ = command.reply.send(result.clone());
             result?;
         }
-        request_device_hello_if_due(&mut *port, &mut root_hello_retry)?;
-        request_due_child_device_hellos(&mut *port, &mut child_hello_retries)?;
+        if let Some(format) = wire_format {
+            request_device_hello_if_due(&mut *port, &mut root_hello_retry, format)?;
+        } else if Instant::now() >= next_unknown_request_at {
+            let format = if unknown_request_uses_legacy {
+                ImcpWireFormat::Legacy
+            } else {
+                ImcpWireFormat::Modern
+            };
+            request_device_hello(&mut *port, format)?;
+            unknown_request_uses_legacy = !unknown_request_uses_legacy;
+            next_unknown_request_at = Instant::now() + Duration::from_millis(150);
+        }
+        let active_format = wire_format.unwrap_or(ImcpWireFormat::Modern);
+        request_due_child_device_hellos(&mut *port, &mut child_hello_retries, active_format)?;
         advance_hub_discovery(
             &mut *port,
             &mut pending_hub_discoveries,
             &mut queued_hub_discoveries,
             Instant::now(),
+            active_format,
         )?;
         drain_display_commands(
             &mut *port,
@@ -4806,27 +4856,23 @@ fn run_endpoint_listener_session(
             known_devices,
             state,
             app,
+            active_format,
         )?;
 
         match port.read(&mut serial_buffer) {
             Ok(bytes_read) if bytes_read > 0 => {
-                parser
-                    .write_data(&serial_buffer[..bytes_read])
-                    .map_err(|error| {
-                        format!(
-                            "Failed to parse IMCP frame on {}: {error:?}",
-                            endpoint.address
-                        )
-                    })?;
-
-                while let Some(frame) = parser.next_frame() {
-                    let frame = match frame {
-                        Ok(frame) => frame,
+                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
+                    let (frame_format, frame) = match parsed {
+                        Ok(parsed) => parsed,
                         Err(error) => {
-                            state.record_imcp_decode_error(&endpoint.id, format!("{error:?}"));
+                            state.record_imcp_decode_error(&endpoint.id, error);
                             continue;
                         }
                     };
+                    if wire_format.is_none() {
+                        wire_format = Some(frame_format);
+                        root_hello_retry = DeviceHelloRetryState::new(Instant::now());
+                    }
                     state.record_imcp_frame(&endpoint.id, "rx", &frame);
 
                     let frame_received_at = Instant::now();
@@ -4838,7 +4884,7 @@ fn run_endpoint_listener_session(
                                 continue;
                             }
                             let address = address_allocator.allocate_for_join(*join_id)?;
-                            write_frame(
+                            write_frame_with_format(
                                 &mut *port,
                                 &new_frame(
                                     Address::Unicast(0x00),
@@ -4848,6 +4894,7 @@ fn run_endpoint_listener_session(
                                         id: *join_id,
                                     },
                                 ),
+                                frame_format,
                             )?;
                             record_pending_child_join(
                                 &mut pending_hub_discoveries,
@@ -4863,13 +4910,14 @@ fn run_endpoint_listener_session(
                                 Some(frame.from_address()),
                                 frame.from_address(),
                             )? {
-                                write_frame(
+                                write_frame_with_format(
                                     &mut *port,
                                     &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
                                         FramePayload::Ack(frame.sequence()),
                                     ),
+                                    frame_format,
                                 )?;
 
                                 let source_address = frame.from_address();
@@ -4932,6 +4980,7 @@ fn run_endpoint_listener_session(
                                         &mut *port,
                                         source_address,
                                         retry,
+                                        frame_format,
                                     )?;
                                     let request = QueuedHubDiscovery::new(
                                         source_address,
@@ -4949,6 +4998,7 @@ fn run_endpoint_listener_session(
                                             &mut pending_hub_discoveries,
                                             &mut queued_hub_discoveries,
                                             frame_received_at,
+                                            frame_format,
                                         )?;
                                     }
                                 }
@@ -4962,13 +5012,14 @@ fn run_endpoint_listener_session(
                             };
 
                             if let AppPacketKind::ControlEvent(control_event) = kind {
-                                write_frame(
+                                write_frame_with_format(
                                     &mut *port,
                                     &new_frame(
                                         Address::Unicast(frame.from_address()),
                                         IMCP_MASTER_ADDRESS,
                                         FramePayload::Ack(frame.sequence()),
                                     ),
+                                    frame_format,
                                 )?;
                                 let source_address = frame.from_address();
                                 let Some(device) = known_devices.get(&source_address) else {
@@ -5017,6 +5068,7 @@ fn run_endpoint_listener_session(
                     &mut pending_hub_discoveries,
                     &mut queued_hub_discoveries,
                     Instant::now(),
+                    active_format,
                 )?;
             }
             Err(error) => {
@@ -5303,6 +5355,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imcp_compat::encode_frame;
 
     #[test]
     fn parse_mcp_cli_overrides_accepts_flags() {
@@ -5857,12 +5910,11 @@ mod tests {
             thread::spawn(move || probe_endpoint_root_device_on_port(port, &endpoint));
 
         let mut serial_buffer = [0u8; 64];
-        let mut rx_buffer = [0u8; 256];
-        let mut frame_buffer = [0u8; 256];
-        let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+        let mut parser = CompatFrameParser::new();
         let mut requests_seen = 0;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut hello_sent = false;
+        let mut response_format = None;
 
         while Instant::now() < deadline {
             let bytes_read = match master.read(&mut serial_buffer) {
@@ -5872,12 +5924,9 @@ mod tests {
                 Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => continue,
                 Err(error) => panic!("failed to read PTY master: {error}"),
             };
-            parser
-                .write_data(&serial_buffer[..bytes_read])
-                .expect("manager request should be parseable");
 
-            while let Some(frame) = parser.next_frame() {
-                let frame = frame.expect("manager request should decode");
+            for parsed in parser.feed(&serial_buffer[..bytes_read]) {
+                let (frame_format, frame) = parsed.expect("manager request should decode");
                 let is_request = matches!(
                     frame.payload(),
                     FramePayload::Set(payload)
@@ -5895,9 +5944,11 @@ mod tests {
                 }
 
                 requests_seen += 1;
-                if requests_seen != 2 {
+                if requests_seen == 1 {
+                    assert_eq!(frame_format, ImcpWireFormat::Modern);
                     continue;
                 }
+                assert_eq!(frame_format, ImcpWireFormat::Legacy);
 
                 let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
                     device_id: 0x0059,
@@ -5920,11 +5971,12 @@ mod tests {
                     0x02,
                     FramePayload::Set(hello),
                 );
-                let mut encoded = [0u8; MAX_ENCODED_FRAME_SIZE];
-                let encoded_len = hello_frame.encode(&mut encoded).expect("DeviceHello frame");
+                let encoded = encode_frame(&hello_frame, frame_format)
+                    .expect("DeviceHello should encode for the probed format");
                 master
-                    .write_all(&encoded[..encoded_len])
+                    .write_all(&encoded)
                     .expect("DeviceHello should cross PTY");
+                response_format = Some(frame_format);
                 hello_sent = true;
                 break;
             }
@@ -5939,9 +5991,13 @@ mod tests {
         let probe = probe_thread
             .join()
             .expect("probe thread")
-            .expect("second request should succeed");
+            .expect("legacy fallback request should succeed");
         assert!(hello_sent, "manager should send a second request");
         assert_eq!(probe.root.device_id, "0000000000000059");
+        assert_eq!(
+            probe.wire_format,
+            response_format.expect("legacy response format")
+        );
         assert_eq!(requests_seen, 2);
     }
 
