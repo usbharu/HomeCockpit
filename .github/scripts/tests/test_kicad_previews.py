@@ -1,8 +1,11 @@
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tarfile as real_tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +15,23 @@ spec = importlib.util.spec_from_file_location(
 )
 previews = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(previews)
+
+
+def legacy_tarfile():
+    """A tarfile-like module without the Python 3.12 data_filter attribute."""
+    return types.SimpleNamespace(open=real_tarfile.open, TarError=real_tarfile.TarError)
+
+
+def make_tar(entries):
+    buffer = io.BytesIO()
+    with real_tarfile.open(fileobj=buffer, mode="w") as archive:
+        for info, payload in entries:
+            if payload is None:
+                archive.addfile(info)
+            else:
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
 
 
 class SelectionTests(unittest.TestCase):
@@ -144,50 +164,63 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("--mirror", export.call_args_list[0].args[0])
         self.assertIn("--mirror", export.call_args_list[1].args[0])
 
-    def test_snapshot_falls_back_when_extractall_filter_is_unsupported(self):
-        import io
-        import tarfile as real_tarfile
-
-        buffer = io.BytesIO()
-        with real_tarfile.open(fileobj=buffer, mode="w") as archive:
-            payload = b"hello"
-            info = real_tarfile.TarInfo("nested/file.txt")
-            info.size = len(payload)
-            archive.addfile(info, io.BytesIO(payload))
-        tar_bytes = buffer.getvalue()
-        calls = []
-        original_open = previews.tarfile.open
-
-        class LegacyContents:
-            def __init__(self, inner):
-                self.inner = inner
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def extractall(self, path, **kwargs):
-                calls.append(kwargs)
-                if kwargs.get("filter") == "data":
-                    raise TypeError("extractall() got an unexpected keyword argument 'filter'")
-                return self.inner.extractall(path)
-
+    def run_snapshot_legacy(self, tar_bytes, expect_error=False):
         def fake_run(command, stdout=None, check=False):
             self.assertEqual(command[:2], ["git", "archive"])
             stdout.write(tar_bytes)
 
-        def fake_open(*args, **kwargs):
-            return LegacyContents(original_open(*args, **kwargs))
-
-        with tempfile.TemporaryDirectory() as temporary:
-            destination = Path(temporary) / "workspace"
-            with patch.object(previews.subprocess, "run", side_effect=fake_run), \
-                    patch.object(previews.tarfile, "open", side_effect=fake_open):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        destination = root / "workspace"
+        with patch.object(previews.subprocess, "run", side_effect=fake_run), \
+                patch.object(previews, "tarfile", legacy_tarfile()):
+            if expect_error:
+                with self.assertRaises(real_tarfile.TarError):
+                    previews.snapshot("HEAD", destination)
+            else:
                 previews.snapshot("HEAD", destination)
-            self.assertEqual((destination / "nested" / "file.txt").read_bytes(), b"hello")
-        self.assertEqual(calls, [{"filter": "data"}, {}])
+        return root, destination
+
+    def test_snapshot_falls_back_when_filter_is_unavailable(self):
+        payload = b"hello"
+        tar_bytes = make_tar([(real_tarfile.TarInfo("nested/file.txt"), payload)])
+        _, destination = self.run_snapshot_legacy(tar_bytes)
+        self.assertEqual((destination / "nested" / "file.txt").read_bytes(), payload)
+
+    def test_legacy_extraction_rejects_parent_traversal_before_extracting(self):
+        tar_bytes = make_tar([
+            (real_tarfile.TarInfo("safe.txt"), b"safe"),
+            (real_tarfile.TarInfo("../escape.txt"), b"bad"),
+        ])
+        root, destination = self.run_snapshot_legacy(tar_bytes, expect_error=True)
+        self.assertFalse((root / "escape.txt").exists())
+        self.assertFalse((destination / "safe.txt").exists())
+
+    def test_legacy_extraction_rejects_absolute_paths_and_links(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        absolute = Path(outside.name) / "absolute.txt"
+        symlink = real_tarfile.TarInfo("link")
+        symlink.type = real_tarfile.SYMTYPE
+        symlink.linkname = "../escape"
+        hardlink = real_tarfile.TarInfo("hard")
+        hardlink.type = real_tarfile.LNKTYPE
+        hardlink.linkname = "safe.txt"
+        fifo = real_tarfile.TarInfo("fifo")
+        fifo.type = real_tarfile.FIFOTYPE
+        cases = [
+            ("absolute path", [(real_tarfile.TarInfo(str(absolute)), b"bad")]),
+            ("symlink", [(symlink, None)]),
+            ("hardlink", [(hardlink, None)]),
+            ("special file", [(fifo, None)]),
+        ]
+        for label, entries in cases:
+            with self.subTest(label=label):
+                root, destination = self.run_snapshot_legacy(make_tar(entries), expect_error=True)
+                self.assertFalse(absolute.exists())
+                self.assertFalse((root / "escape").exists())
+                self.assertEqual(list(destination.iterdir()), [])
 
     def test_failed_snapshot_keeps_the_other_side(self):
         files = {"main.kicad_pcb", "main.kicad_sch"}

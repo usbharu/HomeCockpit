@@ -1,8 +1,11 @@
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tarfile as real_tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +15,23 @@ spec = importlib.util.spec_from_file_location(
 )
 previews = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(previews)
+
+
+def legacy_tarfile():
+    """A tarfile-like module without the Python 3.12 data_filter attribute."""
+    return types.SimpleNamespace(open=real_tarfile.open, TarError=real_tarfile.TarError)
+
+
+def make_tar(entries):
+    buffer = io.BytesIO()
+    with real_tarfile.open(fileobj=buffer, mode="w") as archive:
+        for info, payload in entries:
+            if payload is None:
+                archive.addfile(info)
+            else:
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
 
 
 class SelectionTests(unittest.TestCase):
@@ -146,6 +166,61 @@ class RenderTests(unittest.TestCase):
             root = Path(temporary)
             with self.assertRaises(RuntimeError):
                 previews.render(entry, "after", root, root, "solidcraft-cli")
+
+    def run_snapshot_revision_legacy(self, tar_bytes, expect_error=False):
+        def fake_run(command, stdout=None, check=False):
+            self.assertEqual(command[:2], ["git", "archive"])
+            stdout.write(tar_bytes)
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        destination = root / "workspace"
+        with patch.object(previews.subprocess, "run", side_effect=fake_run), \
+                patch.object(previews, "tarfile", legacy_tarfile()):
+            if expect_error:
+                with self.assertRaises(real_tarfile.TarError):
+                    previews.snapshot_revision("HEAD", destination)
+            else:
+                previews.snapshot_revision("HEAD", destination)
+        return root, destination
+
+    def test_snapshot_revision_falls_back_when_filter_is_unavailable(self):
+        payload = b"design"
+        tar_bytes = make_tar([(real_tarfile.TarInfo("mechanical/part.sc"), payload)])
+        _, destination = self.run_snapshot_revision_legacy(tar_bytes)
+        self.assertEqual((destination / "mechanical" / "part.sc").read_bytes(), payload)
+
+    def test_snapshot_revision_rejects_unsafe_archive_members(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        absolute = Path(outside.name) / "absolute.sc"
+        symlink = real_tarfile.TarInfo("link.sc")
+        symlink.type = real_tarfile.SYMTYPE
+        symlink.linkname = "../escape.sc"
+        hardlink = real_tarfile.TarInfo("hard.sc")
+        hardlink.type = real_tarfile.LNKTYPE
+        hardlink.linkname = "safe.sc"
+        fifo = real_tarfile.TarInfo("fifo.sc")
+        fifo.type = real_tarfile.FIFOTYPE
+        cases = [
+            ("parent traversal", [
+                (real_tarfile.TarInfo("safe.sc"), b"safe"),
+                (real_tarfile.TarInfo("../escape.sc"), b"bad"),
+            ]),
+            ("absolute path", [(real_tarfile.TarInfo(str(absolute)), b"bad")]),
+            ("symlink", [(symlink, None)]),
+            ("hardlink", [(hardlink, None)]),
+            ("special file", [(fifo, None)]),
+        ]
+        for label, entries in cases:
+            with self.subTest(label=label):
+                root, destination = self.run_snapshot_revision_legacy(
+                    make_tar(entries), expect_error=True,
+                )
+                self.assertFalse((root / "escape.sc").exists())
+                self.assertFalse(absolute.exists())
+                self.assertEqual(list(destination.iterdir()), [])
 
     def test_failed_extraction_records_errors_without_rendering(self):
         entry = previews.select_designs({"a.sc"}, set(), {"a.sc"})[0]

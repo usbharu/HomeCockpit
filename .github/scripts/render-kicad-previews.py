@@ -90,17 +90,48 @@ def plan(base, head):
     return {"base": base, "head": head, "entries": entries, "skipped": skipped}
 
 
+def validate_tar_members(contents, destination):
+    """Validate members before an unfiltered extractall on Python < 3.12."""
+    root = destination.resolve()
+    for member in contents.getmembers():
+        name = member.name
+        if (
+            not name
+            or name in {".", ".."}
+            or name.startswith(("/", "\\"))
+            or (len(name) > 1 and name[1] == ":")
+            or "\\" in name
+        ):
+            raise tarfile.TarError(f"Unsafe archive member path: {name!r}")
+        parts = PurePosixPath(name).parts
+        if not parts or ".." in parts:
+            raise tarfile.TarError(f"Unsafe archive member path: {name!r}")
+        if member.issym() or member.islnk():
+            raise tarfile.TarError(f"Archive links are not allowed: {name!r}")
+        if not (member.isfile() or member.isdir()):
+            raise tarfile.TarError(f"Unsupported archive member type: {name!r}")
+        try:
+            (destination / name).resolve().relative_to(root)
+        except ValueError as error:
+            raise tarfile.TarError(f"Archive member escapes destination: {name!r}") from error
+
+
+def extract_archive(contents, destination):
+    if hasattr(tarfile, "data_filter"):
+        contents.extractall(destination, filter="data")
+        return
+    # Python < 3.12 has no extraction filter, so validate every member first.
+    validate_tar_members(contents, destination)
+    contents.extractall(destination)
+
+
 def snapshot(revision, destination):
     destination.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "archive", revision], stdout=archive, check=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as contents:
-            try:
-                contents.extractall(destination, filter="data")
-            except TypeError:
-                # Python < 3.12 has no extraction filter; CI uses 3.12+.
-                contents.extractall(destination)
+            extract_archive(contents, destination)
 
 
 def run_kicad(arguments, workspace, output, project_dir=None):
