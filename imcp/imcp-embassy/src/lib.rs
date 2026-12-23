@@ -41,6 +41,10 @@ impl<'ch, M: RawMutex, const N: usize> Receiver for EmbassyReceiver<'ch, M, N> {
     async fn receive(&mut self) -> Result<Frame, Self::Error> {
         Ok(self.receiver.receive().await)
     }
+
+    fn try_receive_urgent(&mut self) -> Result<Option<Frame>, Self::Error> {
+        Ok(self.receiver.try_receive().ok())
+    }
 }
 
 impl<'ch, M: RawMutex, const N: usize> SyncSender<TrySendError<Frame>>
@@ -236,6 +240,57 @@ mod tests {
             let frame = imcp.read_tick(&data).await.unwrap().unwrap();
             assert_eq!(frame.payload().frame_type(), FrameType::SetAddress);
             assert_eq!(imcp.address(), 2);
+        });
+    }
+
+    #[test]
+    fn new_adapters_send_and_receive_frames() {
+        block_on(async {
+            use imcp::channel::{Receiver, Sender};
+
+            static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 2> = Channel::new();
+            let (mut sender, mut receiver) =
+                crate::new(FRAME_CHANNEL.sender(), FRAME_CHANNEL.receiver());
+            let frame = Frame::with_seq(Address::Unicast(0x01), 0x02, 7, FramePayload::Ping);
+
+            Sender::send(&mut sender, frame.clone()).await.unwrap();
+            let received = Receiver::receive(&mut receiver).await.unwrap();
+
+            assert_eq!(received, frame);
+        });
+    }
+
+    #[test]
+    fn full_channel_reports_full_and_try_receive_urgent_drains_frames() {
+        block_on(async {
+            use embassy_sync::channel::TrySendError;
+            use imcp::channel::{Receiver, SyncReceiver, SyncSender};
+
+            static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 1> = Channel::new();
+            let (mut sender, mut receiver) =
+                crate::new(FRAME_CHANNEL.sender(), FRAME_CHANNEL.receiver());
+            let first = Frame::with_seq(Address::Unicast(0x01), 0x02, 8, FramePayload::Ping);
+            let second = Frame::with_seq(Address::Unicast(0x01), 0x02, 9, FramePayload::Ack(0xAA));
+
+            SyncSender::send(&mut sender, first.clone()).unwrap();
+            assert_eq!(
+                SyncSender::send(&mut sender, second.clone()),
+                Err(TrySendError::Full(second.clone()))
+            );
+            assert_eq!(
+                Receiver::try_receive_urgent(&mut receiver).unwrap(),
+                Some(first.clone())
+            );
+            assert_eq!(Receiver::try_receive_urgent(&mut receiver).unwrap(), None);
+            SyncSender::send(&mut sender, second.clone()).unwrap();
+            assert_eq!(
+                Receiver::try_receive_urgent(&mut receiver).unwrap(),
+                Some(second)
+            );
+            assert_eq!(
+                SyncReceiver::receive(&mut receiver),
+                Err(embassy_sync::channel::TryReceiveError::Empty)
+            );
         });
     }
 }
