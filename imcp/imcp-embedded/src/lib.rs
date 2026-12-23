@@ -21,7 +21,9 @@ const MAX_ENCODED_FRAME_BYTES: u64 = 278;
 const BUS_IDLE_TIMEOUT_PERIODS: u64 = 64;
 const MIN_BUS_IDLE_TIMEOUT_US: u64 = 1_000;
 const MAX_BUS_IDLE_TIMEOUT_US: u64 = 10_000_000;
-const TX_COMPLETION_BYTE_TIMES: u64 = 64;
+// Covers the 64-byte BufferedUart software TX buffer plus the 32-byte PL011
+// TX FIFO with margin, and grows with the maximum encoded IMCP frame.
+const TX_COMPLETION_BYTE_TIMES: u64 = MAX_ENCODED_FRAME_BYTES + 64;
 const MIN_TX_COMPLETION_TIMEOUT_US: u64 = 10_000;
 const MIN_TX_POLL_INTERVAL_US: u64 = 10;
 const MAX_TX_POLL_INTERVAL_US: u64 = 1_000;
@@ -248,9 +250,13 @@ where
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        Write::flush(&mut self.uart)
-            .await
-            .map_err(ImcpEmbeddedError::Uart)
+        with_timeout(
+            Duration::from_micros(self.tx_completion_timeout_micro),
+            Write::flush(&mut self.uart),
+        )
+        .await
+        .map_err(|_| ImcpEmbeddedError::TxTimeout)?
+        .map_err(ImcpEmbeddedError::Uart)
     }
 }
 
@@ -361,6 +367,7 @@ mod tests {
         tx_uart_error: bool,
         fail_write: bool,
         pending_write: bool,
+        pending_flush: bool,
         wait_bus_idle_calls: usize,
         wait_tx_complete_calls: usize,
     }
@@ -399,6 +406,9 @@ mod tests {
         }
 
         async fn flush(&mut self) -> Result<(), Self::Error> {
+            if self.state.borrow().pending_flush {
+                return core::future::pending::<Result<(), Self::Error>>().await;
+            }
             Ok(())
         }
     }
@@ -612,6 +622,40 @@ mod tests {
             (super::MIN_TX_POLL_INTERVAL_US..=super::MAX_TX_POLL_INTERVAL_US)
                 .contains(&extreme.tx_poll_interval_micro)
         );
+    }
+
+    #[test]
+    fn tx_completion_timeout_covers_max_frames_at_115200_and_9600() {
+        for (baud_rate, byte_times) in [(115_200u32, 278u64), (9_600, 96)] {
+            let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+            let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+            let embedded = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), baud_rate)
+                .expect("valid baud rate");
+            let required_us = embedded.byte_time_micro.saturating_mul(byte_times);
+            assert!(
+                embedded.tx_completion_timeout_micro > required_us,
+                "baud {baud_rate} timeout {} should exceed {required_us} us",
+                embedded.tx_completion_timeout_micro
+            );
+        }
+    }
+
+    #[test]
+    fn flush_reports_tx_timeout_when_the_uart_never_flushes() {
+        block_on(async {
+            let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+            let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+            let mut embedded =
+                new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), MAX_BAUD_RATE)
+                    .expect("valid baud rate");
+            assert!(embedded.tx_completion_timeout_micro <= 20_000);
+            embedded.flush().await.expect("normal flush succeeds");
+
+            uart_state.borrow_mut().pending_flush = true;
+            let result = embedded.flush().await;
+
+            assert!(matches!(result, Err(ImcpEmbeddedError::TxTimeout)));
+        });
     }
 
     #[test]
