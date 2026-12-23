@@ -4699,7 +4699,6 @@ fn now_iso8601() -> String {
 pub fn run() {
     let mcp_cli = parse_mcp_cli_overrides(std::env::args().skip(1));
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
         .setup(move |app| {
             let app_handle = app.handle().clone();
