@@ -139,7 +139,7 @@ cargo clippy --locked --workspace --lib --bins -- -D warnings
 ```powershell
 cd firmware\upper_panel_ddi
 cargo build --locked --release --target thumbv6m-none-eabi --bin upper_panel_ddi
-cargo fmt --all -- --check
+cargo fmt --package upper_panel_ddi -- --check
 cargo clippy --locked --target thumbv6m-none-eabi --bin upper_panel_ddi -- -D warnings
 ```
 
@@ -169,6 +169,7 @@ JOIN/SetAddress/ACK、`DeviceHello`、button event の順に観測してくだ�
 ## `probe-run` からの移行
 
 以前の runner は `probe-run --chip RP2040` でした。`probe-run` はメンテナンスモードの
-ため、現在は後継の `probe-rs run --chip RP2040` を使用します。runner では Probe ID、
-接続速度、`--connect-under-reset` を固定せず、接続環境に応じた指定をコマンドラインから
-追加できるようにしています。
+ため、現在は後継の `probe-rs run --chip RP2040` を使用します。Probe ID と接続速度は
+runner に固定せず、接続環境に応じた指定をコマンドラインから追加できるようにしています。
+RP235x の runner は `.cargo/config.toml` に `--protocol swd --connect-under-reset` を
+固定していますが、Probe ID と接続速度は同様に固定していません。

@@ -13,7 +13,7 @@ Keep the investigation centered on DCS-BIOS. Manager details are only an integra
 - Read `references/connection-debug.md` for installation, LAN/multicast/unicast checks, or a no-packet diagnosis.
 - Read `references/control-identifiers.md` for generic control-identifier lookup, the GitHub fallback when DCS is unavailable locally, and the F/A-18C example.
 - Read `references/homecockpit.md` only when changing or interpreting Manager code.
-- Run `scripts/detect_dcs_bios.py` for a live export check; do not write a new socket probe.
+- Run `scripts/detect_dcs_bios.py` (requires Python 3) for a live export check; do not write a new socket probe.
 
 ## Core model
 

@@ -29,7 +29,7 @@ kicad-cli sym upgrade HomeCockpit.kicad_sym
 - 各基板プロジェクトの `sym-lib-table` / `fp-lib-table` からは `${KIPRJMOD}` 相対（例: `${KIPRJMOD}/../../../HomeCockpit.kicad_sym`、`${KIPRJMOD}/../../../Library.pretty`）で参照します。個人環境の絶対パスは登録せず、標準ライブラリは `${KICAD10_SYMBOL_DIR}` / `${KICAD10_FOOTPRINT_DIR}` から解決します。
 - 新規プロジェクトの `sym-lib-table` / `fp-lib-table` は追跡対象です。ログやバックアップなどの生成物は各プロジェクトの `.gitignore` で除外し、root の `.gitignore` でライブラリテーブルを一律除外しません。
 - ライブラリ内のシンボル名・フットプリント名はファイル名と一致させます（例: `Library.pretty/AE-RP2040.kicad_mod` の footprint `AE-RP2040`、`HomeCockpit.kicad_sym` の symbol `AE-RP2040`）。
-- 共有シンボル・フットプリント・ライブラリテーブルを変更すると、CI の `kicad-button` / `kicad-main-board` と `KiCad previews` が全プロジェクトを対象に実行されます。変更後は各プロジェクトの ERC/DRC で error 0 を確認してください。
+- 共有ライブラリ（[`HomeCockpit.kicad_sym`](../HomeCockpit.kicad_sym) / `Library.pretty/*`）を変更すると、CI の `kicad-button` / `kicad-main-board` と `KiCad previews` の両方が全プロジェクトを対象に実行されます。各プロジェクト内の `sym-lib-table` / `fp-lib-table` の変更は、`ci.yml` では該当プロジェクトの job（ボタン基板は `kicad-button`、メイン基板は `kicad-main-board`）のみを実行し、`KiCad previews` では全プロジェクトを対象に再描画します。変更後は各プロジェクトの ERC/DRC で error 0 を確認してください。
 
 ## 重複パッドを持つタクトスイッチ
 

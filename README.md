@@ -64,11 +64,13 @@ make check-all
 
 | ターゲット | 内容 |
 | --- | --- |
-| `make check-rust` | 独立した各 Cargo project の test / format / Clippy |
+| `make check-rust` | 独立した各 Cargo project の test / format / Clippy（`upper_panel_ddi` はホスト test / fmt のみ） |
 | `make check-scripts` | `.github/scripts` の Python / Node 単体テスト |
 | `make check-manager` | Manager frontend の依存インストールと production build |
 | `make check-all` | 上記すべて |
 | `make check-imcp` など | 個別 Cargo project のみ検証 |
+
+`make check-rust` が `firmware/upper_panel_ddi` で実行するのはホスト向けの test と fmt のみです。RP2040（`thumbv6m-none-eabi`）/ RP235x（`thumbv8m.main-none-eabihf`）向けのクロスビルド・Clippy、Kani 証明、`cargo-mutants` は `make` の対象外で、[CI workflow](.github/workflows/ci.yml) の各 job で実行します。
 
 実機ファームウェアのビルド・書き込み・観測手順は [`firmware/upper_panel_ddi/README.md`](firmware/upper_panel_ddi/README.md) と [`firmware/AGENTS.md`](firmware/AGENTS.md) を参照してください。ハードウェア実機を使っていない検証は、実機確認済みとして扱いません。
 
