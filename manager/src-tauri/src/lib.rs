@@ -73,6 +73,9 @@ fn next_imcp_sequence() -> u32 {
 fn new_frame(to: Address, from: u8, payload: FramePayload) -> Frame {
     Frame::with_seq(to, from, next_imcp_sequence(), payload)
 }
+const IMCP_SERIAL_READ_BUFFER_SIZE: usize = 512;
+const IMCP_PARSER_RX_BUFFER_SIZE: usize = 1024;
+const IMCP_PARSER_FRAME_BUFFER_SIZE: usize = 256;
 const IMCP_ROOT_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const IMCP_CHILD_ENUMERATION_TIMEOUT: Duration = Duration::from_millis(600);
 const IMCP_READ_TIMEOUT: Duration = Duration::from_millis(50);
@@ -723,6 +726,24 @@ struct KnownRuntimeDevice {
     gateway_id: Option<String>,
     gateway_display_name: Option<String>,
     is_root: bool,
+    last_control_seq: Option<u16>,
+}
+
+fn should_accept_control_event_seq(last_seq: &mut Option<u16>, incoming_seq: u16) -> bool {
+    match *last_seq {
+        None => {
+            *last_seq = Some(incoming_seq);
+            true
+        }
+        Some(previous) => {
+            if incoming_seq != previous && incoming_seq.wrapping_sub(previous) < 0x8000 {
+                *last_seq = Some(incoming_seq);
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -960,6 +981,7 @@ fn known_runtime_devices_for_endpoint(
                     gateway_id: device.gateway_id.clone(),
                     gateway_display_name: device.gateway_display_name.clone(),
                     is_root: device.connection_kind != "hub-child",
+                    last_control_seq: None,
                 },
             ))
         })
@@ -1025,6 +1047,10 @@ fn reconcile_known_runtime_device(
         })
         .collect::<Vec<_>>();
 
+    let preserved_last_control_seq = known_devices
+        .get(&source_address)
+        .filter(|device| device.device_id == probed.device_id)
+        .and_then(|device| device.last_control_seq);
     for address in stale_addresses {
         known_devices.remove(&address);
         allocator.release_address(address);
@@ -1039,6 +1065,7 @@ fn reconcile_known_runtime_device(
             gateway_id: gateway.map(|(id, _)| id.clone()),
             gateway_display_name: gateway.map(|(_, display_name)| display_name.clone()),
             is_root,
+            last_control_seq: preserved_last_control_seq,
         },
     );
 }
@@ -2506,10 +2533,16 @@ async fn refresh_devices(
     let endpoints = runtime.device_endpoints.lock().unwrap().clone();
     let endpoints = sanitize_device_endpoints(endpoints);
     let count_endpoints = endpoints.len();
-    let result =
-        tauri::async_runtime::spawn_blocking(move || list_devices_for_endpoints(&endpoints))
-            .await
-            .map_err(|error| format!("Failed to join device scan task: {error}"))?;
+    let (result, warnings) = tauri::async_runtime::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        let result = list_devices_for_endpoints(&endpoints, &mut warnings);
+        (result, warnings)
+    })
+    .await
+    .map_err(|error| format!("Failed to join device scan task: {error}"))?;
+    for warning in warnings {
+        runtime.push_log(&app, "WARN", "devices", warning);
+    }
     let devices = result?;
 
     let count_devices = devices.len();
@@ -2719,6 +2752,7 @@ trait DeviceEndpointProvider {
     fn list_devices(
         &self,
         endpoint: &DeviceEndpointConfig,
+        warnings: &mut Vec<String>,
     ) -> Result<Vec<ManagedDeviceSummary>, String>;
 }
 
@@ -2732,13 +2766,15 @@ impl DeviceEndpointProvider for SerialImcpEndpointProvider {
     fn list_devices(
         &self,
         endpoint: &DeviceEndpointConfig,
+        warnings: &mut Vec<String>,
     ) -> Result<Vec<ManagedDeviceSummary>, String> {
-        enumerate_serial_endpoint(endpoint)
+        enumerate_serial_endpoint(endpoint, warnings)
     }
 }
 
 fn list_devices_for_endpoints(
     device_endpoints: &[DeviceEndpointConfig],
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
     let providers: [&dyn DeviceEndpointProvider; 1] = [&SerialImcpEndpointProvider];
     let mut devices = Vec::new();
@@ -2753,7 +2789,7 @@ fn list_devices_for_endpoints(
             .find(|provider| provider.supports(endpoint))
             .ok_or_else(|| format!("No provider found for endpoint '{}'.", endpoint.name))?;
 
-        match provider.list_devices(endpoint) {
+        match provider.list_devices(endpoint, warnings) {
             Ok(mut discovered) => devices.append(&mut discovered),
             Err(error) => {
                 devices.push(unavailable_device_summary(endpoint, error));
@@ -2766,6 +2802,7 @@ fn list_devices_for_endpoints(
 
 fn enumerate_serial_endpoint(
     endpoint: &DeviceEndpointConfig,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
     let probe = probe_endpoint_root_device(endpoint)?;
     let root_connection_kind = if probe.root.device_kind == DeviceKind::ImcpHub {
@@ -2785,7 +2822,8 @@ fn enumerate_serial_endpoint(
 
     if should_enumerate_children {
         let mut probe = probe;
-        let children = enumerate_children_via_hub(&mut *probe.port, endpoint, &probe.root)?;
+        let children =
+            enumerate_children_via_hub(&mut *probe.port, endpoint, &probe.root, warnings)?;
         devices.extend(children.into_iter().map(|child| {
             probed_device_to_summary(
                 endpoint,
@@ -2969,9 +3007,9 @@ fn probe_endpoint_root_device_on_port(
     let _ = port.clear(serialport::ClearBuffer::All);
 
     let started_at = Instant::now();
-    let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
+    let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
+    let mut rx_buffer = [0u8; IMCP_PARSER_RX_BUFFER_SIZE];
+    let mut frame_buffer = [0u8; IMCP_PARSER_FRAME_BUFFER_SIZE];
     let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
     let mut assigned_address: Option<u8> = None;
     let mut hello_retry = DeviceHelloRetryState::new(started_at);
@@ -3048,11 +3086,12 @@ fn enumerate_children_via_hub(
     port: &mut dyn serialport::SerialPort,
     endpoint: &DeviceEndpointConfig,
     hub: &ProbedImcpDevice,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<ProbedImcpDevice>, String> {
     let started_at = Instant::now();
-    let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
+    let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
+    let mut rx_buffer = [0u8; IMCP_PARSER_RX_BUFFER_SIZE];
+    let mut frame_buffer = [0u8; IMCP_PARSER_FRAME_BUFFER_SIZE];
     let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
     let mut children = Vec::new();
     let mut seen_device_ids = HashSet::new();
@@ -3081,25 +3120,35 @@ fn enumerate_children_via_hub(
                     };
 
                     if let FramePayload::Set(payload) = frame.payload() {
-                        if let Some(probed) = decode_device_hello(
+                        let probed = match decode_device_hello(
                             payload.as_slice(),
                             Some(frame.from_address()),
                             frame.from_address(),
-                        )? {
-                            write_frame(
-                                port,
-                                &new_frame(
-                                    Address::Unicast(frame.from_address()),
-                                    IMCP_MASTER_ADDRESS,
-                                    FramePayload::Ack(frame.sequence()),
-                                ),
-                            )?;
-
-                            if probed.device_id != hub.device_id
-                                && seen_device_ids.insert(probed.device_id.clone())
-                            {
-                                children.push(probed);
+                        ) {
+                            Ok(Some(probed)) => probed,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                warnings.push(format!(
+                                    "Ignoring HCP packet on {} from IMCP address {}: {error}",
+                                    endpoint.address,
+                                    frame.from_address()
+                                ));
+                                continue;
                             }
+                        };
+                        write_frame(
+                            port,
+                            &new_frame(
+                                Address::Unicast(frame.from_address()),
+                                IMCP_MASTER_ADDRESS,
+                                FramePayload::Ack(frame.sequence()),
+                            ),
+                        )?;
+
+                        if probed.device_id != hub.device_id
+                            && seen_device_ids.insert(probed.device_id.clone())
+                        {
+                            children.push(probed);
                         }
                     }
                 }
@@ -3634,6 +3683,12 @@ fn decode_device_hello(
 ) -> Result<Option<ProbedImcpDevice>, String> {
     let kind = match decode_set_packet(payload) {
         Ok(kind) => kind,
+        Err(hcp::AppPacketError::UnsupportedVersion(version)) => {
+            return Err(format!(
+                "Unsupported HCP protocol version {version} (Manager expects HCP v{}).",
+                hcp::APP_PROTOCOL_VERSION
+            ))
+        }
         Err(_) => return Ok(None),
     };
 
@@ -4329,9 +4384,9 @@ fn run_endpoint_listener_session(
     })?;
     let _ = port.clear(serialport::ClearBuffer::All);
 
-    let mut serial_buffer = [0u8; 64];
-    let mut rx_buffer = [0u8; 256];
-    let mut frame_buffer = [0u8; 256];
+    let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
+    let mut rx_buffer = [0u8; IMCP_PARSER_RX_BUFFER_SIZE];
+    let mut frame_buffer = [0u8; IMCP_PARSER_FRAME_BUFFER_SIZE];
     let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
     let mut address_allocator = RuntimeAddressAllocator::from_known_devices(known_devices);
     let mut observed_hub_addresses: HashMap<String, u8> = HashMap::new();
@@ -4409,6 +4464,9 @@ fn run_endpoint_listener_session(
                                 continue;
                             }
                             let address = address_allocator.allocate_for_join(*join_id)?;
+                            if let Some(known) = known_devices.get_mut(&address) {
+                                known.last_control_seq = None;
+                            }
                             write_frame(
                                 &mut *port,
                                 &new_frame(
@@ -4429,11 +4487,28 @@ fn run_endpoint_listener_session(
                             );
                         }
                         FramePayload::Set(payload) => {
-                            if let Some(probed) = decode_device_hello(
+                            let probed = match decode_device_hello(
                                 payload.as_slice(),
                                 Some(frame.from_address()),
                                 frame.from_address(),
-                            )? {
+                            ) {
+                                Ok(Some(probed)) => Some(probed),
+                                Ok(None) => None,
+                                Err(error) => {
+                                    state.push_log(
+                                        app,
+                                        "WARN",
+                                        "devices",
+                                        format!(
+                                            "Ignoring HCP packet from IMCP address {} on {}: {error}",
+                                            frame.from_address(),
+                                            endpoint.address
+                                        ),
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Some(probed) = probed {
                                 write_frame(
                                     &mut *port,
                                     &new_frame(
@@ -4529,6 +4604,20 @@ fn run_endpoint_listener_session(
 
                             let kind = match decode_set_packet(payload.as_slice()) {
                                 Ok(kind) => kind,
+                                Err(hcp::AppPacketError::UnsupportedVersion(version)) => {
+                                    state.push_log(
+                                        app,
+                                        "WARN",
+                                        "devices",
+                                        format!(
+                                            "Unsupported HCP protocol version {version} from IMCP address {} on {} (Manager expects HCP v{}).",
+                                            frame.from_address(),
+                                            endpoint.address,
+                                            hcp::APP_PROTOCOL_VERSION
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 Err(_) => continue,
                             };
 
@@ -4542,7 +4631,7 @@ fn run_endpoint_listener_session(
                                     ),
                                 )?;
                                 let source_address = frame.from_address();
-                                let Some(device) = known_devices.get(&source_address) else {
+                                let Some(device) = known_devices.get_mut(&source_address) else {
                                     state.push_log(
                                         app,
                                         "WARN",
@@ -4553,6 +4642,21 @@ fn run_endpoint_listener_session(
                                     );
                                     continue;
                                 };
+                                if !should_accept_control_event_seq(
+                                    &mut device.last_control_seq,
+                                    control_event.seq,
+                                ) {
+                                    state.push_log(
+                                        app,
+                                        "DEBUG",
+                                        "devices",
+                                        format!(
+                                            "Ignoring duplicate or stale control event seq {} from device {}.",
+                                            control_event.seq, device.device_id
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 let physical_event = PhysicalControlEvent {
                                     endpoint_id: endpoint.id.clone(),
                                     source_address,
@@ -5004,6 +5108,146 @@ mod tests {
     }
 
     #[test]
+    fn should_accept_control_event_seq_handles_order_duplicates_and_wraparound() {
+        let mut last_seq = None;
+        assert!(should_accept_control_event_seq(&mut last_seq, 5));
+        assert_eq!(last_seq, Some(5));
+        assert!(!should_accept_control_event_seq(&mut last_seq, 5));
+        assert!(should_accept_control_event_seq(&mut last_seq, 6));
+        assert!(!should_accept_control_event_seq(&mut last_seq, 4));
+        assert_eq!(last_seq, Some(6));
+
+        let mut wrapped = Some(u16::MAX);
+        assert!(should_accept_control_event_seq(&mut wrapped, 0));
+        assert_eq!(wrapped, Some(0));
+        assert!(should_accept_control_event_seq(&mut wrapped, 1));
+        assert!(!should_accept_control_event_seq(&mut wrapped, u16::MAX));
+
+        let mut boundary = Some(0);
+        assert!(!should_accept_control_event_seq(&mut boundary, 0x8000));
+        assert!(should_accept_control_event_seq(&mut boundary, 0x7FFF));
+    }
+
+    #[test]
+    fn reconnect_and_duplicate_hello_control_event_seq_reset_rules() {
+        let mut known = HashMap::from([(
+            2,
+            KnownRuntimeDevice {
+                device_id: "device-a".to_string(),
+                control_count: 20,
+                gateway_id: None,
+                gateway_display_name: None,
+                is_root: true,
+                last_control_seq: Some(42),
+            },
+        )]);
+        let mut allocator = RuntimeAddressAllocator::from_known_devices(&known);
+        let device = runtime_device("device-a", DeviceKind::UpperPanelDdi);
+
+        reconcile_known_runtime_device(&mut known, &mut allocator, 2, &device, None, true);
+        assert_eq!(known[&2].last_control_seq, Some(42));
+
+        let mut new_device = runtime_device("device-a", DeviceKind::UpperPanelDdi);
+        new_device.assigned_address = Some(3);
+        reconcile_known_runtime_device(&mut known, &mut allocator, 3, &new_device, None, true);
+        assert_eq!(known[&3].last_control_seq, None);
+        assert!(!known.contains_key(&2));
+    }
+
+    #[test]
+    fn decode_device_hello_rejects_unsupported_hcp_versions() {
+        let hello = hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        };
+        let encoded = encode_set_packet(&AppPacketKind::DeviceHello(hello.clone()))
+            .expect("encode DeviceHello");
+        assert!(decode_device_hello(encoded.as_slice(), Some(2), 2)
+            .expect("current version")
+            .is_some());
+
+        let mut v1_envelope = encoded.clone();
+        v1_envelope[0] = 1;
+        let error = decode_device_hello(v1_envelope.as_slice(), Some(2), 2)
+            .expect_err("v1 envelope must be rejected");
+        assert!(
+            error.contains("Unsupported HCP protocol version 1")
+                && error.contains(&format!("HCP v{}", hcp::APP_PROTOCOL_VERSION)),
+            "{error}"
+        );
+
+        let mut v1_payload = encoded;
+        v1_payload[12] = 1;
+        let error = decode_device_hello(v1_payload.as_slice(), Some(2), 2)
+            .expect_err("v1 DeviceHello must be rejected");
+        assert!(
+            error.contains("Unsupported HCP protocol version 1"),
+            "{error}"
+        );
+
+        assert_eq!(
+            decode_device_hello(&[hcp::APP_PROTOCOL_VERSION, 0xFF], Some(2), 2),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn record_imcp_frame_marks_hcp_v1_packets_as_decode_errors() {
+        let state = RuntimeState::new();
+        let hello = AppPacketKind::DeviceHello(hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        });
+        let mut v1_envelope = encode_set_packet(&hello).expect("encode").to_vec();
+        v1_envelope[0] = 1;
+        let payload = heapless::Vec::from_slice(&v1_envelope).unwrap();
+        let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
+        state.record_imcp_frame("endpoint-a", "rx", &frame);
+
+        let mut v1_payload = encode_set_packet(&hello).expect("encode").to_vec();
+        v1_payload[12] = 1;
+        let payload = heapless::Vec::from_slice(&v1_payload).unwrap();
+        let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
+        state.record_imcp_frame("endpoint-a", "rx", &frame);
+
+        let entries = state.imcp_frame_trace.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries.iter() {
+            assert!(entry.hcp.is_none());
+            assert!(
+                entry
+                    .decode_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("UnsupportedVersion(1)")),
+                "{:?}",
+                entry.decode_error
+            );
+        }
+    }
+
+    #[test]
     fn old_manager_state_defaults_to_disabled_mcp() {
         let mut value = serde_json::to_value(PersistedManagerState::default()).unwrap();
         value.as_object_mut().unwrap().remove("mcpConfig");
@@ -5247,7 +5491,7 @@ mod tests {
             assigned_address: Some(2),
             device_kind: Some("Upper Panel DDI".to_string()),
             device_kind_id: Some("upper-panel-ddi".to_string()),
-            protocol_version: Some(2),
+            protocol_version: Some(hcp::APP_PROTOCOL_VERSION),
             device_id: Some("0123456789ABCDEF".to_string()),
             displays: Some(0),
             controls: Some(40),
@@ -5290,6 +5534,7 @@ mod tests {
                 gateway_id: Some(gateway.0.clone()),
                 gateway_display_name: Some(gateway.1.clone()),
                 is_root: false,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known_devices);
@@ -5324,6 +5569,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5334,6 +5580,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: false,
+                    last_control_seq: None,
                 },
             ),
         ]);
@@ -5355,6 +5602,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5365,6 +5613,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: false,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5375,6 +5624,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
         ]);
@@ -5384,7 +5634,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(3),
             device_kind: DeviceKind::UpperPanelDdi,
-            protocol_version: 2,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: "device-a".to_string(),
             displays: 0,
             controls: 40,
@@ -5413,6 +5663,7 @@ mod tests {
                 gateway_id: None,
                 gateway_display_name: None,
                 is_root: true,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known_devices);
@@ -5426,7 +5677,7 @@ mod tests {
                 firmware_version: "0.1.0".to_string(),
                 assigned_address: Some(source_address),
                 device_kind: DeviceKind::UpperPanelDdi,
-                protocol_version: 2,
+                protocol_version: hcp::APP_PROTOCOL_VERSION,
                 device_id: "device-a".to_string(),
                 displays: 0,
                 controls: 20,
@@ -5465,6 +5716,7 @@ mod tests {
                         gateway_id: None,
                         gateway_display_name: None,
                         is_root: false,
+                        last_control_seq: None,
                     },
                 )
             })
@@ -5521,7 +5773,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(2),
             device_kind: kind,
-            protocol_version: 2,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: id.to_string(),
             displays: 0,
             controls: 40,
@@ -5581,6 +5833,7 @@ mod tests {
                 gateway_id: None,
                 gateway_display_name: None,
                 is_root: true,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known);
@@ -5649,9 +5902,9 @@ mod tests {
         let probe_thread =
             thread::spawn(move || probe_endpoint_root_device_on_port(port, &endpoint));
 
-        let mut serial_buffer = [0u8; 64];
-        let mut rx_buffer = [0u8; 256];
-        let mut frame_buffer = [0u8; 256];
+        let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
+        let mut rx_buffer = [0u8; IMCP_PARSER_RX_BUFFER_SIZE];
+        let mut frame_buffer = [0u8; IMCP_PARSER_FRAME_BUFFER_SIZE];
         let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
         let mut requests_seen = 0;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -5695,7 +5948,7 @@ mod tests {
                 let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
                     device_id: 0x0059,
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 2,
+                    protocol_version: hcp::APP_PROTOCOL_VERSION,
                     firmware_version: hcp::Version {
                         major: 0,
                         minor: 1,
@@ -5770,7 +6023,7 @@ mod tests {
                     firmware_version: "1.2.3".to_string(),
                     assigned_address: Some(2),
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 2,
+                    protocol_version: hcp::APP_PROTOCOL_VERSION,
                     device_id: "1234".to_string(),
                     displays: 1,
                     controls: 40,
@@ -5797,7 +6050,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(assigned_address),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 2,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: device_id.to_string(),
             displays: 0,
             controls: 20,
@@ -6148,7 +6401,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(4),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 2,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: "0000000000001234".to_string(),
             displays: 0,
             controls: 20,

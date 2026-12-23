@@ -216,13 +216,7 @@ impl McpHandler {
                 let packet = args.get("packet").ok_or("packet is required")?.clone();
                 Ok(json!({"hex":hex_encode(&encode_hcp(&kind, packet)?)}))
             }
-            "hcp_decode" => {
-                let bytes = hex_decode(&field::<String>(&args, "hex")?)?;
-                to_value(
-                    hcp::decode_app_packet(&bytes)
-                        .map_err(|error| format!("HCP decode failed: {error:?}"))?,
-                )
-            }
+            "hcp_decode" => decode_hcp(&field::<String>(&args, "hex")?),
             "hcp_send" => {
                 let device_id: String = field(&args, "deviceId")?;
                 let kind: String = field(&args, "kind")?;
@@ -405,6 +399,13 @@ fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
                 .map_err(|_| format!("invalid hex at position {index}"))
         })
         .collect()
+}
+
+fn decode_hcp(value: &str) -> Result<Value, String> {
+    let bytes = hex_decode(value)?;
+    to_value(
+        hcp::decode_app_packet(&bytes).map_err(|error| format!("HCP decode failed: {error:?}"))?,
+    )
 }
 
 fn encode_hcp(kind: &str, packet: Value) -> Result<Vec<u8>, String> {
@@ -1114,6 +1115,41 @@ mod tests {
         });
         let bytes = encode_hcp("set", serde_json::to_value(&packet).unwrap()).unwrap();
         assert_eq!(hcp::decode_set_packet(&bytes).unwrap(), packet);
+    }
+
+    #[test]
+    fn hcp_decode_rejects_v1_envelope() {
+        let packet = AppPacketKind::ControlEvent(ControlEvent {
+            seq: 0,
+            control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+            event: ControlValue::RequestDeviceHello,
+        });
+        let mut bytes = encode_set_packet(&packet).unwrap().to_vec();
+        bytes[0] = 1;
+        let error = decode_hcp(&hex_encode(&bytes)).expect_err("v1 envelope must be rejected");
+        assert!(error.contains("UnsupportedVersion(1)"), "{error}");
+    }
+
+    #[test]
+    fn hcp_encode_rejects_device_hello_protocol_version_1() {
+        let packet = AppPacketKind::DeviceHello(hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: 1,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        });
+        let error = encode_hcp("set", serde_json::to_value(&packet).unwrap())
+            .expect_err("v1 DeviceHello must be rejected");
+        assert!(error.contains("UnsupportedVersion(1)"), "{error}");
     }
 
     #[test]
