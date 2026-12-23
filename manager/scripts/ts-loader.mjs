@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -6,15 +6,23 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const managerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcRoot = path.join(managerRoot, "src");
 
+function isExistingFile(candidate) {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveTsFile(candidate) {
-  if (existsSync(candidate)) {
+  if (isExistingFile(candidate)) {
     return candidate;
   }
-  if (existsSync(`${candidate}.ts`)) {
+  if (isExistingFile(`${candidate}.ts`)) {
     return `${candidate}.ts`;
   }
   const indexFile = path.join(candidate, "index.ts");
-  if (existsSync(indexFile)) {
+  if (isExistingFile(indexFile)) {
     return indexFile;
   }
   return null;
