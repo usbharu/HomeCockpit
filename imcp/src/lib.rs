@@ -36,44 +36,7 @@ pub type EncodedFrame = Vec<u8, MAX_ENCODED_FRAME_SIZE>;
 #[cfg(feature = "defmt")]
 use defmt::{info, trace}; // Format トレイトもインポート
 
-// "defmt" フィーチャーが無効な場合 (ログを出力しない)
-#[cfg(not(feature = "defmt"))]
-mod defmt_dummy {
-    // defmt::Format を実装できるようにダミーのトレイトを定義
-    #[allow(dead_code)]
-    pub trait Format {}
-    impl<T> Format for &T {}
-    impl<T> Format for &mut T {}
-    // 他、必要な型に対してもダミー実装を追加
-    impl Format for u32 {}
-    impl Format for bool {}
-    // ...
-
-    // ログマクロを「何もしない」ものとして定義
-    #[macro_export]
-    macro_rules! info {
-        ($($arg:tt)*) => {
-            #[cfg(feature="test-utils")]
-            println!("[INFO] {}", format_args!($($arg)*));
-        };
-    }
-    #[macro_export]
-    macro_rules! warn {
-        ($($arg:tt)*) => {
-            #[cfg(feature="test-utils")]
-            println!("[WARN] {}", format_args!($($arg)*));
-        };
-    }
-    #[macro_export]
-    macro_rules! trace {
-        ($($arg:tt)*) => {
-            #[cfg(feature="test-utils")]
-             println!("[TRACE] {}", format_args!($($arg)*));
-        };
-    }
-}
-
-#[derive(PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientState {
     NotReady,
     Joining(u32),
@@ -358,13 +321,44 @@ fn expected_sender(frame: &Frame) -> u8 {
     }
 }
 
+fn client_addressed_to_self(address: u8, state: &ClientState, frame: &Frame) -> bool {
+    match state {
+        // A NotReady client is always unassigned (0x00) and only participates
+        // in SetAddress reception. Other frames to 0x00 and broadcast traffic
+        // must not be answered from 0x00.
+        ClientState::NotReady => {
+            address == UNASSIGNED_ADDRESS
+                && matches!(frame.to_address(), Address::Unicast(UNASSIGNED_ADDRESS))
+                && matches!(frame.payload(), FramePayload::SetAddress { .. })
+        }
+        ClientState::Joining(_) => match frame.to_address() {
+            // A client that rejoined without releasing its old address still
+            // accepts its new assignment sent to 0x00.
+            Address::Unicast(UNASSIGNED_ADDRESS) => {
+                matches!(frame.payload(), FramePayload::SetAddress { .. })
+            }
+            // An unassigned (0x00) client must not answer broadcast or any
+            // other traffic from 0x00. A client with a stale old address keeps
+            // its previous addressing behavior until the new assignment arrives.
+            Address::Broadcast => address != UNASSIGNED_ADDRESS,
+            Address::Unicast(target) => address != UNASSIGNED_ADDRESS && target == address,
+        },
+        ClientState::Ready(_) => match frame.to_address() {
+            Address::Broadcast => true,
+            // A SetAddress frame is deliberately sent to the unassigned
+            // address. Accept it after the first assignment as well so a lost
+            // ACK can be recovered by retransmitting the same frame. Ready
+            // clients ignore mismatched copies.
+            Address::Unicast(UNASSIGNED_ADDRESS) => {
+                matches!(frame.payload(), FramePayload::SetAddress { .. })
+            }
+            Address::Unicast(target) => target == address,
+        },
+    }
+}
+
 fn encode_output(frame: &Frame) -> Result<EncodedFrame, EncodeError> {
-    let mut raw = [0u8; MAX_ENCODED_FRAME_SIZE];
-    let size = frame.encode(&mut raw)?;
-    let mut buf = Vec::<u8, MAX_ENCODED_FRAME_SIZE>::new();
-    buf.extend_from_slice(&raw[..size])
-        .map_err(|_| EncodeError::BufferTooSmall)?;
-    Ok(buf)
+    frame.encode_to_encoded_frame()
 }
 
 impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
@@ -377,6 +371,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         parser_frame_buffer: &'parser_frame_buffer mut [u8],
     ) -> Self {
         let frame_parser = FrameParser::new(rx_buffer, parser_frame_buffer);
+        #[cfg(feature = "defmt")]
         info!("new master registered");
         Self {
             address: MASTER_ADDRESS,
@@ -398,6 +393,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         parser_frame_buffer: &'parser_frame_buffer mut [u8],
     ) -> Self {
         let frame_parser = FrameParser::new(rx_buffer, parser_frame_buffer);
+        #[cfg(feature = "defmt")]
         info!("new client registered");
         Self {
             address: UNASSIGNED_ADDRESS,
@@ -480,9 +476,11 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                 }
                 self.pending_frame_transmissions =
                     self.pending_frame_transmissions.saturating_add(1);
+                #[cfg(feature = "defmt")]
                 trace!("rewrite pending_frame: {:?}", frame);
                 (frame, is_retry)
             } else {
+                #[cfg(feature = "defmt")]
                 trace!("wait for write new frame");
                 let frame = self
                     .tx_receiver
@@ -492,6 +490,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                 (frame, false)
             }
         } else {
+            #[cfg(feature = "defmt")]
             trace!("wait for write new frame");
             let frame = self
                 .tx_receiver
@@ -516,6 +515,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                     next_frame.payload(),
                     FramePayload::SetAddress { .. } | FramePayload::Join(_) | FramePayload::Set(_)
                 ) {
+                    #[cfg(feature = "defmt")]
                     trace!("set pending_frame to {:?}", next_frame);
                     self.pending_frame = Some(next_frame.clone());
                     if !is_retry {
@@ -617,42 +617,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                 Address::Broadcast => true,
                 Address::Unicast(address) => address == self.address,
             },
-            NodeType::Client(state) => match state {
-                // A NotReady client is always unassigned (0x00) and only
-                // participates in SetAddress reception. Other frames to 0x00
-                // and broadcast traffic must not be answered from 0x00.
-                ClientState::NotReady => {
-                    self.address == UNASSIGNED_ADDRESS
-                        && matches!(frame.to_address(), Address::Unicast(UNASSIGNED_ADDRESS))
-                        && matches!(frame.payload(), FramePayload::SetAddress { .. })
-                }
-                ClientState::Joining(_) => match frame.to_address() {
-                    // A client that rejoined without releasing its old address
-                    // still accepts its new assignment sent to 0x00.
-                    Address::Unicast(UNASSIGNED_ADDRESS) => {
-                        matches!(frame.payload(), FramePayload::SetAddress { .. })
-                    }
-                    // An unassigned (0x00) client must not answer broadcast or
-                    // any other traffic from 0x00. A client with a stale old
-                    // address keeps its previous addressing behavior until the
-                    // new assignment arrives.
-                    Address::Broadcast => self.address != UNASSIGNED_ADDRESS,
-                    Address::Unicast(address) => {
-                        self.address != UNASSIGNED_ADDRESS && address == self.address
-                    }
-                },
-                ClientState::Ready(_) => match frame.to_address() {
-                    Address::Broadcast => true,
-                    // A SetAddress frame is deliberately sent to the
-                    // unassigned address. Accept it after the first assignment
-                    // as well so a lost ACK can be recovered by retransmitting
-                    // the same frame. Ready clients ignore mismatched copies.
-                    Address::Unicast(UNASSIGNED_ADDRESS) => {
-                        matches!(frame.payload(), FramePayload::SetAddress { .. })
-                    }
-                    Address::Unicast(address) => address == self.address,
-                },
-            },
+            NodeType::Client(state) => client_addressed_to_self(self.address, state, &frame),
         };
         if !addressed_to_self {
             return Ok(None);
@@ -873,6 +838,355 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
     /// arrived without a subsequent transport read.
     pub fn has_complete_frame(&self) -> bool {
         self.frame_parser.has_complete_frame()
+    }
+}
+
+/// Slim client-only IMCP node that does not store `MasterState` inline.
+///
+/// `Imcp::new_client` remains available for compatibility, while RAM-constrained
+/// client firmware can use `ImcpClient` to avoid reserving the master response
+/// LRU and address bitmaps.
+pub struct ImcpClient<'rx_buf, 'parser_frame_buffer, R, S> {
+    tx_receiver: R,
+    tx_sender: S,
+    address: u8,
+    node_id: Option<u32>,
+    pending_frame: Option<Frame>,
+    pending_frame_transmissions: u8,
+    next_sequence: u32,
+    frame_parser: FrameParser<'rx_buf, 'parser_frame_buffer>,
+    state: ClientState,
+}
+
+impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
+    ImcpClient<'rx_buf, 'parser_frame_buffer, R, S>
+{
+    pub fn new(
+        tx_receiver: R,
+        tx_sender: S,
+        rx_buffer: &'rx_buf mut [u8],
+        parser_frame_buffer: &'parser_frame_buffer mut [u8],
+    ) -> Self {
+        Self {
+            tx_receiver,
+            tx_sender,
+            address: UNASSIGNED_ADDRESS,
+            node_id: None,
+            pending_frame: None,
+            pending_frame_transmissions: 0,
+            next_sequence: 0,
+            frame_parser: FrameParser::new(rx_buffer, parser_frame_buffer),
+            state: ClientState::NotReady,
+        }
+    }
+
+    pub fn address(&self) -> u8 {
+        self.address
+    }
+
+    pub fn state(&self) -> &ClientState {
+        &self.state
+    }
+
+    pub fn client_state(&self) -> &ClientState {
+        &self.state
+    }
+
+    fn reset_client_session(&mut self) {
+        self.address = UNASSIGNED_ADDRESS;
+        self.node_id = None;
+        self.pending_frame = None;
+        self.pending_frame_transmissions = 0;
+        self.frame_parser.reset();
+        self.state = ClientState::NotReady;
+    }
+
+    pub async fn send_join(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
+        self.reset_client_session();
+        self.node_id = Some(id);
+        self.state = ClientState::Joining(id);
+        self.pending_frame = Some(Frame::new(
+            Address::Unicast(MASTER_ADDRESS),
+            UNASSIGNED_ADDRESS,
+            FramePayload::Join(id),
+        ));
+        self.pending_frame_transmissions = 0;
+        Ok(())
+    }
+
+    pub async fn restart_client(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
+        self.send_join(id).await
+    }
+
+    fn allocate_sequence(&mut self) -> u32 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        sequence
+    }
+
+    pub fn assign_frame_sequence(&mut self, frame: &mut Frame) {
+        let sequence = self.allocate_sequence();
+        frame.assign_sequence(sequence);
+    }
+
+    pub async fn write_tick(&mut self) -> Result<EncodedFrame, ImcpError<R::Error, S::Error>> {
+        let urgent = self
+            .tx_receiver
+            .try_receive_urgent()
+            .map_err(ImcpError::ReceiveError)?;
+        let (mut next_frame, is_retry) = if let Some(frame) = urgent {
+            (frame, false)
+        } else if let Some(frame) = self.pending_frame.take() {
+            let is_retry = self.pending_frame_transmissions != 0;
+            if is_retry && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS {
+                self.pending_frame = None;
+                self.pending_frame_transmissions = 0;
+                return Err(ImcpError::ProtocolError(
+                    ProtocolError::PendingFrameExhausted,
+                ));
+            }
+            self.pending_frame_transmissions = self.pending_frame_transmissions.saturating_add(1);
+            #[cfg(feature = "defmt")]
+            trace!("rewrite pending_frame: {:?}", frame);
+            (frame, is_retry)
+        } else {
+            #[cfg(feature = "defmt")]
+            trace!("wait for write new frame");
+            let frame = self
+                .tx_receiver
+                .receive()
+                .await
+                .map_err(ImcpError::ReceiveError)?;
+            (frame, false)
+        };
+
+        if !is_retry {
+            let sequence = self.allocate_sequence();
+            next_frame.assign_sequence(sequence);
+        }
+
+        if matches!(
+            next_frame.payload(),
+            FramePayload::SetAddress { .. } | FramePayload::Join(_) | FramePayload::Set(_)
+        ) {
+            #[cfg(feature = "defmt")]
+            trace!("set pending_frame to {:?}", next_frame);
+            self.pending_frame = Some(next_frame.clone());
+            if !is_retry {
+                self.pending_frame_transmissions = 1;
+            }
+        }
+
+        let buf = encode_output(&next_frame).map_err(ImcpError::EncodeError)?;
+        Ok(buf)
+    }
+
+    pub fn abandon_pending_set(&mut self) -> bool {
+        if self
+            .pending_frame
+            .as_ref()
+            .is_some_and(|frame| matches!(frame.payload(), FramePayload::Set(_)))
+        {
+            self.pending_frame = None;
+            self.pending_frame_transmissions = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retry_tick(&mut self) -> Result<Option<EncodedFrame>, ImcpError<R::Error, S::Error>> {
+        Ok(None)
+    }
+
+    pub fn pending_response_count(&self) -> usize {
+        usize::from(self.pending_frame.is_some())
+    }
+
+    pub fn has_complete_frame(&self) -> bool {
+        self.frame_parser.has_complete_frame()
+    }
+
+    pub async fn read_tick<'b>(
+        &'b mut self,
+        new_data: &[u8],
+    ) -> Result<Option<Frame>, ImcpError<R::Error, S::Error>>
+    where
+        'parser_frame_buffer: 'b,
+    {
+        self.frame_parser
+            .write_data(new_data)
+            .map_err(ImcpError::DecodeError)?;
+        let frame = match self.frame_parser.next_frame() {
+            Some(Ok(f)) => f,
+            Some(Err(e)) => return Err(ImcpError::DecodeError(e)),
+            None => return Ok(None),
+        };
+
+        if !client_addressed_to_self(self.address, &self.state, &frame) {
+            return Ok(None);
+        }
+
+        let from_address = frame.from_address();
+        let to_address = frame.to_address();
+        let sequence = frame.sequence();
+
+        match frame.payload() {
+            FramePayload::Ack(acked_sequence) => {
+                let acked_sequence = *acked_sequence;
+                if let Some(pending_frame) = self.pending_frame.as_ref() {
+                    if pending_frame.sequence() != acked_sequence {
+                        return Ok(Some(frame));
+                    }
+                    if expected_sender(pending_frame) != from_address {
+                        return Err(ImcpError::ProtocolError(ProtocolError::UnexpectedAck));
+                    }
+                    if matches!(
+                        pending_frame.payload(),
+                        FramePayload::Set(_) | FramePayload::SetAddress { .. }
+                    ) {
+                        self.pending_frame = None;
+                        self.pending_frame_transmissions = 0;
+                    }
+                }
+            }
+            FramePayload::Pong(_) => {}
+            FramePayload::SetAddress { address, id } => {
+                if from_address != MASTER_ADDRESS {
+                    return Ok(None);
+                }
+                if to_address != Address::Unicast(UNASSIGNED_ADDRESS) {
+                    return Ok(None);
+                }
+                if AddressBitmap::index(*address).is_none() {
+                    return Err(ImcpError::ProtocolError(ProtocolError::InvalidAddress(
+                        *address,
+                    )));
+                }
+                match self.state {
+                    ClientState::Joining(own_id) => {
+                        if *id != own_id {
+                            return Ok(None);
+                        }
+                        let assigned_address = *address;
+                        self.address = assigned_address;
+                        self.pending_frame = None;
+                        self.pending_frame_transmissions = 0;
+                        self.state = ClientState::Ready(own_id);
+                        self.tx_sender
+                            .send(Frame::new(
+                                Address::Unicast(from_address),
+                                self.address,
+                                FramePayload::Ack(sequence),
+                            ))
+                            .await
+                            .map_err(ImcpError::SendError)?;
+                    }
+                    ClientState::Ready(own_id) => {
+                        if self.address != *address || own_id != *id {
+                            return Ok(None);
+                        }
+                        self.tx_sender
+                            .send(Frame::new(
+                                Address::Unicast(from_address),
+                                self.address,
+                                FramePayload::Ack(sequence),
+                            ))
+                            .await
+                            .map_err(ImcpError::SendError)?;
+                        return Ok(None);
+                    }
+                    ClientState::NotReady => {
+                        return Err(ImcpError::ProtocolError(ProtocolError::NodeNotReady));
+                    }
+                }
+            }
+            FramePayload::ReleaseAddress(address) => {
+                if from_address != MASTER_ADDRESS {
+                    return Ok(None);
+                }
+                if AddressBitmap::index(*address).is_none() {
+                    return Err(ImcpError::ProtocolError(ProtocolError::InvalidAddress(
+                        *address,
+                    )));
+                }
+                let ClientState::Ready(_) = self.state else {
+                    return Ok(None);
+                };
+                if to_address != Address::Unicast(self.address) || *address != self.address {
+                    return Ok(None);
+                }
+                self.tx_sender
+                    .send(Frame::new(
+                        Address::Unicast(from_address),
+                        self.address,
+                        FramePayload::Ack(sequence),
+                    ))
+                    .await
+                    .map_err(ImcpError::SendError)?;
+                self.address = UNASSIGNED_ADDRESS;
+                self.node_id = None;
+                self.pending_frame = None;
+                self.pending_frame_transmissions = 0;
+                self.state = ClientState::NotReady;
+            }
+            FramePayload::Join(_) => {
+                return Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
+                    FrameType::Join,
+                )));
+            }
+            FramePayload::Set(_data) => {
+                self.tx_sender
+                    .send(Frame::new(
+                        Address::Unicast(from_address),
+                        self.address,
+                        FramePayload::Ack(sequence),
+                    ))
+                    .await
+                    .map_err(ImcpError::SendError)?;
+            }
+            FramePayload::Ping => {
+                self.tx_sender
+                    .send(Frame::new(
+                        Address::Unicast(from_address),
+                        self.address,
+                        FramePayload::Pong(sequence),
+                    ))
+                    .await
+                    .map_err(ImcpError::SendError)?;
+            }
+            FramePayload::Data(_) => {}
+        }
+        Ok(Some(frame))
+    }
+}
+
+impl<'rx_buf, 'parser_frame_buffer, R, S> From<ImcpClient<'rx_buf, 'parser_frame_buffer, R, S>>
+    for Imcp<'rx_buf, 'parser_frame_buffer, R, S>
+{
+    fn from(client: ImcpClient<'rx_buf, 'parser_frame_buffer, R, S>) -> Self {
+        let ImcpClient {
+            tx_receiver,
+            tx_sender,
+            address,
+            node_id,
+            pending_frame,
+            pending_frame_transmissions,
+            next_sequence,
+            frame_parser,
+            state,
+        } = client;
+        Self {
+            tx_receiver,
+            tx_sender,
+            address,
+            node_id,
+            pending_frame,
+            pending_frame_transmissions,
+            next_sequence,
+            frame_parser,
+            node_type: NodeType::Client(state),
+        }
     }
 }
 
@@ -1967,5 +2281,22 @@ mod tests {
             harness.master.assign_frame_sequence(&mut frame);
             assert_eq!(frame.sequence(), 1);
         });
+    }
+
+    #[test]
+    fn slim_client_storage_avoids_master_state() {
+        type SlimClient = ImcpClient<'static, 'static, QueueReceiver, QueueSender>;
+        type FullNode = Imcp<'static, 'static, QueueReceiver, QueueSender>;
+
+        let client_size = core::mem::size_of::<SlimClient>();
+        let full_size = core::mem::size_of::<FullNode>();
+        let master_size = core::mem::size_of::<MasterState>();
+        let client_state_size = core::mem::size_of::<ClientState>();
+
+        assert!(
+            client_size + master_size <= full_size + client_state_size,
+            "slim client {client_size} bytes should avoid sending MasterState {master_size} bytes (full node {full_size} bytes)"
+        );
+        assert!(full_size - client_size >= 1024);
     }
 }

@@ -2,7 +2,7 @@
 
 use futures::executor::block_on;
 use imcp::{
-    ClientState, Imcp, MAX_CLIENT_RETRANSMISSIONS, MAX_PENDING_RESPONSES, NodeType,
+    ClientState, Imcp, ImcpClient, MAX_CLIENT_RETRANSMISSIONS, MAX_PENDING_RESPONSES, NodeType,
     channel::Sender,
     error::{ImcpError, ProtocolError},
     frame::{Address, Frame, FramePayload, FrameType, MAX_ENCODED_FRAME_SIZE, MAX_FRAME_SIZE},
@@ -747,6 +747,73 @@ fn double_send_join_before_write_uses_only_the_latest_id() {
         let retry = decode_frame(&client.write_tick().await.unwrap());
         assert_eq!(retry.payload(), &FramePayload::Join(0x2222_2222));
         assert_eq!(retry.sequence(), sent.sequence());
+    });
+}
+
+#[test]
+fn slim_client_completes_join_set_and_ping_with_existing_master() {
+    block_on(async {
+        let mut master = new_master();
+        let (sender, receiver) = memory_channel();
+        let mut injector = sender.clone();
+        let mut client = ImcpClient::<MemoryReceiver, MemorySender>::new(
+            receiver,
+            sender,
+            Box::leak(Box::new([0u8; 256])),
+            Box::leak(Box::new([0u8; 256])),
+        );
+
+        let id = 0x7777_8888;
+        client.send_join(id).await.unwrap();
+        let join_bytes = client.write_tick().await.unwrap();
+        master.master.read_tick(&join_bytes).await.unwrap();
+        let set_address_bytes = master.master.write_tick().await.unwrap();
+        let set_address = decode_frame(&set_address_bytes);
+        let FramePayload::SetAddress { address, .. } = set_address.payload() else {
+            panic!("expected SetAddress");
+        };
+        let assigned = *address;
+        let seen = client.read_tick(&set_address_bytes).await.unwrap().unwrap();
+        assert_eq!(seen.payload(), set_address.payload());
+        assert_eq!(client.address(), assigned);
+        assert!(matches!(client.state(), ClientState::Ready(own_id) if *own_id == id));
+
+        let ack_bytes = client.write_tick().await.unwrap();
+        let ack = decode_frame(&ack_bytes);
+        assert_eq!(ack.payload(), &FramePayload::Ack(set_address.sequence()));
+        master.master.read_tick(&ack_bytes).await.unwrap();
+        assert_eq!(master.master.pending_response_count(), 0);
+
+        master
+            .injector
+            .send(Frame::new(
+                Address::Unicast(assigned),
+                0x01,
+                FramePayload::Ping,
+            ))
+            .await
+            .unwrap();
+        let ping_bytes = master.master.write_tick().await.unwrap();
+        let ping = decode_frame(&ping_bytes);
+        client.read_tick(&ping_bytes).await.unwrap();
+        let pong_bytes = client.write_tick().await.unwrap();
+        let pong = decode_frame(&pong_bytes);
+        assert_eq!(pong.payload(), &FramePayload::Pong(ping.sequence()));
+
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let set_bytes = client.write_tick().await.unwrap();
+        let set = decode_frame(&set_bytes);
+        assert_eq!(set.payload().frame_type(), FrameType::Set);
+        assert_eq!(client.pending_response_count(), 1);
+        assert!(client.abandon_pending_set());
+        assert_eq!(client.pending_response_count(), 0);
     });
 }
 
