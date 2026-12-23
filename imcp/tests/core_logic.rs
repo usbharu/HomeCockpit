@@ -774,6 +774,99 @@ fn double_send_join_before_write_uses_only_the_latest_id() {
 }
 
 #[test]
+fn client_join_keeps_retrying_beyond_set_retry_limit_until_assigned() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, _injector) = new_client();
+        let id = 0x8888_9999;
+        client.send_join(id).await.unwrap();
+        let initial = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(initial.payload(), &FramePayload::Join(id));
+
+        for _ in 0..u32::from(MAX_CLIENT_RETRANSMISSIONS) + 3 {
+            let retry = decode_frame(&client.write_tick().await.unwrap());
+            assert_eq!(retry.payload(), &FramePayload::Join(id));
+            assert_eq!(retry.sequence(), initial.sequence());
+        }
+
+        master
+            .master
+            .read_tick(&encode_frame(&initial))
+            .await
+            .unwrap();
+        let set_address_bytes = master.master.write_tick().await.unwrap();
+        let set_address = decode_frame(&set_address_bytes);
+        let accepted = client.read_tick(&set_address_bytes).await.unwrap().unwrap();
+        assert_eq!(accepted.payload(), set_address.payload());
+        assert_eq!(client.address(), 0x02);
+        assert!(matches!(
+            client.node_type(),
+            NodeType::Client(ClientState::Ready(own_id)) if *own_id == id
+        ));
+        assert_eq!(client.pending_response_count(), 0);
+    });
+}
+
+#[test]
+fn set_ack_resets_the_retry_counter_for_the_next_set() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, mut injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut client, 0xAAAA_0001).await,
+            0x02
+        );
+
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let first = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(first.payload().frame_type(), FrameType::Set);
+        assert_eq!(client.pending_response_count(), 1);
+
+        let retry = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(retry.sequence(), first.sequence());
+        let ack = Frame::with_seq(
+            Address::Unicast(0x02),
+            0x01,
+            800,
+            FramePayload::Ack(first.sequence()),
+        );
+        client.read_tick(&encode_frame(&ack)).await.unwrap();
+        assert_eq!(client.pending_response_count(), 0);
+
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Set(heapless::Vec::from_slice(&[0x20]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let second = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(second.payload().frame_type(), FrameType::Set);
+        assert_ne!(second.sequence(), first.sequence());
+        for _ in 0..MAX_CLIENT_RETRANSMISSIONS {
+            let retry = decode_frame(&client.write_tick().await.unwrap());
+            assert_eq!(retry.payload(), second.payload());
+            assert_eq!(retry.sequence(), second.sequence());
+        }
+        assert_eq!(
+            client.write_tick().await,
+            Err(ImcpError::ProtocolError(
+                ProtocolError::PendingFrameExhausted
+            ))
+        );
+        assert_eq!(client.pending_response_count(), 0);
+    });
+}
+
+#[test]
 fn slim_client_completes_join_set_and_ping_with_existing_master() {
     block_on(async {
         let mut master = new_master();

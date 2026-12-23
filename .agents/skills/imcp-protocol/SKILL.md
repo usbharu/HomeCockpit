@@ -115,6 +115,9 @@ Checksum = To ^ From ^ Type ^ Seq[0] ^ Seq[1] ^ Seq[2] ^ Seq[3]
 - Join は通常の ACK を返さず、Master が SetAddress を送ることで割り当てトランザクションを進める。
 - ACK/Pong の対象 Seq が見つからない場合は、再送切れ・重複・対象外として無視する。Master をエラー停止させない。
 - SetAddress の再送は状態を変えずに ACK を再送する。Set の再送も ACK を返すが、アプリケーション処理の重複抑制は HCP の sequence など上位層に依存する。ACK 自身の `Seq` は新しくてよいが、`acked_seq` は要求の `Seq` を保つ。
+- クライアントが送信するユニキャスト `Set` は、初回を含め最大 3 回送信する。上限到達時は保留フレームと再送カウンタをクリアし、`PendingFrameExhausted` を返す。ACK を受けるとカウンタはリセットされる。
+- クライアントの `Join` は再送上限の対象にせず、Master から SetAddress を受けるまで同じ `Seq` のまま再送を継続する（Master より先に起動しても参加できる）。
+- `try_receive_urgent` は ACK/Pong などの応答送信を優先するための経路である。保留中の Join/Set があるとき、非応答フレームで保留フレームを上書きしない。
 
 ### Master の応答待ち LRU
 

@@ -27,9 +27,10 @@ const ADDRESS_BITMAP_BYTES: usize = CLIENT_ADDRESS_COUNT.div_ceil(8);
 
 pub const MAX_PENDING_RESPONSES: usize = 8;
 pub const MAX_RESPONSE_TRANSMISSIONS: u8 = 3;
-/// Retries allowed after the initial transmission of a client's reliable
-/// pending frame (Join, SetAddress or Set), matching the master LRU limit of
-/// three total transmissions.
+/// Retries allowed after the initial transmission of a client's pending `Set`,
+/// matching the master LRU limit of three total transmissions. `Join` is not
+/// bounded: a client may boot before the master and must keep retrying until
+/// the assignment arrives.
 pub const MAX_CLIENT_RETRANSMISSIONS: u8 = MAX_RESPONSE_TRANSMISSIONS - 1;
 pub type EncodedFrame = Vec<u8, MAX_ENCODED_FRAME_SIZE>;
 
@@ -357,6 +358,13 @@ fn encode_output(frame: &Frame) -> Result<EncodedFrame, EncodeError> {
     frame.encode_to_encoded_frame()
 }
 
+fn is_priority_response(frame: &Frame) -> bool {
+    matches!(
+        frame.payload(),
+        FramePayload::Ack(_) | FramePayload::Pong(_)
+    )
+}
+
 impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
     Imcp<'rx_buf, 'parser_frame_buffer, R, S>
 {
@@ -414,6 +422,9 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         self.node_type = NodeType::Client(ClientState::NotReady);
     }
 
+    /// Start a fresh JOIN handshake. This clears the node's pending frame and
+    /// parser state; callers that reuse an external transport/channel queue
+    /// must also clear stale queued frames on session reset.
     pub async fn send_join(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
         if !matches!(self.node_type, NodeType::Client(_)) {
             return Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
@@ -436,6 +447,8 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
     }
 
     /// Clear client-side transport state and start a fresh JOIN handshake.
+    /// External transport/channel queues must be cleared by the caller on
+    /// session reset so stale queued frames cannot be transmitted.
     pub async fn restart_client(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
         self.send_join(id).await
     }
@@ -457,13 +470,20 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         let urgent = self
             .tx_receiver
             .try_receive_urgent()
-            .map_err(ImcpError::ReceiveError)?;
+            .map_err(ImcpError::ReceiveError)?
+            // `try_receive_urgent` is reserved for protocol responses. A
+            // non-response frame must not silently overwrite an unsent Join
+            // or an unacknowledged pending frame.
+            .filter(|frame| self.pending_frame.is_none() || is_priority_response(frame));
         let (mut next_frame, is_retry) = if let Some(frame) = urgent {
             (frame, false)
         } else if matches!(self.node_type, NodeType::Client(_)) {
             if let Some(frame) = self.pending_frame.take() {
                 let is_retry = self.pending_frame_transmissions != 0;
-                if is_retry && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS {
+                if is_retry
+                    && matches!(frame.payload(), FramePayload::Set(_))
+                    && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS
+                {
                     self.pending_frame = None;
                     self.pending_frame_transmissions = 0;
                     return Err(ImcpError::ProtocolError(
@@ -897,6 +917,9 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         self.state = ClientState::NotReady;
     }
 
+    /// Start a fresh JOIN handshake. This clears the node's pending frame and
+    /// parser state; callers that reuse an external transport/channel queue
+    /// must also clear stale queued frames on session reset.
     pub async fn send_join(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
         self.reset_client_session();
         self.node_id = Some(id);
@@ -910,6 +933,9 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         Ok(())
     }
 
+    /// Clear client-side transport state and start a fresh JOIN handshake.
+    /// External transport/channel queues must be cleared by the caller on
+    /// session reset so stale queued frames cannot be transmitted.
     pub async fn restart_client(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
         self.send_join(id).await
     }
@@ -929,12 +955,19 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         let urgent = self
             .tx_receiver
             .try_receive_urgent()
-            .map_err(ImcpError::ReceiveError)?;
+            .map_err(ImcpError::ReceiveError)?
+            // `try_receive_urgent` is reserved for protocol responses. A
+            // non-response frame must not silently overwrite an unsent Join
+            // or an unacknowledged pending frame.
+            .filter(|frame| self.pending_frame.is_none() || is_priority_response(frame));
         let (mut next_frame, is_retry) = if let Some(frame) = urgent {
             (frame, false)
         } else if let Some(frame) = self.pending_frame.take() {
             let is_retry = self.pending_frame_transmissions != 0;
-            if is_retry && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS {
+            if is_retry
+                && matches!(frame.payload(), FramePayload::Set(_))
+                && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS
+            {
                 self.pending_frame = None;
                 self.pending_frame_transmissions = 0;
                 return Err(ImcpError::ProtocolError(
@@ -2098,6 +2131,50 @@ mod tests {
 
             let data = decode_frame(&imcp.write_tick().await.unwrap());
             assert_eq!(data.payload(), queued_data.payload());
+        });
+    }
+
+    #[test]
+    fn urgent_non_response_does_not_overwrite_a_pending_join() {
+        futures::executor::block_on(async {
+            let pending_join = Frame::new(
+                Address::Unicast(MASTER_ADDRESS),
+                UNASSIGNED_ADDRESS,
+                FramePayload::Join(0x1234),
+            );
+            let urgent_set = Frame::new(
+                Address::Unicast(MASTER_ADDRESS),
+                0x02,
+                FramePayload::Set(HeaplessVec::from_slice(&[0x10]).unwrap()),
+            );
+            let receiver = PriorityReceiver {
+                urgent: VecDeque::from([urgent_set]),
+                application: VecDeque::new(),
+            };
+            let mut imcp = Imcp {
+                tx_receiver: receiver,
+                tx_sender: TestSender::default(),
+                address: UNASSIGNED_ADDRESS,
+                node_id: Some(0x1234),
+                pending_frame: Some(pending_join.clone()),
+                pending_frame_transmissions: 0,
+                next_sequence: 0,
+                frame_parser: FrameParser::new(
+                    Box::leak(Box::new([0u8; 64])),
+                    Box::leak(Box::new([0u8; 64])),
+                ),
+                node_type: NodeType::Client(ClientState::Joining(0x1234)),
+            };
+
+            let sent = decode_frame(&imcp.write_tick().await.unwrap());
+            assert_eq!(sent.payload(), pending_join.payload());
+            assert!(matches!(sent.payload(), FramePayload::Join(0x1234)));
+            assert_eq!(imcp.pending_response_count(), 1);
+            assert_eq!(imcp.pending_frame_transmissions, 1);
+            assert!(matches!(
+                imcp.pending_frame.as_ref().map(Frame::payload),
+                Some(FramePayload::Join(0x1234))
+            ));
         });
     }
 
