@@ -31,6 +31,10 @@ mod unix_app {
 
     const IO_POLL_INTERVAL: Duration = Duration::from_millis(20);
     const DEFAULT_TRANSMIT_INTERVAL_MS: u64 = 100;
+    const MAX_TRANSMIT_INTERVAL_MS: u64 = 60_000;
+    // Must cover one transport chunk (>= 598 bytes) plus parser headroom.
+    const IO_BUFFER_SIZE: usize = 1024;
+    const _: () = assert!(IO_BUFFER_SIZE >= 598);
 
     #[derive(Debug, Parser)]
     #[command(version, about = "Run an Upper Panel DDI mock on a POSIX PTY")]
@@ -77,13 +81,59 @@ mod unix_app {
         if interval == 0 {
             return Err("transmit interval must be at least 1 ms".to_string());
         }
+        if interval > MAX_TRANSMIT_INTERVAL_MS {
+            return Err(format!(
+                "transmit interval must be at most {MAX_TRANSMIT_INTERVAL_MS} ms"
+            ));
+        }
         Ok(interval)
+    }
+
+    enum TxFlushOutcome {
+        Complete,
+        Pending,
+        Disconnected,
+    }
+
+    fn flush_pending_tx(
+        pty: &mut Pty,
+        pending_tx: &mut Option<(Vec<u8>, usize)>,
+        peer_connected: &mut bool,
+    ) -> Result<TxFlushOutcome, String> {
+        let Some((bytes, offset)) = pending_tx.as_mut() else {
+            return Ok(TxFlushOutcome::Complete);
+        };
+        loop {
+            if *offset >= bytes.len() {
+                *pending_tx = None;
+                return Ok(TxFlushOutcome::Complete);
+            }
+            match pty.write(&bytes[*offset..]) {
+                Ok(0) => return Ok(TxFlushOutcome::Pending),
+                Ok(written) => {
+                    *offset += written;
+                    if !*peer_connected {
+                        *peer_connected = true;
+                        println!("Manager connected; waiting for address assignment");
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(TxFlushOutcome::Pending);
+                }
+                Err(error) if is_disconnect_error(&error) => {
+                    *pending_tx = None;
+                    return Ok(TxFlushOutcome::Disconnected);
+                }
+                Err(error) => return Err(format!("failed to write PTY: {error}")),
+            }
+        }
     }
 
     fn run(options: Options) -> Result<(), String> {
         let mut pty = Pty::open().map_err(|error| format!("failed to create PTY: {error}"))?;
-        let mut rx_buffer = [0u8; 256];
-        let mut parser_buffer = [0u8; 256];
+        let mut rx_buffer = [0u8; IO_BUFFER_SIZE];
+        let mut parser_buffer = [0u8; IO_BUFFER_SIZE];
         let mut device = MockDevice::new(options.device_id, &mut rx_buffer, &mut parser_buffer);
         device.restart().map_err(|error| error.to_string())?;
         let commands = spawn_stdin_reader();
@@ -97,12 +147,70 @@ mod unix_app {
         let mut peer_connected = false;
         let transmit_interval = Duration::from_millis(options.transmit_interval_ms);
         let mut next_transmit = Instant::now();
-        let mut read_buffer = [0u8; 512];
+        let mut read_buffer = [0u8; IO_BUFFER_SIZE];
+        let mut pending_tx: Option<(Vec<u8>, usize)> = None;
 
         loop {
             match drain_commands(&commands, &mut device)? {
                 CommandLoop::Continue => {}
                 CommandLoop::Quit => return Ok(()),
+            }
+
+            if matches!(
+                flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                TxFlushOutcome::Disconnected
+            ) {
+                mark_disconnected(&mut peer_connected, &mut device)?;
+            }
+
+            if device.has_buffered_frames() {
+                match device.drain_buffered_frames() {
+                    Ok(notices) => print_notices(notices),
+                    Err(error) => eprintln!("warning: {error}"),
+                }
+                if device.has_buffered_frames() {
+                    if pending_tx.is_none()
+                        && let Some(bytes) = device
+                            .next_wire_frame()
+                            .map_err(|error| error.to_string())?
+                    {
+                        pending_tx = Some((bytes, 0));
+                        next_transmit = Instant::now()
+                            .checked_add(transmit_interval)
+                            .unwrap_or_else(Instant::now);
+                    }
+                    if matches!(
+                        flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                        TxFlushOutcome::Disconnected
+                    ) {
+                        mark_disconnected(&mut peer_connected, &mut device)?;
+                    }
+                    if device.has_buffered_frames() {
+                        thread::sleep(IO_POLL_INTERVAL);
+                        continue;
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if pending_tx.is_none() && now >= next_transmit {
+                next_transmit = now
+                    .checked_add(transmit_interval)
+                    .unwrap_or_else(Instant::now);
+                if let Some(bytes) = device
+                    .next_wire_frame()
+                    .map_err(|error| error.to_string())?
+                {
+                    pending_tx = Some((bytes, 0));
+                }
+            }
+            if pending_tx.is_some()
+                && matches!(
+                    flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                    TxFlushOutcome::Disconnected
+                )
+            {
+                mark_disconnected(&mut peer_connected, &mut device)?;
             }
 
             match pty.wait_readable(IO_POLL_INTERVAL) {
@@ -133,30 +241,6 @@ mod unix_app {
                 }
                 Ok(Readiness::Timeout) => {}
                 Err(error) => return Err(format!("failed to poll PTY: {error}")),
-            }
-
-            if Instant::now() >= next_transmit {
-                next_transmit = Instant::now()
-                    .checked_add(transmit_interval)
-                    .unwrap_or_else(Instant::now);
-                if let Some(bytes) = device
-                    .next_wire_frame()
-                    .map_err(|error| error.to_string())?
-                {
-                    match pty.write_all(&bytes) {
-                        Ok(()) => {
-                            if !peer_connected {
-                                peer_connected = true;
-                                println!("Manager connected; waiting for address assignment");
-                            }
-                        }
-                        Err(error) if is_disconnect_error(&error) => {
-                            mark_disconnected(&mut peer_connected, &mut device)?;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(error) => return Err(format!("failed to write PTY: {error}")),
-                    }
-                }
             }
         }
     }
@@ -304,8 +388,14 @@ mod unix_app {
         fn parses_configurable_transmit_interval() {
             assert_eq!(parse_transmit_interval("250"), Ok(250));
             assert_eq!(parse_transmit_interval("1"), Ok(1));
+            assert_eq!(
+                parse_transmit_interval(&MAX_TRANSMIT_INTERVAL_MS.to_string()),
+                Ok(MAX_TRANSMIT_INTERVAL_MS)
+            );
             assert!(parse_transmit_interval("0").is_err());
             assert!(parse_transmit_interval("slow").is_err());
+            assert!(parse_transmit_interval("60001").is_err());
+            assert!(parse_transmit_interval("18446744073709551615").is_err());
 
             let options = Options::try_parse_from([
                 "upper-panel-ddi-mock",

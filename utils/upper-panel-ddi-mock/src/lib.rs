@@ -217,6 +217,14 @@ impl ProtocolSender {
         frames.push_back(frame);
         Ok(())
     }
+
+    fn has_free_capacity(&self) -> Result<bool, FrameChannelError> {
+        let frames = self
+            .frames
+            .lock()
+            .map_err(|_| FrameChannelError::Poisoned)?;
+        Ok(frames.len() < RESERVED_PROTOCOL_FRAME_SLOTS)
+    }
 }
 
 impl Sender for ProtocolSender {
@@ -298,6 +306,7 @@ pub struct MockDevice<'a> {
     device_id: u64,
     join_id: u32,
     buttons: [bool; CONTROL_COUNT_USIZE],
+    deferred_input: Vec<u8>,
 }
 
 impl<'a> MockDevice<'a> {
@@ -319,6 +328,7 @@ impl<'a> MockDevice<'a> {
             device_id,
             join_id: join_id_from_device_id(device_id),
             buttons: [false; CONTROL_COUNT_USIZE],
+            deferred_input: Vec::new(),
         }
     }
 
@@ -329,6 +339,7 @@ impl<'a> MockDevice<'a> {
         self.protocol
             .clear()
             .map_err(|_| MockError::ChannelUnavailable)?;
+        self.deferred_input.clear();
         self.runtime = DeviceRuntimeState::new();
         self.buttons.fill(false);
         block_on(self.client.restart_client(self.join_id)).map_err(map_imcp_error)
@@ -352,12 +363,46 @@ impl<'a> MockDevice<'a> {
     }
 
     pub fn receive_bytes(&mut self, bytes: &[u8]) -> Result<Vec<DeviceNotice>, MockError> {
+        self.deferred_input.extend_from_slice(bytes);
+        self.drain_available_frames()
+    }
+
+    /// Returns true when complete frames are still buffered in the parser or
+    /// waiting to be handed to it because the protocol response queue was full.
+    pub fn has_buffered_frames(&self) -> bool {
+        self.client.has_complete_frame() || !self.deferred_input.is_empty()
+    }
+
+    /// Drain buffered frames without reading new transport bytes.
+    ///
+    /// Stops before calling `read_tick` when the protocol response queue has no
+    /// free slot so the remaining frames stay buffered for a later drain.
+    pub fn drain_buffered_frames(&mut self) -> Result<Vec<DeviceNotice>, MockError> {
+        self.drain_available_frames()
+    }
+
+    fn drain_available_frames(&mut self) -> Result<Vec<DeviceNotice>, MockError> {
         let mut notices = Vec::new();
-        let mut next_input = bytes;
         let mut first_error: Option<MockError> = None;
         loop {
-            let result = block_on(self.client.read_tick(next_input));
-            next_input = &[];
+            let has_complete = self.client.has_complete_frame();
+            if !has_complete && self.deferred_input.is_empty() {
+                break;
+            }
+            if !self
+                .protocol
+                .has_free_capacity()
+                .map_err(|_| MockError::ChannelUnavailable)?
+            {
+                break;
+            }
+
+            let input = if has_complete {
+                Vec::new()
+            } else {
+                core::mem::take(&mut self.deferred_input)
+            };
+            let result = block_on(self.client.read_tick(&input));
             match result {
                 Ok(Some(frame)) => match self.handle_frame(&frame) {
                     Ok(Some(notice)) => notices.push(notice),
@@ -375,11 +420,10 @@ impl<'a> MockDevice<'a> {
                     }
                 }
             }
-            if !self.client.has_complete_frame() {
-                break;
-            }
         }
-        if let Some(error) = first_error {
+        if notices.is_empty()
+            && let Some(error) = first_error
+        {
             return Err(error);
         }
         Ok(notices)
@@ -545,14 +589,14 @@ mod tests {
     };
 
     fn device() -> MockDevice<'static> {
-        let rx_buffer = Box::leak(Box::new([0u8; 256]));
-        let parser_buffer = Box::leak(Box::new([0u8; 256]));
+        let rx_buffer = Box::leak(Box::new([0u8; 1024]));
+        let parser_buffer = Box::leak(Box::new([0u8; 1024]));
         MockDevice::new(DEFAULT_DEVICE_ID, rx_buffer, parser_buffer)
     }
 
     fn decode_frame(bytes: &[u8]) -> Frame {
-        let rx_buffer = Box::leak(Box::new([0u8; 256]));
-        let parser_buffer = Box::leak(Box::new([0u8; 256]));
+        let rx_buffer = Box::leak(Box::new([0u8; 1024]));
+        let parser_buffer = Box::leak(Box::new([0u8; 1024]));
         let mut parser = FrameParser::new(rx_buffer, parser_buffer);
         assert!(parser.write_data(bytes).is_ok());
         match parser.next_frame() {
@@ -1077,11 +1121,96 @@ mod tests {
         let mut malformed_wire = encode_frame(&malformed).unwrap();
         malformed_wire[2] ^= 0x01;
         let own_ping = Frame::with_seq(Address::Unicast(0x02), 0x01, 42, FramePayload::Ping);
-        malformed_wire.extend(encode_frame(&own_ping).unwrap());
+        let mut with_ping = malformed_wire.clone();
+        with_ping.extend(encode_frame(&own_ping).unwrap());
 
-        assert!(device.receive_bytes(&malformed_wire).is_err());
+        assert!(device.receive_bytes(&with_ping).is_err());
         let pong = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         assert_eq!(pong.payload(), &FramePayload::Pong(42));
+
+        let display = DisplayData {
+            seq: 7,
+            target: DisplayTarget::Screen(0),
+            payload: DisplayPayload::Bytes {
+                encoding: ByteEncoding::Utf8Text,
+                data: [0x41].into_iter().collect(),
+            },
+        };
+        let display_frame = Frame::new(
+            Address::Unicast(0x02),
+            0x01,
+            FramePayload::Data(encode_data_packet(&display).unwrap()),
+        );
+        let mut with_display = malformed_wire;
+        with_display.extend(encode_frame(&display_frame).unwrap());
+
+        assert_eq!(
+            device.receive_bytes(&with_display).unwrap(),
+            vec![DeviceNotice::DisplayData {
+                data: display,
+                accepted: true,
+            }],
+            "valid frames after a recoverable decode error must still produce notices"
+        );
+    }
+
+    #[test]
+    fn protocol_backpressure_drains_four_frames_without_losing_responses() {
+        let mut device = device();
+        establish(&mut device);
+
+        let frames = [
+            Frame::with_seq(Address::Unicast(0x02), 0x01, 10, FramePayload::Ping),
+            Frame::with_seq(
+                Address::Unicast(0x02),
+                0x01,
+                11,
+                FramePayload::Set([0xAA].into_iter().collect()),
+            ),
+            Frame::with_seq(Address::Unicast(0x02), 0x01, 12, FramePayload::Ping),
+            Frame::with_seq(
+                Address::Unicast(0x02),
+                0x01,
+                13,
+                FramePayload::Set([0xBB].into_iter().collect()),
+            ),
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            wire.extend(encode_frame(frame).unwrap());
+        }
+
+        assert!(device.receive_bytes(&wire).unwrap().is_empty());
+        assert!(device.has_buffered_frames());
+
+        let mut responses = Vec::new();
+        for _ in 0..16 {
+            if device.has_buffered_frames() {
+                assert!(device.drain_buffered_frames().unwrap().is_empty());
+            }
+            let Some(bytes) = device.next_wire_frame().unwrap() else {
+                if !device.has_buffered_frames() {
+                    break;
+                }
+                continue;
+            };
+            let frame = decode_frame(&bytes);
+            match frame.payload() {
+                FramePayload::Pong(sequence) => responses.push(("pong", *sequence)),
+                FramePayload::Ack(sequence) => responses.push(("ack", *sequence)),
+                other => panic!("unexpected response: {other:?}"),
+            }
+            if !device.has_buffered_frames() && responses.len() == frames.len() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            responses,
+            vec![("pong", 10), ("ack", 11), ("pong", 12), ("ack", 13)]
+        );
+        assert!(!device.has_buffered_frames());
+        assert!(device.next_wire_frame().unwrap().is_none());
     }
 
     #[test]
@@ -1123,6 +1252,7 @@ mod tests {
         assert!(device.restart().is_ok());
         assert_eq!(device.address(), None);
         assert_eq!(device.pressed_controls().count(), 0);
+        assert!(!device.has_buffered_frames());
 
         let join = decode_frame(&device.next_wire_frame().unwrap().unwrap());
         assert_eq!(join.from_address(), 0x00);
@@ -1132,9 +1262,49 @@ mod tests {
         };
         assert_eq!(*join_id, super::join_id_from_device_id(DEFAULT_DEVICE_ID));
 
-        // The only queued frame after reconnect is the Join retry; stale Pong
-        // and ControlEvent frames must have been cleared by restart().
-        let retry = decode_frame(&device.next_wire_frame().unwrap().unwrap());
-        assert_eq!(retry.payload(), &FramePayload::Join(*join_id));
+        let new_address = 0x05;
+        let set_address = Frame::with_seq(
+            Address::Unicast(0x00),
+            0x01,
+            10,
+            FramePayload::SetAddress {
+                address: new_address,
+                id: *join_id,
+            },
+        );
+        assert_eq!(
+            device
+                .receive_bytes(&encode_frame(&set_address).unwrap())
+                .unwrap(),
+            vec![DeviceNotice::AddressAssigned(new_address)]
+        );
+
+        let assignment_ack = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        assert_eq!(assignment_ack.from_address(), new_address);
+        assert_eq!(assignment_ack.to_address(), Address::Unicast(0x01));
+        assert_eq!(assignment_ack.payload(), &FramePayload::Ack(10));
+
+        let hello = decode_frame(&device.next_wire_frame().unwrap().unwrap());
+        assert_eq!(hello.from_address(), new_address);
+        assert_eq!(hello.to_address(), Address::Unicast(0x01));
+        let FramePayload::Set(payload) = hello.payload() else {
+            panic!("expected DeviceHello Set after reconnect");
+        };
+        assert!(matches!(
+            decode_set_packet(payload.as_slice()),
+            Ok(AppPacketKind::DeviceHello(hello)) if hello.device_id == DEFAULT_DEVICE_ID
+        ));
+        let hello_ack = master_ack_to(new_address, &hello, 20);
+        assert!(
+            device
+                .receive_bytes(&encode_frame(&hello_ack).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            device.next_wire_frame().unwrap().is_none(),
+            "old ControlEvent from before restart must not be emitted after reconnect"
+        );
     }
 }

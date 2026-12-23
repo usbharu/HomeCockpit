@@ -92,6 +92,10 @@ impl Pty {
         self.master.read(buffer)
     }
 
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.master.write(bytes)
+    }
+
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.master.write_all(bytes)?;
         self.master.flush()
@@ -187,8 +191,8 @@ mod tests {
             .map_err(|error| error.to_string())?;
         set_raw_mode(manager.as_raw_fd()).map_err(|error| error.to_string())?;
 
-        let mut rx_buffer = [0u8; 256];
-        let mut parser_buffer = [0u8; 256];
+        let mut rx_buffer = [0u8; 1024];
+        let mut parser_buffer = [0u8; 1024];
         let mut device = MockDevice::new(DEFAULT_DEVICE_ID, &mut rx_buffer, &mut parser_buffer);
         device.restart().map_err(|error| error.to_string())?;
         let join_wire = device
@@ -198,12 +202,12 @@ mod tests {
         pty.write_all(&join_wire)
             .map_err(|error| error.to_string())?;
 
-        let mut wire_buffer = [0u8; 256];
+        let mut wire_buffer = [0u8; 1024];
         let join_length = manager
             .read(&mut wire_buffer)
             .map_err(|error| error.to_string())?;
-        let mut manager_rx = [0u8; 256];
-        let mut manager_frame = [0u8; 256];
+        let mut manager_rx = [0u8; 1024];
+        let mut manager_frame = [0u8; 1024];
         let mut parser = FrameParser::new(&mut manager_rx, &mut manager_frame);
         parser
             .write_data(&wire_buffer[..join_length])

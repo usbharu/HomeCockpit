@@ -15,7 +15,7 @@ Baud Rate は `115200`、Role Hint は `自動` または `直結デバイス` �
 起動オプション:
 
 - `--device-id <ID>`: 10 進または `0x` 付き 16 進の device ID
-- `--transmit-interval-ms <MS>`: device 送信の最小間隔（1 ms 以上、default 100 ms）
+- `--transmit-interval-ms <MS>`: device 送信の最小間隔（1〜60000 ms、default 100 ms）
 
 対話コマンド:
 
