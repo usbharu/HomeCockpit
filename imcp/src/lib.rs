@@ -323,14 +323,10 @@ fn expected_sender(frame: &Frame) -> u8 {
 
 fn client_addressed_to_self(address: u8, state: &ClientState, frame: &Frame) -> bool {
     match state {
-        // A NotReady client is always unassigned (0x00) and only participates
-        // in SetAddress reception. Other frames to 0x00 and broadcast traffic
-        // must not be answered from 0x00.
-        ClientState::NotReady => {
-            address == UNASSIGNED_ADDRESS
-                && matches!(frame.to_address(), Address::Unicast(UNASSIGNED_ADDRESS))
-                && matches!(frame.payload(), FramePayload::SetAddress { .. })
-        }
+        // A NotReady client ignores every frame, including SetAddress sent
+        // to 0x00. On a shared bus another client's assignment must not turn
+        // into a NodeNotReady error here.
+        ClientState::NotReady => false,
         ClientState::Joining(_) => match frame.to_address() {
             // A client that rejoined without releasing its old address still
             // accepts its new assignment sent to 0x00.
@@ -728,7 +724,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                             return Ok(None);
                         }
                         ClientState::NotReady => {
-                            return Err(ImcpError::ProtocolError(ProtocolError::NodeNotReady));
+                            return Ok(None);
                         }
                     }
                 }
@@ -1097,7 +1093,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                         return Ok(None);
                     }
                     ClientState::NotReady => {
-                        return Err(ImcpError::ProtocolError(ProtocolError::NodeNotReady));
+                        return Ok(None);
                     }
                 }
             }

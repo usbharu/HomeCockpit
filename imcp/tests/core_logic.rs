@@ -547,6 +547,29 @@ fn unassigned_client_ignores_frames_to_zero_and_broadcast() {
                 None
             );
         }
+        let not_ready_frames = [
+            Frame::with_seq(
+                Address::Unicast(0x00),
+                0x01,
+                952,
+                FramePayload::SetAddress {
+                    address: 0x02,
+                    id: 1,
+                },
+            ),
+            Frame::with_seq(
+                Address::Unicast(0x00),
+                0x01,
+                953,
+                FramePayload::ReleaseAddress(0x02),
+            ),
+            Frame::with_seq(Address::Unicast(0x01), 0x00, 954, FramePayload::Join(1)),
+            Frame::with_seq(Address::Unicast(0x00), 0x00, 955, FramePayload::Join(1)),
+        ];
+        for frame in &not_ready_frames {
+            assert_eq!(client.read_tick(&encode_frame(frame)).await.unwrap(), None);
+        }
+
         assert_eq!(client.address(), 0x00);
         assert!(matches!(
             client.node_type(),

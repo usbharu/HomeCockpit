@@ -85,8 +85,8 @@ Checksum = To ^ From ^ Type ^ Seq[0] ^ Seq[1] ^ Seq[2] ^ Seq[3]
 
 - `0x00`、`0x01`、`0xFF` はクライアントへの割り当て先にしてはならない。
 - Join は未割り当てアドレスから Master (`0x01`) へ送る。Master は `From=0x00` かつ `To=Unicast(0x01)` の Join だけを割り当て対象にする。Broadcast 宛てや別アドレス宛ての Join は無視する。
-- SetAddress は Master (`0x01`) から未割り当てアドレス (`0x00`) へ送る。`From != 0x01`、Broadcast 宛て、`0x00` 以外の宛先の SetAddress は無視する。割り当て後も同じフレームを再送できるよう、Ready 状態の対象クライアントは `To=Unicast(0x00)` かつ内容が一致する SetAddress を受け付ける。
-- 未割り当てのクライアント（`NotReady` / `Joining`、自アドレス `0x00`）は `To=Unicast(0x00)` の SetAddress だけを受理対象とする。それ以外の `To=0x00` フレームや Broadcast の Set/Ping/Data/Ack/Pong/ReleaseAddress は無視し、`From=0x00` で ACK/Pong を返さない。
+- SetAddress は Master (`0x01`) から未割り当てアドレス (`0x00`) へ送る。クライアントは `From != 0x01`、Broadcast 宛て、`0x00` 以外の宛先の SetAddress を無視する。Master は SetAddress 自体を `InvalidFrameType(SetAddress)` で拒否する。割り当て後も同じフレームを再送できるよう、Ready 状態の対象クライアントは `To=Unicast(0x00)` かつ内容が一致する SetAddress を受け付ける。
+- `NotReady` のクライアントは SetAddress を含むすべてのフレームを無視する（エラーにしない）。`Joining` のクライアント（自アドレス `0x00`）は `To=Unicast(0x00)` の SetAddress だけを受理対象とし、それ以外の `To=0x00` フレームや Broadcast の Set/Ping/Data/Ack/Pong/ReleaseAddress は無視する。未割り当ての間は `From=0x00` で ACK/Pong を返さない。
 - 割り当て済みの Ready クライアントは、自分宛てまたは Broadcast のフレームと、`To=Unicast(0x00)` の SetAddress を受理対象とする。他クライアント向けの SetAddress（`id` または `address` が一致しない）はエラーにせず無視する。
 - 宛先が自分のユニキャストでも Broadcast でもないフレームは、破損ではなく対象外のフレームとして無視する。
 
@@ -151,6 +151,7 @@ Ready(id) -- 再 Join --> Joining(id)
 ```
 
 - Join の送信元は常に `0x00`、送信先は `0x01`。
+- `NotReady` 中は SetAddress を含むどのフレームも受理せず、状態を変更しない。
 - Joining 中は、自分の `id` と一致し、Master (`From=0x01`) から未割り当て宛て (`To=Unicast(0x00)`) に届いた SetAddress だけを採用する。Broadcast 宛てや別宛先の SetAddress は無視する。
 - SetAddress の割り当て先が `0x02`–`0xFE` 以外なら拒否する。
 - 割り当てを採用したらクライアントアドレスを更新し、Ready へ遷移して `Ack(acked_seq = SetAddress の Seq)` を送る。
