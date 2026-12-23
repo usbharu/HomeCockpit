@@ -189,6 +189,7 @@ fn parse_packet_iter(data: &[u8], offset: usize) -> Option<(Receive<'_>, usize)>
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::{cell::RefCell, string::String, vec::Vec as StdVec};

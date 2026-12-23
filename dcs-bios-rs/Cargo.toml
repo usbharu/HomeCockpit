@@ -2,3 +2,16 @@
 name = "dcs-bios"
 version = "0.1.0"
 edition = "2021"
+
+[lints.clippy]
+unwrap_used = "forbid"
+expect_used = "warn"
+panic = "forbid"
+
+large_stack_arrays = "forbid"
+
+float_arithmetic = "forbid"
+float_cmp = "forbid"
+cast_possible_truncation = "forbid"
+cast_sign_loss = "forbid"
+cast_possible_wrap = "warn"
