@@ -1,6 +1,7 @@
 use defmt::warn;
 use embassy_futures::select::select;
 use embassy_rp::{gpio::Output, peripherals::USB, usb::Driver as UsbDriver};
+use embassy_time::{Duration, with_timeout};
 use embassy_usb::{
     class::cdc_acm::{BufferedReceiver, CdcAcmError, Sender},
     driver::EndpointError,
@@ -12,6 +13,8 @@ use upper_panel_ddi::packetization::{
 };
 
 pub use upper_panel_ddi::packetization::USB_MAX_PACKET_SIZE;
+
+const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 
 type UsbDriverType = UsbDriver<'static, USB>;
 type UsbSender = Sender<'static, UsbDriverType>;
@@ -101,16 +104,22 @@ impl ImcpTransport {
             return self.write_usb_frame(data).await;
         }
 
-        if let Err(error) = Write::write_all(&mut self.uart, data).await {
-            warn!("uart write error {:?}", error);
-            return WriteEvent::UartError;
+        let uart_write = with_timeout(WRITE_TIMEOUT, async {
+            Write::write_all(&mut self.uart, data).await?;
+            self.uart.flush().await
+        })
+        .await;
+        match uart_write {
+            Ok(Ok(())) => WriteEvent::Sent,
+            Ok(Err(error)) => {
+                warn!("uart write error {:?}", error);
+                WriteEvent::UartError
+            }
+            Err(_) => {
+                warn!("uart write timed out");
+                WriteEvent::UartError
+            }
         }
-        if let Err(error) = self.uart.flush().await {
-            warn!("uart flush error {:?}", error);
-            return WriteEvent::UartError;
-        }
-
-        WriteEvent::Sent
     }
 
     async fn read_usb(&mut self, buf: &mut [u8]) -> ReadEvent {
@@ -136,23 +145,36 @@ impl ImcpTransport {
         let mut offset = 0;
         while offset < data.len() {
             let packet_len = next_packet_len(data.len(), offset, packet_size);
-            if let Err(error) = self
-                .usb_sender
-                .write_packet(&data[offset..offset + packet_len])
-                .await
+            match with_timeout(
+                WRITE_TIMEOUT,
+                self.usb_sender
+                    .write_packet(&data[offset..offset + packet_len]),
+            )
+            .await
             {
-                return self.handle_usb_write_error(error);
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return self.handle_usb_write_error(error),
+                Err(_) => return self.handle_usb_write_timeout(),
             }
             offset += packet_len;
         }
 
-        if needs_zero_length_packet(data.len(), packet_size)
-            && let Err(error) = self.usb_sender.write_packet(&[]).await
-        {
-            return self.handle_usb_write_error(error);
+        if needs_zero_length_packet(data.len(), packet_size) {
+            match with_timeout(WRITE_TIMEOUT, self.usb_sender.write_packet(&[])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return self.handle_usb_write_error(error),
+                Err(_) => return self.handle_usb_write_timeout(),
+            }
         }
 
         WriteEvent::Sent
+    }
+
+    fn handle_usb_write_timeout(&mut self) -> WriteEvent {
+        warn!("usb write timed out");
+        self.usb_active = false;
+        self.usb_faulted = true;
+        WriteEvent::UsbDisconnected
     }
 
     fn handle_usb_write_error(&mut self, error: EndpointError) -> WriteEvent {

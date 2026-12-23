@@ -13,8 +13,38 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
+const RP2040_TARGET: &str = "thumbv6m-none-eabi";
+const RP235X_TARGET: &str = "thumbv8m.main-none-eabihf";
+
+fn invalid_input(message: String) -> Box<dyn std::error::Error> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message,
+    ))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let rp2040 = env::var("CARGO_FEATURE_RP2040").is_ok();
     let rp235x = env::var("CARGO_FEATURE_RP235X").is_ok();
+    let target = env::var("TARGET").unwrap_or_default();
+
+    if rp2040 && rp235x {
+        return Err(invalid_input(
+            "features `rp2040` and `rp235x` are mutually exclusive; enable exactly one MCU"
+                .to_string(),
+        ));
+    }
+    if rp2040 && target != RP2040_TARGET {
+        return Err(invalid_input(format!(
+            "feature `rp2040` requires target {RP2040_TARGET}, but TARGET is {target}"
+        )));
+    }
+    if rp235x && target != RP235X_TARGET {
+        return Err(invalid_input(format!(
+            "feature `rp235x` requires target {RP235X_TARGET}, but TARGET is {target}"
+        )));
+    }
+
     let memory_x: &[u8] = if rp235x {
         include_bytes!("memory-rp235x.x")
     } else {
@@ -34,6 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rerun-if-changed=memory-rp235x.x");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=TARGET");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RP2040");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RP235X");
 
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink.x");

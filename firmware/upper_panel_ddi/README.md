@@ -119,10 +119,53 @@ Manager などのホストから HCP の `RequestDeviceHello` を受信した場
 
 受信経路には、IMCP の最大フレームを考慮した固定長バッファ、同一 read に含まれる複数
 フレームの drain、受信バッファ溢れ後の SOF 再同期、再接続時の送信キュー破棄を実装して
-います。ACK/Pong は専用の 2 スロットの送信キューから優先送信します。通常の button
+います。USB endpoint の最大 packet 長（`USB_MAX_PACKET_SIZE = 64`）と transport read
+チャンク（`TRANSPORT_RX_CHUNK_SIZE = 320`）を分離し、`IMCP_RX_BUFFER_SIZE` は最大
+エンコード長 278 bytes + transport chunk を保持します。最大長の全スタッフィング wire
+入力と連続マルチフレーム入力をホストテストで固定しています。
+
+ACK/Pong は専用の 2 スロットの送信キューから優先送信します。通常の button
 event は、`DeviceHello` 用の 2 スロットをアプリケーション送信キューに残して追加します。
-USB write endpoint の異常時は UART へフォールバックし、実際の USB 切断を確認してから
-USB への再接続を試みます。
+
+### 書き込みタイムアウトと復旧
+
+- USB CDC の `write_packet` はパケットごとに 100 ms の有限タイムアウト
+  （`embassy_time::with_timeout`）を持ちます。タイムアウト時は `usb_active = false`、
+  `usb_faulted = true` にして `WriteEvent::UsbDisconnected` を返し、UART へフォールバック
+  します。実際の USB 切断を確認するまで USB 再試行は抑止されます。
+- UART の write + flush も 100 ms で打ち切ります。タイムアウト／エラー時は
+  `WriteEvent::UartError` を返し、`imcp_task` は受信処理を止めずに再送間隔を空けて復帰
+  します。
+- `imcp_task` は `ImcpClient` の pending Set 再送を 50 ms 間隔で制御し、無条件の 50 ms
+  スリープを持ちません。Set は最大 3 回送信後に `PendingFrameExhausted` をログして破棄し、
+  次の frame / ACK 処理へ進みます。
+- 受信データは `StaticCell` 上のチャンクバッファと `PendingRead` に置き、スタックへ
+  大きな配列を置きません。
+
+### Watchdog と MCU feature ガード
+
+- 起動時に RP2040 / RP235x のハードウェア Watchdog を 4 秒タイムアウトで開始します
+  （RP2040 では 12 MHz tick generation を有効化）。メインループが 5 ms 周期で feed する
+  ため、firmware がフリーズした場合は Watchdog が MCU をリセットします。
+- `rp2040` と `rp235x` は同時に有効化できません。`build.rs` と `main.rs` の
+  `compile_error!` で検出し、`build.rs` は feature と `TARGET` の不一致
+  （RP2040 -> `thumbv6m-none-eabi`、RP235x -> `thumbv8m.main-none-eabihf`）もビルド時に
+  拒否します。ホストテストの `--no-default-features` は feature なしのため許可されます。
+- BLE / CYW43 / Trouble / USB logger など未使用の依存は削除しました。`portable-atomic`
+  だけは、`static_cell` が thumbv6m（RP2040）で atomic CAS の代替に critical-section
+  feature を必要とするため残しています。
+
+### 実機確認方針
+
+ホストテスト、クロスビルド、Clippy、Kani は静的検証であり、USB バックプレッシャ、
+UART フォールバック、Watchdog リセット、マトリクスのデバウンス時間の実機挙動を保証
+しません。これらを確認済みと報告するには RP2040 / RP235x の実機と debug probe が必要です。
+`probe-rs run` の defmt ログで次を観測してください。
+
+1. `write timed out` / `usb cdc disconnected` 後の UART フォールバックと再 Join
+2. 長い連続フレーム受信での ACK/Pong 応答と `pending frame exhausted` の挙動
+3. ボタンのチャタリングで単一押下だけが 1 回の `ControlEvent` になること
+4. Watchdog タイムアウトによるリセット後の再起動（意図的なハング注入時のみ）
 
 ホスト側の IMCP 回帰テストとフォーマットは次で確認できます。
 

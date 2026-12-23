@@ -1,6 +1,12 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "rp2040", feature = "rp235x"))]
+compile_error!("features `rp2040` and `rp235x` are mutually exclusive; enable exactly one MCU");
+
+#[cfg(not(any(feature = "rp2040", feature = "rp235x")))]
+compile_error!("enable either the `rp2040` or the `rp235x` feature for the firmware binary");
+
 use core::convert::Infallible;
 
 mod transport;
@@ -15,6 +21,7 @@ use embassy_rp::{
     peripherals::{UART0, USB},
     uart::{BufferedUart, Config},
     usb::{Driver as UsbDriver, InterruptHandler as UsbInterruptHandler},
+    watchdog::Watchdog,
 };
 #[cfg(feature = "rp2040")]
 use embassy_rp::{clocks::RoscRng, flash::Flash, mode::Blocking, peripherals::FLASH};
@@ -61,6 +68,7 @@ const CONTROL_MATRIX_ROWS: u8 = 8;
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(4);
 
 static RESULT: Mutex<CriticalSectionRawMutex, MatrixScan> = Mutex::new(MatrixScan::new());
 static DEVICE_STATE: Mutex<CriticalSectionRawMutex, DeviceRuntimeState> =
@@ -101,6 +109,10 @@ async fn main(spawner: Spawner) {
     let rx_buf = &mut UART_RX_BUF.init([0; TRANSPORT_RX_CHUNK_SIZE])[..];
 
     let p = embassy_rp::init(Default::default());
+    let mut watchdog = Watchdog::new(p.WATCHDOG);
+    #[cfg(feature = "rp2040")]
+    watchdog.enable_tick_generation(12);
+    watchdog.start(WATCHDOG_TIMEOUT);
     #[cfg(feature = "rp2040")]
     let device_identity = initialize_device_identity(p.FLASH);
     #[cfg(feature = "rp235x")]
@@ -210,6 +222,7 @@ async fn main(spawner: Spawner) {
                 enqueue_control_event(&sender2, row_index, column_index, pressed);
             });
         }
+        watchdog.feed(WATCHDOG_TIMEOUT);
         Timer::after_millis(5).await;
     }
 }
