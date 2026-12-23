@@ -16,18 +16,29 @@ pub const STRING_DATA_AREA_NAME: &str = "FalconSharedMemoryAreaString";
 
 #[cfg(any(windows, test))]
 pub const FLIGHT_DATA_SIZE: usize = 1920;
+#[cfg(any(windows, test))]
 pub const FLIGHT_DATA_PREFIX_LEN: usize = 236;
+#[cfg(any(windows, test))]
 pub const FLIGHT_DATA_VERSION_OFFSET: usize = 1900;
 
+#[cfg(any(windows, test))]
 pub const LIGHT_BITS_OFFSET: usize = 108;
+#[cfg(any(windows, test))]
 pub const LIGHT_BITS2_OFFSET: usize = 124;
+#[cfg(any(windows, test))]
 pub const LIGHT_BITS3_OFFSET: usize = 128;
+#[cfg(any(windows, test))]
 pub const HSI_BITS_OFFSET: usize = 232;
 
+#[cfg(any(windows, test))]
 pub const FLIGHT_DATA2_VERSION_OFFSET: usize = 76;
+#[cfg(any(windows, test))]
 pub const FLIGHT_DATA2_VEHICLE_ACD_OFFSET: usize = 72;
+#[cfg(any(windows, test))]
 pub const POWER_BITS_OFFSET: usize = 36;
+#[cfg(any(windows, test))]
 pub const BLINK_BITS_OFFSET: usize = 40;
+#[cfg(any(windows, test))]
 pub const BMS_VERSION_MAJOR_OFFSET: usize = 1136;
 #[cfg(any(windows, test))]
 pub const FLIGHT_DATA2_READ_LEN: usize = 1164;
@@ -37,9 +48,13 @@ pub const OSB_LABELS_PER_MFD: usize = 20;
 pub const OSB_DATA_LENGTH: usize = OSB_LABEL_STRIDE * OSB_LABELS_PER_MFD * 2;
 pub const OSB_VIRTUAL_ADDRESS_BASE: u16 = 0x1000;
 
+#[cfg(any(windows, test))]
 pub const STRING_ID_KEYFILE: u32 = 1;
+#[cfg(any(windows, test))]
 pub const STRING_ID_AC_NAME: u32 = 29;
+#[cfg(any(windows, test))]
 const STRING_AREA_MAX_SIZE: usize = 1024 * 1024;
+#[cfg(any(windows, test))]
 const HSI_BIT_FLYING: u32 = 0x8000_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +75,7 @@ pub struct FalconBmsSharedSnapshot {
     pub osb_data: Option<Vec<u8>>,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct FlightDataPrefix {
     light_bits: u32,
@@ -69,6 +85,7 @@ struct FlightDataPrefix {
     version: Option<u32>,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct FlightData2Prefix {
     blink_bits: u32,
@@ -78,6 +95,7 @@ struct FlightData2Prefix {
     bms_version: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 pub fn string_area_required_len(header: &[u8]) -> Option<usize> {
     if header.len() < 12 {
         return None;
@@ -89,16 +107,19 @@ pub fn string_area_required_len(header: &[u8]) -> Option<usize> {
     Some(12 + data_size)
 }
 
+#[cfg(any(windows, test))]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[cfg(any(windows, test))]
 fn read_i16_le(bytes: &[u8], offset: usize) -> Option<i16> {
     let slice = bytes.get(offset..offset.checked_add(2)?)?;
     Some(i16::from_le_bytes([slice[0], slice[1]]))
 }
 
+#[cfg(any(windows, test))]
 fn parse_flight_data_prefix(bytes: &[u8]) -> Option<FlightDataPrefix> {
     if bytes.len() < FLIGHT_DATA_PREFIX_LEN {
         return None;
@@ -112,6 +133,7 @@ fn parse_flight_data_prefix(bytes: &[u8]) -> Option<FlightDataPrefix> {
     })
 }
 
+#[cfg(any(windows, test))]
 fn parse_flight_data2_prefix(bytes: &[u8]) -> Option<FlightData2Prefix> {
     if bytes.len() < FLIGHT_DATA2_VERSION_OFFSET + 4 {
         return None;
@@ -139,11 +161,13 @@ fn parse_flight_data2_prefix(bytes: &[u8]) -> Option<FlightData2Prefix> {
     })
 }
 
+#[cfg(any(windows, test))]
 struct DecodedStringArea {
     aircraft_name: Option<String>,
     key_file: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 fn decode_string_area(bytes: &[u8]) -> Option<DecodedStringArea> {
     if bytes.len() < 12 {
         return None;
@@ -200,6 +224,7 @@ fn decode_string_area(bytes: &[u8]) -> Option<DecodedStringArea> {
     Some(decoded)
 }
 
+#[cfg(any(windows, test))]
 pub fn build_snapshot(
     primary: &[u8],
     secondary: Option<&[u8]>,
