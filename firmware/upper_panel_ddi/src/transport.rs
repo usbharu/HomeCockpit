@@ -7,7 +7,9 @@ use embassy_usb::{
 };
 use embedded_io_async::{Read, Write};
 use imcp_embedded::{ImcpEmbedded, RpUartCarrierSense};
-use upper_panel_ddi::packetization::{needs_zero_length_packet, next_packet_len};
+use upper_panel_ddi::packetization::{
+    TRANSPORT_RX_CHUNK_SIZE, needs_zero_length_packet, next_packet_len,
+};
 
 pub use upper_panel_ddi::packetization::USB_MAX_PACKET_SIZE;
 
@@ -36,7 +38,7 @@ pub struct ImcpTransport {
     usb_receiver: UsbReceiver,
     usb_active: bool,
     usb_faulted: bool,
-    fault_discard: [u8; USB_MAX_PACKET_SIZE],
+    fault_discard: [u8; TRANSPORT_RX_CHUNK_SIZE],
 }
 
 impl ImcpTransport {
@@ -47,7 +49,7 @@ impl ImcpTransport {
             usb_receiver,
             usb_active: false,
             usb_faulted: false,
-            fault_discard: [0; USB_MAX_PACKET_SIZE],
+            fault_discard: [0; TRANSPORT_RX_CHUNK_SIZE],
         }
     }
 

@@ -7,7 +7,7 @@ mod transport;
 
 use defmt::{debug, info, warn};
 use embassy_executor::Spawner;
-use embassy_futures::select::select;
+use embassy_futures::select::{Either, select};
 use embassy_rp::{
     Peri, bind_interrupts,
     gpio::{Input, Level, Output},
@@ -25,7 +25,7 @@ use embassy_rp::{
     trng::{Config as TrngConfig, InterruptHandler as TrngInterruptHandler, Trng},
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex};
-use embassy_time::Timer;
+use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
 use hcp::{Capabilities, DeviceKind, Version};
@@ -35,14 +35,19 @@ use homecockpit_firmware_base::{
     control_id_from_matrix_position, encode_set_frame, try_assign_address_from_frame,
     try_release_address_from_frame,
 };
-use imcp::{Imcp, channel::Receiver as ImcpReceiver, frame::Frame};
+use imcp::{
+    ImcpClient,
+    channel::Receiver as ImcpReceiver,
+    error::{ImcpError, ProtocolError},
+    frame::{Frame, FramePayload},
+};
 use imcp_embassy::{EmbassyReceiver, EmbassySender, new};
 use imcp_embedded::{ImcpEmbedded, RpUartCarrierSense};
 use static_cell::StaticCell;
 use transport::{ImcpTransport, ReadEvent, USB_MAX_PACKET_SIZE, WriteEvent};
 use upper_panel_ddi::packetization::{
     FRAME_CHANNEL_CAPACITY, IMCP_FRAME_BUFFER_SIZE, IMCP_RX_BUFFER_SIZE, PendingRead,
-    can_enqueue_control_event,
+    TRANSPORT_RX_CHUNK_SIZE, can_enqueue_control_event,
 };
 use {defmt_rtt as _, panic_probe as _};
 
@@ -54,6 +59,7 @@ const CONTROL_MATRIX_COLUMNS: u8 = 5;
 const CONTROL_MATRIX_ROWS: u8 = 8;
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
+const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 static RESULT: Mutex<CriticalSectionRawMutex, [[Level; 5]; 8]> = Mutex::new([[Level::Low; 5]; 8]);
 static DEVICE_STATE: Mutex<CriticalSectionRawMutex, DeviceRuntimeState> =
@@ -65,13 +71,15 @@ static PROTOCOL_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 2> = Channel::n
 
 static RX_BUFFER_CELL: StaticCell<[u8; IMCP_RX_BUFFER_SIZE]> = StaticCell::new();
 static PARSER_FRAME_BUFFER_CELL: StaticCell<[u8; IMCP_FRAME_BUFFER_SIZE]> = StaticCell::new();
-static USB_RX_BUFFER_CELL: StaticCell<[u8; USB_MAX_PACKET_SIZE]> = StaticCell::new();
+static READ_BUFFER_CELL: StaticCell<[u8; TRANSPORT_RX_CHUNK_SIZE]> = StaticCell::new();
+static PENDING_READ_CELL: StaticCell<PendingRead<TRANSPORT_RX_CHUNK_SIZE>> = StaticCell::new();
+static USB_RX_BUFFER_CELL: StaticCell<[u8; TRANSPORT_RX_CHUNK_SIZE]> = StaticCell::new();
 static USB_CONFIG_DESCRIPTOR_CELL: StaticCell<[u8; 256]> = StaticCell::new();
 static USB_BOS_DESCRIPTOR_CELL: StaticCell<[u8; 256]> = StaticCell::new();
 static USB_CONTROL_BUFFER_CELL: StaticCell<[u8; 64]> = StaticCell::new();
 static CDC_STATE_CELL: StaticCell<CdcState> = StaticCell::new();
-static UART_TX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
-static UART_RX_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+static UART_TX_BUF: StaticCell<[u8; TRANSPORT_RX_CHUNK_SIZE]> = StaticCell::new();
+static UART_RX_BUF: StaticCell<[u8; TRANSPORT_RX_CHUNK_SIZE]> = StaticCell::new();
 
 bind_interrupts!(struct Irqs {
     UART0_IRQ => embassy_rp::uart::BufferedInterruptHandler<UART0>;
@@ -88,8 +96,8 @@ struct DeviceIdentity {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    let tx_buf = &mut UART_TX_BUF.init([0; 64])[..];
-    let rx_buf = &mut UART_RX_BUF.init([0; 64])[..];
+    let tx_buf = &mut UART_TX_BUF.init([0; TRANSPORT_RX_CHUNK_SIZE])[..];
+    let rx_buf = &mut UART_RX_BUF.init([0; TRANSPORT_RX_CHUNK_SIZE])[..];
 
     let p = embassy_rp::init(Default::default());
     #[cfg(feature = "rp2040")]
@@ -123,7 +131,7 @@ async fn main(spawner: Spawner) {
     let cdc_class = CdcAcmClass::new(&mut usb_builder, cdc_state, usb_max_packet_size);
     let (usb_sender, usb_receiver) = cdc_class.split();
     let usb_receiver =
-        usb_receiver.into_buffered(USB_RX_BUFFER_CELL.init([0; USB_MAX_PACKET_SIZE]));
+        usb_receiver.into_buffered(USB_RX_BUFFER_CELL.init([0; TRANSPORT_RX_CHUNK_SIZE]));
     let usb_device = usb_builder.build();
 
     spawner.spawn(usb_task(usb_device).expect("failed spawn usb_task"));
@@ -179,7 +187,7 @@ async fn main(spawner: Spawner) {
         application: FRAME_CHANNEL.receiver(),
     };
 
-    let imcp = Imcp::new_client(tx_receiver, tx_sender, rx_buffer, parser_frame_buffer);
+    let imcp = ImcpClient::new(tx_receiver, tx_sender, rx_buffer, parser_frame_buffer);
     let imcp_transport = ImcpTransport::new(imcp_embedded, usb_sender, usb_receiver);
 
     spawner
@@ -219,8 +227,21 @@ type UsbDriverType = UsbDriver<'static, USB>;
 type UsbDeviceType = UsbDevice<'static, UsbDriverType>;
 type FrameSender =
     embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, Frame, FRAME_CHANNEL_CAPACITY>;
-type ImcpClient =
-    Imcp<'static, 'static, PriorityReceiver, EmbassySender<'static, CriticalSectionRawMutex, 2>>;
+type ImcpClientType = ImcpClient<
+    'static,
+    'static,
+    PriorityReceiver,
+    EmbassySender<'static, CriticalSectionRawMutex, 2>,
+>;
+
+// The encoded frame is bounded by MAX_ENCODED_FRAME_SIZE; this enum stays on
+// the imcp_task stack only between select and write handling.
+#[allow(clippy::large_enum_variant)]
+enum WaitOutcome {
+    Read(ReadEvent),
+    Write(Result<imcp::EncodedFrame, ImcpError<Infallible, Infallible>>),
+    RetryDue,
+}
 
 struct PriorityReceiver {
     protocol: EmbassyReceiver<'static, CriticalSectionRawMutex, 2>,
@@ -284,15 +305,17 @@ async fn scan_matrix(inputs: [Input<'static>; 5], mut outputs: [Output<'static>;
 }
 #[embassy_executor::task]
 async fn imcp_task(
-    mut imcp: ImcpClient,
+    mut imcp: ImcpClientType,
     mut imcp_transport: ImcpTransport,
     device_identity: DeviceIdentity,
 ) {
-    let mut read_buffer = [0u8; USB_MAX_PACKET_SIZE];
-    let mut pending_read = PendingRead::<USB_MAX_PACKET_SIZE>::new();
+    let read_buffer = READ_BUFFER_CELL.init([0u8; TRANSPORT_RX_CHUNK_SIZE]);
+    let pending_read = PENDING_READ_CELL.init(PendingRead::<TRANSPORT_RX_CHUNK_SIZE>::new());
     let mut deferred_hello: Option<Frame> = None;
     let tx_sender = FRAME_CHANNEL.sender();
     let protocol_sender = PROTOCOL_CHANNEL.sender();
+    let mut retry_deadline: Option<Instant> = None;
+    let mut force_write = false;
 
     reset_device_runtime_state().await;
     imcp.restart_client(device_identity.join_id)
@@ -311,7 +334,7 @@ async fn imcp_task(
         // must not cause the freshly received bytes (possibly an ACK) to be
         // discarded before read_tick sees them.
         if pending_read.is_pending() && protocol_sender.free_capacity() != 0 {
-            process_received_frames(
+            if process_received_frames(
                 &mut imcp,
                 &tx_sender,
                 &protocol_sender,
@@ -319,13 +342,16 @@ async fn imcp_task(
                 pending_read.bytes(),
                 device_identity.device_id,
             )
-            .await;
+            .await
+            {
+                force_write = true;
+            }
             pending_read.clear();
             continue;
         }
 
         if imcp.has_complete_frame() && protocol_sender.free_capacity() != 0 {
-            process_received_frames(
+            if process_received_frames(
                 &mut imcp,
                 &tx_sender,
                 &protocol_sender,
@@ -333,110 +359,179 @@ async fn imcp_task(
                 &[],
                 device_identity.device_id,
             )
-            .await;
+            .await
+            {
+                force_write = true;
+            }
             continue;
         }
+
+        let pending_before = imcp.pending_response_count() != 0;
+        let retry_due = retry_deadline.is_none_or(|deadline| Instant::now() >= deadline);
+        let urgent_waiting = protocol_sender.free_capacity() == 0;
+        let can_write = if pending_before {
+            force_write || urgent_waiting || retry_due
+        } else {
+            retry_deadline = None;
+            true
+        };
 
         let read = async {
             if pending_read.is_pending() {
                 core::future::pending::<ReadEvent>().await
             } else {
-                imcp_transport.read(&mut read_buffer).await
+                imcp_transport.read(&mut read_buffer[..]).await
             }
         };
-        match select(read, imcp.write_tick()).await {
-            embassy_futures::select::Either::First(ReadEvent::Data(s)) => {
+
+        let outcome = if can_write {
+            match select(read, imcp.write_tick()).await {
+                Either::First(event) => WaitOutcome::Read(event),
+                Either::Second(result) => WaitOutcome::Write(result),
+            }
+        } else {
+            let deadline = retry_deadline.unwrap_or_else(Instant::now);
+            match select(read, Timer::at(deadline)).await {
+                Either::First(event) => WaitOutcome::Read(event),
+                Either::Second(()) => WaitOutcome::RetryDue,
+            }
+        };
+
+        match outcome {
+            WaitOutcome::Read(ReadEvent::Data(s)) => {
                 debug!("imcp rx {} bytes: {:?}", s, &read_buffer[..s]);
                 if protocol_sender.free_capacity() == 0 {
                     if !pending_read.store(&read_buffer[..s]) {
                         warn!("failed stage transport read");
                     }
-                } else {
-                    process_received_frames(
-                        &mut imcp,
-                        &tx_sender,
-                        &protocol_sender,
-                        &mut deferred_hello,
-                        &read_buffer[..s],
-                        device_identity.device_id,
-                    )
-                    .await;
+                } else if process_received_frames(
+                    &mut imcp,
+                    &tx_sender,
+                    &protocol_sender,
+                    &mut deferred_hello,
+                    &read_buffer[..s],
+                    device_identity.device_id,
+                )
+                .await
+                {
+                    force_write = true;
                 }
             }
-            embassy_futures::select::Either::First(ReadEvent::UsbConnected) => {
+            WaitOutcome::Read(ReadEvent::UsbConnected) => {
                 info!("usb cdc connected; switching IMCP transport");
                 pending_read.clear();
                 deferred_hello = None;
+                retry_deadline = None;
+                force_write = false;
                 reset_device_runtime_state().await;
                 imcp.restart_client(device_identity.join_id)
                     .await
                     .unwrap_or_else(|e| warn!("usb restart error {:?}", e));
             }
-            embassy_futures::select::Either::First(ReadEvent::UsbDisconnected) => {
+            WaitOutcome::Read(ReadEvent::UsbDisconnected) => {
                 info!("usb cdc disconnected; falling back to UART");
                 pending_read.clear();
                 deferred_hello = None;
+                retry_deadline = None;
+                force_write = false;
                 reset_device_runtime_state().await;
                 imcp.restart_client(device_identity.join_id)
                     .await
                     .unwrap_or_else(|e| warn!("UART restart error {:?}", e));
             }
-            embassy_futures::select::Either::First(ReadEvent::UartError) => {
-                warn!("UART transport read error")
+            WaitOutcome::Read(ReadEvent::UartError) => {
+                warn!("UART transport read error");
             }
-            embassy_futures::select::Either::First(ReadEvent::UsbIgnoredWhileFaulted) => {}
-            embassy_futures::select::Either::Second(Ok(v)) => {
-                match imcp_transport.write_frame(&v).await {
-                    WriteEvent::Sent => info!("write {:?}", v),
-                    WriteEvent::UsbDisconnected => {
-                        info!("usb cdc disconnected during write; falling back to UART");
-                        pending_read.clear();
-                        deferred_hello = None;
-                        reset_device_runtime_state().await;
-                        imcp.restart_client(device_identity.join_id)
-                            .await
-                            .unwrap_or_else(|e| warn!("UART restart error {:?}", e));
+            WaitOutcome::Read(ReadEvent::UsbIgnoredWhileFaulted) => {}
+            WaitOutcome::Write(Ok(encoded)) => match imcp_transport.write_frame(&encoded).await {
+                WriteEvent::Sent => {
+                    info!("write {:?}", encoded);
+                    let now = Instant::now();
+                    let pending_after = imcp.pending_response_count() != 0;
+                    if !pending_after {
+                        retry_deadline = None;
+                    } else if !pending_before
+                        || !force_write
+                        || retry_due
+                        || retry_deadline.is_none()
+                    {
+                        retry_deadline = now.checked_add(CLIENT_RETRY_INTERVAL);
                     }
-                    WriteEvent::UartError => warn!("UART transport write error"),
+                    force_write = false;
                 }
+                WriteEvent::UsbDisconnected => {
+                    info!("usb cdc disconnected during write; falling back to UART");
+                    pending_read.clear();
+                    deferred_hello = None;
+                    retry_deadline = None;
+                    force_write = false;
+                    reset_device_runtime_state().await;
+                    imcp.restart_client(device_identity.join_id)
+                        .await
+                        .unwrap_or_else(|e| warn!("UART restart error {:?}", e));
+                }
+                WriteEvent::UartError => {
+                    warn!("UART transport write error");
+                    force_write = false;
+                    retry_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
+                }
+            },
+            WaitOutcome::Write(Err(ImcpError::ProtocolError(
+                ProtocolError::PendingFrameExhausted,
+            ))) => {
+                warn!("pending frame exhausted; dropping unacknowledged frame");
+                let _ = imcp.abandon_pending_set();
+                retry_deadline = None;
+                force_write = false;
             }
-            embassy_futures::select::Either::Second(Err(e)) => warn!("write error {:?}", e),
+            WaitOutcome::Write(Err(error)) => {
+                warn!("write error {:?}", error);
+                force_write = false;
+                retry_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
+            }
+            WaitOutcome::RetryDue => {}
         }
-
-        Timer::after_millis(50).await;
-
-        read_buffer = [0u8; USB_MAX_PACKET_SIZE];
     }
 }
 
 async fn process_received_frames(
-    imcp: &mut ImcpClient,
+    imcp: &mut ImcpClientType,
     sender: &FrameSender,
     protocol_sender: &embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, Frame, 2>,
     deferred_hello: &mut Option<Frame>,
     mut new_data: &[u8],
     device_id: u64,
-) {
+) -> bool {
+    let mut needs_response = false;
     loop {
         if protocol_sender.free_capacity() == 0 {
-            return;
+            return needs_response;
         }
 
         let frame = match imcp.read_tick(new_data).await {
             Ok(frame) => frame,
             Err(error) => {
                 warn!("failed parse frame {:?}, bytes: {:?}", error, new_data);
-                return;
+                return needs_response;
             }
         };
         new_data = &[];
 
         if let Some(frame) = frame {
+            if matches!(
+                frame.payload(),
+                FramePayload::Ping
+                    | FramePayload::Set(_)
+                    | FramePayload::SetAddress { .. }
+                    | FramePayload::ReleaseAddress(_)
+            ) {
+                needs_response = true;
+            }
             handle_incoming_frame(sender, deferred_hello, &frame, device_id);
         }
 
         if !imcp.has_complete_frame() {
-            return;
+            return needs_response;
         }
     }
 }
