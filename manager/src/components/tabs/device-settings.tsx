@@ -49,6 +49,20 @@ const roleHintLabels: Record<EndpointRoleHint, string> = {
 
 const baudRateOptions = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
+function serializeCanonicalEndpoints(endpoints: DeviceEndpointConfig[]): string {
+  return JSON.stringify(
+    endpoints.map((endpoint) => ({
+      id: endpoint.id.trim(),
+      name: endpoint.name.trim(),
+      transport: endpoint.transport,
+      address: endpoint.address.trim(),
+      enabled: endpoint.enabled,
+      baudRate: endpoint.baudRate === 0 ? 115200 : endpoint.baudRate,
+      roleHint: endpoint.roleHint,
+    })),
+  );
+}
+
 function deviceStateBadgeClass(state: string): string {
   switch (state) {
     case "connected":
@@ -79,8 +93,9 @@ const DeviceSettings = ({
   const [draftEndpoints, setDraftEndpoints] = useState<DeviceEndpointConfig[]>(deviceEndpoints);
   const [newEndpoint, setNewEndpoint] = useState<EndpointDraft>(defaultDraft);
   const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
-  const lastSyncedEndpointsRef = useRef(JSON.stringify(deviceEndpoints));
-  const draftEndpointsRef = useRef(JSON.stringify(deviceEndpoints));
+  const [isSavingEndpoints, setIsSavingEndpoints] = useState(false);
+  const lastSyncedEndpointsRef = useRef(serializeCanonicalEndpoints(deviceEndpoints));
+  const draftEndpointsRef = useRef(serializeCanonicalEndpoints(deviceEndpoints));
   const saveRequestIdRef = useRef(0);
   const inFlightSavesRef = useRef(0);
   const mountedRef = useRef(true);
@@ -96,8 +111,14 @@ const DeviceSettings = ({
     async (endpoints: DeviceEndpointConfig[]) => {
       const requestId = ++saveRequestIdRef.current;
       inFlightSavesRef.current += 1;
+      setIsSavingEndpoints(true);
       try {
-        const error = await onSaveEndpoints(endpoints);
+        let error: string | null;
+        try {
+          error = await onSaveEndpoints(endpoints);
+        } catch (saveError) {
+          error = String(saveError);
+        }
         if (!mountedRef.current || saveRequestIdRef.current !== requestId) {
           return;
         }
@@ -107,18 +128,21 @@ const DeviceSettings = ({
           setAutoSaveError(null);
         }
       } finally {
-        inFlightSavesRef.current -= 1;
+        inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+        if (mountedRef.current) {
+          setIsSavingEndpoints(inFlightSavesRef.current > 0);
+        }
       }
     },
     [onSaveEndpoints],
   );
 
   useEffect(() => {
-    draftEndpointsRef.current = JSON.stringify(draftEndpoints);
+    draftEndpointsRef.current = serializeCanonicalEndpoints(draftEndpoints);
   }, [draftEndpoints]);
 
   useEffect(() => {
-    const serialized = JSON.stringify(deviceEndpoints);
+    const serialized = serializeCanonicalEndpoints(deviceEndpoints);
     if (serialized === lastSyncedEndpointsRef.current) {
       return;
     }
@@ -138,7 +162,8 @@ const DeviceSettings = ({
   }, [onScanSerialPorts]);
 
   const hasUnsavedChanges = useMemo(
-    () => JSON.stringify(draftEndpoints) !== JSON.stringify(deviceEndpoints),
+    () =>
+      serializeCanonicalEndpoints(draftEndpoints) !== serializeCanonicalEndpoints(deviceEndpoints),
     [deviceEndpoints, draftEndpoints],
   );
   const registeredAddresses = useMemo(
@@ -288,7 +313,7 @@ const DeviceSettings = ({
               <button
                 type="button"
                 onClick={() => void runSaveEndpoints(draftEndpoints)}
-                disabled={busyAction === "save-device-endpoints"}
+                disabled={isSavingEndpoints || busyAction === "save-device-endpoints"}
                 className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 再試行
