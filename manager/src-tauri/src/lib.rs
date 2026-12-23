@@ -1727,6 +1727,7 @@ impl RuntimeState {
         if request.role_id.is_empty() || request.logical_control_id.is_empty() {
             return Err("Learn requires roleId and logicalControlId.".to_string());
         }
+        validate_learn_request(&request)?;
 
         let timeout_ms = request.timeout_ms.unwrap_or(10_000).clamp(500, 60_000);
         request.timeout_ms = Some(timeout_ms);
@@ -2760,6 +2761,9 @@ fn sanitize_device_endpoints(
     device_endpoints
         .into_iter()
         .map(|mut endpoint| {
+            endpoint.id = endpoint.id.trim().to_string();
+            endpoint.name = endpoint.name.trim().to_string();
+            endpoint.address = endpoint.address.trim().to_string();
             if endpoint.baud_rate == 0 {
                 endpoint.baud_rate = DEFAULT_DEVICE_ENDPOINT_BAUD_RATE;
             }
@@ -2768,15 +2772,41 @@ fn sanitize_device_endpoints(
         .collect()
 }
 
+const MIN_DEVICE_ENDPOINT_BAUD_RATE: u32 = 1_200;
+const MAX_DEVICE_ENDPOINT_BAUD_RATE: u32 = 4_000_000;
+
 fn validate_device_endpoints(device_endpoints: &[DeviceEndpointConfig]) -> Result<(), String> {
-    let mut seen = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_addresses = HashSet::new();
     for endpoint in device_endpoints {
         let id = endpoint.id.trim();
         if id.is_empty() {
             return Err("Device endpoint id must not be empty.".into());
         }
-        if !seen.insert(endpoint.id.clone()) {
-            return Err(format!("Duplicate device endpoint id '{}'.", endpoint.id));
+        if !seen_ids.insert(id.to_string()) {
+            return Err(format!("Duplicate device endpoint id '{id}'."));
+        }
+        if endpoint.name.trim().is_empty() {
+            return Err(format!(
+                "Device endpoint name for '{id}' must not be empty."
+            ));
+        }
+        let address = endpoint.address.trim();
+        if address.is_empty() {
+            return Err(format!(
+                "Device endpoint address for '{id}' must not be empty."
+            ));
+        }
+        if !seen_addresses.insert(address.to_string()) {
+            return Err(format!("Duplicate device endpoint address '{address}'."));
+        }
+        if !(MIN_DEVICE_ENDPOINT_BAUD_RATE..=MAX_DEVICE_ENDPOINT_BAUD_RATE)
+            .contains(&endpoint.baud_rate)
+        {
+            return Err(format!(
+                "Device endpoint baudRate {} for '{id}' must be {MIN_DEVICE_ENDPOINT_BAUD_RATE}..={MAX_DEVICE_ENDPOINT_BAUD_RATE}.",
+                endpoint.baud_rate
+            ));
         }
     }
     Ok(())
@@ -4800,10 +4830,46 @@ fn run_endpoint_listener_session(
     Ok(())
 }
 
+fn validate_learn_request(request: &LearnRequest) -> Result<(), String> {
+    let roles = default_role_definitions();
+    let role = roles
+        .iter()
+        .find(|role| role.role_id == request.role_id)
+        .ok_or_else(|| format!("Unknown Role '{}'.", request.role_id))?;
+    let control = role
+        .controls
+        .iter()
+        .find(|control| control.logical_control_id == request.logical_control_id)
+        .ok_or_else(|| {
+            format!(
+                "Unknown logical control '{}:{}'.",
+                request.role_id, request.logical_control_id
+            )
+        })?;
+    if let Some(expected_event_kind) = request.expected_event_kind {
+        if !control.supported_events.contains(&expected_event_kind) {
+            return Err(format!(
+                "Role action {:?} is not supported by '{}:{}'.",
+                expected_event_kind, request.role_id, request.logical_control_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_command_request(request: DcsBiosCommandRequest) -> Result<String, String> {
-    let raw = request.raw_command.unwrap_or_default().trim().to_string();
-    if !raw.is_empty() {
-        return Ok(format!("{}\n", raw.trim_end_matches('\n')));
+    let raw = request.raw_command.unwrap_or_default();
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        if trimmed
+            .chars()
+            .any(|character| character == '\r' || character == '\n' || character.is_control())
+        {
+            return Err(
+                "rawCommand must contain a single line without control characters.".to_string(),
+            );
+        }
+        return Ok(format!("{trimmed}\n"));
     }
 
     let control_id = request.control_id.unwrap_or_default().trim().to_string();
@@ -5449,6 +5515,70 @@ mod tests {
     }
 
     #[test]
+    fn normalize_accepts_trailing_newlines_and_rejects_multiline_raw_commands() {
+        for raw in [
+            "GEAR_TOGGLE TOGGLE\n",
+            "GEAR_TOGGLE TOGGLE\r\n",
+            "GEAR_TOGGLE TOGGLE\n\n",
+        ] {
+            assert_eq!(
+                normalize_command_request(DcsBiosCommandRequest {
+                    raw_command: Some(raw.to_string()),
+                    control_id: None,
+                    argument: None,
+                })
+                .expect("trailing newlines are allowed"),
+                "GEAR_TOGGLE TOGGLE\n"
+            );
+        }
+
+        for raw in [
+            "GEAR_TOGGLE TOGGLE\nGEAR_TOGGLE TOGGLE",
+            "MASTER_ARM_SW 1\rMASTER_ARM_SW 0",
+            "MASTER_ARM_SW 1\u{0000}",
+            "MASTER_ARM_SW\t1",
+        ] {
+            let error = normalize_command_request(DcsBiosCommandRequest {
+                raw_command: Some(raw.to_string()),
+                control_id: None,
+                argument: None,
+            })
+            .expect_err("multiline or control characters must be rejected");
+            assert!(error.contains("single line"), "{raw:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn validate_learn_request_checks_role_control_and_event_kind() {
+        let mut request = LearnRequest {
+            role_id: "left-ddi".to_string(),
+            logical_control_id: "button-0".to_string(),
+            target_device_id: None,
+            expected_event_kind: Some(EventKind::ButtonPushed),
+            mode: LearnMode::Append,
+            timeout_ms: None,
+        };
+        assert!(validate_learn_request(&request).is_ok());
+
+        request.role_id = "unknown-role".to_string();
+        assert!(validate_learn_request(&request)
+            .expect_err("unknown role")
+            .contains("Unknown Role"));
+
+        request.role_id = "left-ddi".to_string();
+        request.logical_control_id = "button-99".to_string();
+        assert!(validate_learn_request(&request)
+            .expect_err("unknown control")
+            .contains("Unknown logical control"));
+
+        request.logical_control_id = "button-0".to_string();
+        request.expected_event_kind = Some(EventKind::EncoderDelta);
+        assert!(validate_learn_request(&request)
+            .expect_err("unsupported event kind")
+            .contains("is not supported"));
+    }
+
+    #[test]
     fn diagnostics_reflect_listening_state() {
         let config = DcsBiosConnectionConfig::default();
         let status = DcsBiosStatus {
@@ -5599,18 +5729,21 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_endpoints_applies_default_baud_rate() {
+    fn sanitize_endpoints_applies_default_baud_rate_and_trims_fields() {
         let endpoints = sanitize_device_endpoints(vec![DeviceEndpointConfig {
-            id: "serial-1".to_string(),
-            name: "Serial".to_string(),
+            id: " serial-1 ".to_string(),
+            name: " Serial ".to_string(),
             transport: DeviceEndpointTransport::Serial,
-            address: "COM3".to_string(),
+            address: " COM3 ".to_string(),
             enabled: true,
             baud_rate: 0,
             role_hint: EndpointRoleHint::Auto,
         }]);
 
         assert_eq!(endpoints[0].baud_rate, DEFAULT_DEVICE_ENDPOINT_BAUD_RATE);
+        assert_eq!(endpoints[0].id, "serial-1");
+        assert_eq!(endpoints[0].name, "Serial");
+        assert_eq!(endpoints[0].address, "COM3");
     }
 
     #[test]
@@ -7058,30 +7191,74 @@ mod tests {
         assert!(binding.read_received(0x2000..=0x2002).is_none());
     }
 
-    #[test]
-    fn validate_device_endpoints_rejects_duplicate_ids() {
-        let endpoints = vec![
-            DeviceEndpointConfig {
-                id: "serial-a".to_string(),
-                name: "A".to_string(),
-                transport: DeviceEndpointTransport::Serial,
-                address: "COM1".to_string(),
-                enabled: true,
-                baud_rate: DEFAULT_DEVICE_ENDPOINT_BAUD_RATE,
-                role_hint: EndpointRoleHint::Auto,
-            },
-            DeviceEndpointConfig {
-                id: "serial-a".to_string(),
-                name: "B".to_string(),
-                transport: DeviceEndpointTransport::Serial,
-                address: "COM2".to_string(),
-                enabled: true,
-                baud_rate: DEFAULT_DEVICE_ENDPOINT_BAUD_RATE,
-                role_hint: EndpointRoleHint::Auto,
-            },
-        ];
+    fn endpoint_for_validation(
+        id: &str,
+        name: &str,
+        address: &str,
+        baud_rate: u32,
+    ) -> DeviceEndpointConfig {
+        DeviceEndpointConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            transport: DeviceEndpointTransport::Serial,
+            address: address.to_string(),
+            enabled: true,
+            baud_rate,
+            role_hint: EndpointRoleHint::Auto,
+        }
+    }
 
-        assert!(validate_device_endpoints(&endpoints).is_err());
+    #[test]
+    fn validate_device_endpoints_rejects_invalid_identity_address_and_baud_rate() {
+        let duplicate_trimmed_ids = vec![
+            endpoint_for_validation(" serial-a ", "A", "COM1", 115_200),
+            endpoint_for_validation("serial-a", "B", "COM2", 115_200),
+        ];
+        assert!(validate_device_endpoints(&duplicate_trimmed_ids)
+            .expect_err("trimmed duplicate id")
+            .contains("Duplicate device endpoint id"));
+
+        for (label, endpoint) in [
+            (
+                "empty id",
+                endpoint_for_validation("  ", "A", "COM1", 115_200),
+            ),
+            (
+                "empty name",
+                endpoint_for_validation("serial-a", "  ", "COM1", 115_200),
+            ),
+            (
+                "empty address",
+                endpoint_for_validation("serial-a", "A", "  ", 115_200),
+            ),
+            (
+                "baud too low",
+                endpoint_for_validation("serial-a", "A", "COM1", 1_199),
+            ),
+            (
+                "baud too high",
+                endpoint_for_validation("serial-a", "A", "COM1", 4_000_001),
+            ),
+        ] {
+            assert!(
+                validate_device_endpoints(std::slice::from_ref(&endpoint)).is_err(),
+                "{label} must be rejected"
+            );
+        }
+
+        let duplicate_addresses = vec![
+            endpoint_for_validation("serial-a", "A", "COM1", 115_200),
+            endpoint_for_validation("serial-b", "B", " COM1 ", 115_200),
+        ];
+        assert!(validate_device_endpoints(&duplicate_addresses)
+            .expect_err("trimmed duplicate address")
+            .contains("Duplicate device endpoint address"));
+
+        let boundaries = vec![
+            endpoint_for_validation("serial-low", "Low", "COM1", 1_200),
+            endpoint_for_validation("serial-high", "High", "COM2", 4_000_000),
+        ];
+        assert!(validate_device_endpoints(&boundaries).is_ok());
     }
 
     #[test]
