@@ -1,5 +1,3 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use defmt::warn;
 use embassy_futures::select::select;
 use embassy_rp::{gpio::Output, peripherals::USB, usb::Driver as UsbDriver};
@@ -13,12 +11,14 @@ use imcp_embedded::{ImcpEmbedded, RpUartCarrierSense};
 use upper_panel_ddi::packetization::{
     TRANSPORT_RX_CHUNK_SIZE, needs_zero_length_packet, next_packet_len,
 };
+use upper_panel_ddi::usb_state::{UsbBusState, UsbConnectionStep, UsbLinkState, UsbReadStep};
 
 pub use upper_panel_ddi::packetization::USB_MAX_PACKET_SIZE;
 
 const USB_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
-// 115200 baud ImcpEmbedded worst path is about 137.5 ms (bus idle ~48.4 ms
-// + write_all ~53.9 ms + TX completion ~35.2 ms), so keep a wider outer bound.
+// 115200 baud ImcpEmbedded worst path is about 143.3 ms (bus idle ~48.4 ms
+// + write_all ~59.5 ms + TX completion ~35.3 ms + finish margin ~0.1 ms), so
+// keep a wider outer bound.
 const UART_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 type UsbDriverType = UsbDriver<'static, USB>;
@@ -44,9 +44,8 @@ pub struct ImcpTransport {
     uart: UartTransport,
     usb_sender: UsbSender,
     usb_receiver: UsbReceiver,
-    usb_recovery: &'static AtomicBool,
-    usb_active: bool,
-    usb_faulted: bool,
+    usb_bus: &'static UsbBusState,
+    usb_link: UsbLinkState,
     fault_discard: [u8; TRANSPORT_RX_CHUNK_SIZE],
 }
 
@@ -55,75 +54,91 @@ impl ImcpTransport {
         uart: UartTransport,
         usb_sender: UsbSender,
         usb_receiver: UsbReceiver,
-        usb_recovery: &'static AtomicBool,
+        usb_bus: &'static UsbBusState,
     ) -> Self {
         Self {
             uart,
             usb_sender,
             usb_receiver,
-            usb_recovery,
-            usb_active: false,
-            usb_faulted: false,
+            usb_bus,
+            usb_link: UsbLinkState::new(),
             fault_discard: [0; TRANSPORT_RX_CHUNK_SIZE],
         }
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> ReadEvent {
-        if self.usb_recovery.load(Ordering::Acquire) {
-            self.usb_recovery.store(false, Ordering::Release);
-            let was_usb = self.usb_active || self.usb_faulted;
-            self.usb_active = false;
-            self.usb_faulted = false;
-            if was_usb {
-                warn!("usb reset/configuration event; reopening USB transport");
-                return ReadEvent::UsbDisconnected;
-            }
-        }
-
-        if self.usb_active {
-            return self.read_usb(buf).await;
-        }
-
-        if self.usb_faulted {
-            // wait_connection() only waits for endpoint enablement, which may
-            // remain true after a write-side BufferOverflow. Observe an actual
-            // disconnect before attempting USB again, while UART stays live.
-            return match select(
-                self.usb_receiver.read(&mut self.fault_discard),
-                self.uart.read(buf),
-            )
-            .await
-            {
-                embassy_futures::select::Either::First(Ok(_)) => ReadEvent::UsbIgnoredWhileFaulted,
-                embassy_futures::select::Either::First(Err(CdcAcmError::NotConnected)) => {
-                    self.usb_faulted = false;
-                    ReadEvent::UsbDisconnected
+        loop {
+            let snapshot = self.usb_bus.snapshot();
+            match self.usb_link.on_read_start(snapshot) {
+                UsbReadStep::Disconnected => {
+                    warn!("usb link disconnected or reconfigured; reopening USB transport");
+                    return ReadEvent::UsbDisconnected;
                 }
-                embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
-                embassy_futures::select::Either::Second(Err(error)) => {
-                    warn!("uart read error {:?}", error);
-                    ReadEvent::UartError
+                UsbReadStep::ReadUsb => return self.read_usb(buf).await,
+                UsbReadStep::WaitUartOnly => {
+                    return match self.uart.read(buf).await {
+                        Ok(size) => ReadEvent::Data(size),
+                        Err(error) => {
+                            warn!("uart read error {:?}", error);
+                            ReadEvent::UartError
+                        }
+                    };
                 }
-            };
-        }
-
-        // Endpoint enablement is the CDC connection signal. DTR, RTS, and line
-        // coding are intentionally ignored because IMCP carries raw framed data.
-        match select(self.usb_receiver.wait_connection(), self.uart.read(buf)).await {
-            embassy_futures::select::Either::First(()) => {
-                self.usb_active = true;
-                ReadEvent::UsbConnected
-            }
-            embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
-            embassy_futures::select::Either::Second(Err(error)) => {
-                warn!("uart read error {:?}", error);
-                ReadEvent::UartError
+                UsbReadStep::ObserveFaulted => {
+                    // wait_connection() only waits for endpoint enablement,
+                    // which may remain true after a write-side
+                    // BufferOverflow. Observe an actual disconnect before
+                    // attempting USB again, while UART stays live.
+                    return match select(
+                        self.usb_receiver.read(&mut self.fault_discard),
+                        self.uart.read(buf),
+                    )
+                    .await
+                    {
+                        embassy_futures::select::Either::First(Ok(_)) => {
+                            ReadEvent::UsbIgnoredWhileFaulted
+                        }
+                        embassy_futures::select::Either::First(Err(CdcAcmError::NotConnected)) => {
+                            self.usb_link.on_usb_read_disconnected();
+                            ReadEvent::UsbDisconnected
+                        }
+                        embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
+                        embassy_futures::select::Either::Second(Err(error)) => {
+                            warn!("uart read error {:?}", error);
+                            ReadEvent::UartError
+                        }
+                    };
+                }
+                UsbReadStep::WaitConnection => {
+                    // Endpoint enablement is the CDC connection signal. DTR,
+                    // RTS, and line coding are intentionally ignored because
+                    // IMCP carries raw framed data.
+                    match select(self.usb_receiver.wait_connection(), self.uart.read(buf)).await {
+                        embassy_futures::select::Either::First(()) => {
+                            let snapshot = self.usb_bus.snapshot();
+                            if self.usb_link.on_wait_connection_complete(snapshot)
+                                == UsbConnectionStep::Connected
+                            {
+                                return ReadEvent::UsbConnected;
+                            }
+                            // Configuration or suspend changed; re-evaluate
+                            // without emitting a Connected/Disconnected bounce.
+                        }
+                        embassy_futures::select::Either::Second(Ok(size)) => {
+                            return ReadEvent::Data(size);
+                        }
+                        embassy_futures::select::Either::Second(Err(error)) => {
+                            warn!("uart read error {:?}", error);
+                            return ReadEvent::UartError;
+                        }
+                    }
+                }
             }
         }
     }
 
     pub async fn write_frame(&mut self, data: &[u8]) -> WriteEvent {
-        if self.usb_active {
+        if self.usb_link.usb_active() {
             return self.write_usb_frame(data).await;
         }
 
@@ -146,19 +161,21 @@ impl ImcpTransport {
         match self.usb_receiver.read(buf).await {
             Ok(size) => ReadEvent::Data(size),
             Err(CdcAcmError::NotConnected) => {
-                self.usb_active = false;
-                self.usb_faulted = false;
+                self.usb_link.on_usb_read_disconnected();
                 ReadEvent::UsbDisconnected
             }
         }
     }
 
     async fn write_usb_frame(&mut self, data: &[u8]) -> WriteEvent {
+        if self.usb_link.on_write_start(self.usb_bus.is_suspended()) {
+            return WriteEvent::UsbDisconnected;
+        }
+
         let packet_size = self.usb_sender.max_packet_size() as usize;
         if packet_size == 0 {
             warn!("usb sender reported zero packet size");
-            self.usb_active = false;
-            self.usb_faulted = true;
+            self.usb_link.mark_faulted();
             return WriteEvent::UsbDisconnected;
         }
 
@@ -191,27 +208,30 @@ impl ImcpTransport {
     }
 
     fn handle_usb_write_timeout(&mut self) -> WriteEvent {
+        if self.usb_link.on_write_timeout(self.usb_bus.is_suspended()) {
+            return WriteEvent::UsbDisconnected;
+        }
         warn!("usb write timed out");
-        self.usb_active = false;
-        self.usb_faulted = true;
         WriteEvent::UsbDisconnected
     }
 
     fn handle_usb_write_error(&mut self, error: EndpointError) -> WriteEvent {
         match error {
             EndpointError::Disabled => {
-                self.usb_active = false;
-                self.usb_faulted = false;
+                self.usb_link.clear_active_faulted();
                 WriteEvent::UsbDisconnected
             }
             EndpointError::BufferOverflow => {
+                if self.usb_bus.is_suspended() {
+                    self.usb_link.clear_active_faulted();
+                    return WriteEvent::UsbDisconnected;
+                }
                 warn!("usb write buffer overflow");
                 // A write-side endpoint failure can leave the CDC endpoint
                 // unusable while it still reports as connected. Fall back to
                 // UART so the IMCP task can restart instead of spinning on
                 // repeated USB errors.
-                self.usb_active = false;
-                self.usb_faulted = true;
+                self.usb_link.mark_faulted();
                 WriteEvent::UsbDisconnected
             }
         }

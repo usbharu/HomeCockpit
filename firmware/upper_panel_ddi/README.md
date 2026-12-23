@@ -130,19 +130,39 @@ event は、`DeviceHello` 用の 2 スロットをアプリケーション送信
 ### 書き込みタイムアウトと復旧
 
 - USB CDC の `write_packet` はパケットごとに `USB_WRITE_TIMEOUT = 100 ms` の有限
-  タイムアウト（`embassy_time::with_timeout`）を持ちます。タイムアウトまたは
-  `EndpointError::BufferOverflow` では `usb_active = false`、`usb_faulted = true` にして
-  `WriteEvent::UsbDisconnected` を返し、UART へフォールバックします。
-- `embassy_usb::Handler` を `Builder::handler` に登録し、`reset()` / `configured(false)` /
-  `suspended(true)` で `AtomicBool` の USB 回復フラグを立てます。`embassy-rp` の bulk
-  endpoint は `EndpointError::Disabled` を返さず `CdcAcmError::NotConnected` も到達不能に
-  なり得るため、`ImcpTransport::read` がこのフラグを観測したら `usb_faulted` を解除して
-  `ReadEvent::UsbDisconnected` を返し、USB 再列挙を検知して再接続経路へ戻します。
+  タイムアウト（`embassy_time::with_timeout`）を持ちます。通常のタイムアウトまたは
+  `EndpointError::BufferOverflow` では `usb_faulted = true` にして
+  `WriteEvent::UsbDisconnected` を返し、UART へフォールバックします。ただし書き込み開始時
+  またはタイムアウト時に `suspended` が立っている場合は `usb_active = false`、
+  `usb_faulted = false` として `WriteEvent::UsbDisconnected` を返し、フォールト化しません。
+- `embassy_usb::Handler` を `Builder::handler` に登録し、`core` の atomic だけで更新する
+  `UsbBusState`（`disconnect_gen: u32` / `configured` / `suspended`）を保守します。
+  - `enabled(false)` / `reset()` は `configured = false`、`suspended = false`、
+    `disconnect_gen` を +1。`configured(false)` は `configured = false` と
+    `disconnect_gen` +1。`configured(true)` は `configured = true`、`suspended = false`
+    （generation は増やさない）。`suspended(bool)` は `suspended` のみ更新します。
+  - `ImcpTransport` は `last_seen_disconnect_gen` を保持し、`read()` 先頭でスナップショットを
+    比較します。generation が変わっていて `usb_active || usb_faulted` なら両方を `false` に
+    して `ReadEvent::UsbDisconnected` を返すため、`enabled(false)` / `reset()` /
+    `configured(false)` で `usb_faulted` から回復できます。
+  - 接続中に `suspended(true)` を観測した場合は `usb_active` のみ `false` にして
+    `UsbDisconnected` を返し、`suspended` 中の次回 `read()` は `wait_connection()` を呼ばず
+    UART のみ待機します。`suspended(false)` 後は `configured && !suspended` を再確認して
+    自動再接続するため、Suspend→Resume で `usb_faulted` に入らず復帰します。
+  - `wait_connection()` 完了後もスナップショットを再確認し、`configured && !suspended` の
+    ときだけ `disconnect_gen` を記録して `UsbConnected` を返します。初回列挙や
+    `reset()` + `configured(true)` 直後の `Connected → Disconnected` バウンスを防ぎます。
+  - `reset()` 等の世代変化は、`imcp_task` の 1 秒周期ハートビート arm による wakeup を
+    通じて最大約 1 秒遅れで観測されることがあります（`read()` が別の待機中でも次の
+    `read()` 再入で検出）。
+  - 制約: ホストが `configured` のまま読取を停止して再開しただけでは generation が変化
+    しないため `usb_faulted` は解除されません。回復には `reset()` / `configured(false)` /
+    `enabled(false)` などの USB イベント、または実際の `CdcAcmError::NotConnected` が必要です。
 - UART の外側タイムアウトは `UART_WRITE_TIMEOUT = 200 ms` で、115200 baud の
-  `ImcpEmbedded::write()` 最悪内部経路（bus idle 約 48.4 ms + write_all 約 53.9 ms +
-  TX completion 約 35.2 ms ≈ 約 137.5 ms）より十分大きく取ります。`ImcpEmbedded::write()`
-  自体が送信完了を待つため、その直後の冗長な `flush()` は呼びません。タイムアウト／
-  エラー時は `WriteEvent::UartError` を返し、`imcp_task` は受信処理を止めずに
+  `ImcpEmbedded::write()` 最悪内部経路（bus idle 約 48.4 ms + write_all 約 59.5 ms +
+  TX completion 約 35.3 ms + finish margin 約 0.1 ms ≈ 約 143.3 ms）より十分大きく取ります。
+  `ImcpEmbedded::write()` 自体が送信完了を待つため、その直後の冗長な `flush()` は呼びません。
+  タイムアウト／エラー時は `WriteEvent::UartError` を返し、`imcp_task` は受信処理を止めずに
   `write_backoff_deadline` で再送を間隔制御して復帰します。
 - `imcp_task` は `ImcpClient` の pending Set 再送を `CLIENT_RETRY_INTERVAL = 50 ms` で
   制御し、無条件の 50 ms スリープを持ちません。Set は最大 3 回送信後に

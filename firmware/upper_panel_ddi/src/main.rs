@@ -9,7 +9,7 @@ compile_error!("enable either the `rp2040` or the `rp235x` feature for the firmw
 
 use core::{
     convert::Infallible,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 mod transport;
@@ -60,6 +60,7 @@ use upper_panel_ddi::packetization::{
     FRAME_CHANNEL_CAPACITY, IMCP_FRAME_BUFFER_SIZE, IMCP_RX_BUFFER_SIZE, PendingRead,
     TRANSPORT_RX_CHUNK_SIZE, can_enqueue_control_event,
 };
+use upper_panel_ddi::usb_state::UsbBusState;
 use {defmt_rtt as _, panic_probe as _};
 
 const BAUD_RATE: u32 = 115200;
@@ -74,7 +75,7 @@ const TASK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(4);
 
-static USB_RECOVERY_FLAG: AtomicBool = AtomicBool::new(false);
+static USB_BUS_STATE: UsbBusState = UsbBusState::new();
 static SCAN_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 static IMCP_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 static USB_RECOVERY_HANDLER_CELL: StaticCell<UsbRecoveryHandler> = StaticCell::new();
@@ -113,23 +114,25 @@ struct DeviceIdentity {
     join_id: u32,
 }
 
-struct UsbRecoveryHandler;
+struct UsbRecoveryHandler {
+    bus: &'static UsbBusState,
+}
 
 impl embassy_usb::Handler for UsbRecoveryHandler {
+    fn enabled(&mut self, enabled: bool) {
+        self.bus.on_enabled(enabled);
+    }
+
     fn reset(&mut self) {
-        USB_RECOVERY_FLAG.store(true, Ordering::Release);
+        self.bus.on_reset();
     }
 
     fn configured(&mut self, configured: bool) {
-        if !configured {
-            USB_RECOVERY_FLAG.store(true, Ordering::Release);
-        }
+        self.bus.on_configured(configured);
     }
 
     fn suspended(&mut self, suspended: bool) {
-        if suspended {
-            USB_RECOVERY_FLAG.store(true, Ordering::Release);
-        }
+        self.bus.on_suspended(suspended);
     }
 }
 
@@ -174,7 +177,9 @@ async fn main(spawner: Spawner) {
         &mut [],
         usb_control_buf,
     );
-    usb_builder.handler(USB_RECOVERY_HANDLER_CELL.init(UsbRecoveryHandler));
+    usb_builder.handler(USB_RECOVERY_HANDLER_CELL.init(UsbRecoveryHandler {
+        bus: &USB_BUS_STATE,
+    }));
     let cdc_class = CdcAcmClass::new(&mut usb_builder, cdc_state, usb_max_packet_size);
     let (usb_sender, usb_receiver) = cdc_class.split();
     let usb_receiver =
@@ -234,7 +239,7 @@ async fn main(spawner: Spawner) {
 
     let imcp = ImcpClient::new(tx_receiver, tx_sender, rx_buffer, parser_frame_buffer);
     let imcp_transport =
-        ImcpTransport::new(imcp_embedded, usb_sender, usb_receiver, &USB_RECOVERY_FLAG);
+        ImcpTransport::new(imcp_embedded, usb_sender, usb_receiver, &USB_BUS_STATE);
 
     spawner
         .spawn(imcp_task(imcp, imcp_transport, device_identity).expect("failed spawn imcp_task"));
@@ -644,7 +649,6 @@ async fn process_received_frames(
 ) -> bool {
     let mut needs_response = false;
     loop {
-        bump_heartbeat(&IMCP_HEARTBEAT);
         if protocol_sender.free_capacity() == 0 {
             return needs_response;
         }
