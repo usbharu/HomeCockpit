@@ -21,9 +21,10 @@ const MAX_ENCODED_FRAME_BYTES: u64 = 278;
 const BUS_IDLE_TIMEOUT_PERIODS: u64 = 64;
 const MIN_BUS_IDLE_TIMEOUT_US: u64 = 1_000;
 const MAX_BUS_IDLE_TIMEOUT_US: u64 = 10_000_000;
-// Covers the 64-byte BufferedUart software TX buffer plus the 32-byte PL011
-// TX FIFO with margin, and grows with the maximum encoded IMCP frame.
-const TX_COMPLETION_BYTE_TIMES: u64 = MAX_ENCODED_FRAME_BYTES + 64;
+// Covers the 320-byte BufferedUart software TX buffer used by upper_panel_ddi
+// plus the 32-byte PL011 TX FIFO (352 bytes), with margin for the maximum
+// encoded IMCP frame.
+const TX_COMPLETION_BYTE_TIMES: u64 = MAX_ENCODED_FRAME_BYTES + 128;
 const MIN_TX_COMPLETION_TIMEOUT_US: u64 = 10_000;
 const MIN_TX_POLL_INTERVAL_US: u64 = 10;
 const MAX_TX_POLL_INTERVAL_US: u64 = 1_000;
@@ -625,18 +626,31 @@ mod tests {
     }
 
     #[test]
-    fn tx_completion_timeout_covers_max_frames_at_115200_and_9600() {
-        for (baud_rate, byte_times) in [(115_200u32, 278u64), (9_600, 96)] {
+    fn tx_completion_timeout_covers_uart_buffers_at_115200_and_9600() {
+        const UART_TX_BYTES: u64 = 320 + 32;
+        const TX_COMPLETION_BYTES: u64 = 406;
+
+        for baud_rate in [115_200u32, 9_600] {
             let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
             let pin_state = Rc::new(RefCell::new(FakePinState::default()));
             let embedded = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), baud_rate)
                 .expect("valid baud rate");
-            let required_us = embedded.byte_time_micro.saturating_mul(byte_times);
+            let required_us = embedded.byte_time_micro.saturating_mul(UART_TX_BYTES);
             assert!(
                 embedded.tx_completion_timeout_micro > required_us,
-                "baud {baud_rate} timeout {} should exceed {required_us} us",
+                "baud {baud_rate} timeout {} should exceed {required_us} us for {UART_TX_BYTES} bytes",
                 embedded.tx_completion_timeout_micro
             );
+            let budget_us = embedded.byte_time_micro.saturating_mul(TX_COMPLETION_BYTES);
+            assert!(
+                embedded.tx_completion_timeout_micro >= budget_us,
+                "baud {baud_rate} timeout {} should cover the {TX_COMPLETION_BYTES}-byte budget {budget_us} us",
+                embedded.tx_completion_timeout_micro
+            );
+
+            if baud_rate == 115_200 {
+                assert!(embedded.tx_completion_timeout_micro > 30_600);
+            }
         }
     }
 
