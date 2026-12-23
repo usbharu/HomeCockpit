@@ -32,6 +32,9 @@ export default function ManagerTabs() {
         saveMcpConfig,
         startDcsBios,
         stopDcsBios,
+        saveFalconBmsConfig,
+        startFalconBms,
+        stopFalconBms,
         refreshDevices,
         scanSerialPorts,
         saveDeviceEndpoints,
@@ -56,11 +59,16 @@ export default function ManagerTabs() {
                     mcpStatus={snapshot.mcpStatus}
                     onSaveMcp={saveMcpConfig}
                     status={snapshot.dcsbiosStatus}
+                    falconBmsConfig={snapshot.falconBmsConfig}
+                    falconBmsStatus={snapshot.falconBmsStatus}
                     busyAction={busyAction}
                     runtimeError={runtimeError}
                     onSave={saveConfig}
                     onStart={startDcsBios}
                     onStop={stopDcsBios}
+                    onSaveFalconBms={saveFalconBmsConfig}
+                    onStartFalconBms={startFalconBms}
+                    onStopFalconBms={stopFalconBms}
                 />
             ),
         },
@@ -109,7 +117,8 @@ export default function ManagerTabs() {
             icon: Settings2,
             content: (
                 <AdapterSettings
-                    status={snapshot.dcsbiosStatus}
+                    dcsbiosStatus={snapshot.dcsbiosStatus}
+                    falconBmsStatus={snapshot.falconBmsStatus}
                     adapterCatalog={snapshot.adapterCatalog}
                     adapterMappings={snapshot.adapterMappings}
                     roleDefinitions={snapshot.roleDefinitions}
@@ -124,7 +133,13 @@ export default function ManagerTabs() {
             id: 'status',
             label: 'ログ',
             icon: Activity,
-            content: <StatusPage logs={snapshot.logs} status={snapshot.dcsbiosStatus} />,
+            content: (
+                <StatusPage
+                    logs={snapshot.logs}
+                    status={snapshot.dcsbiosStatus}
+                    falconBmsStatus={snapshot.falconBmsStatus}
+                />
+            ),
         },
     ];
 
@@ -137,9 +152,17 @@ export default function ManagerTabs() {
                         <p className="text-xs uppercase tracking-[0.35em] text-gray-400">HomeCockpit Manager</p>
                         <h1 className="text-2xl font-semibold text-gray-900">接続管理コンソール</h1>
                     </div>
-                    <div className="flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-100 px-4 py-2 text-sm text-gray-700">
-                        <span className="capitalize">{snapshot.dcsbiosStatus.connectionState}</span>
-                        <ManagerHelpTip tipKey="headerDcsConnection" side="left" />
+                    <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-100 px-3 py-1.5 text-sm text-gray-700">
+                            <span className="text-xs text-gray-500">DCS-BIOS</span>
+                            <span className="capitalize">{snapshot.dcsbiosStatus.connectionState}</span>
+                            <ManagerHelpTip tipKey="headerDcsConnection" side="left" />
+                        </div>
+                        <div className="flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-100 px-3 py-1.5 text-sm text-gray-700">
+                            <span className="text-xs text-gray-500">Falcon BMS</span>
+                            <span className="capitalize">{snapshot.falconBmsStatus.connectionState}</span>
+                            <ManagerHelpTip tipKey="headerFalconBmsConnection" side="left" />
+                        </div>
                     </div>
                 </div>
                 <Tabs.List className="flex px-6 pt-2 -mb-px">

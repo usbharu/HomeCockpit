@@ -2,6 +2,7 @@ import type { AppSnapshot } from "@/lib/manager-types";
 
 export const SNAPSHOT_VERSIONED_SLICES = [
   "dcsbiosStatus",
+  "falconBmsStatus",
   "mcpStatus",
   "logs",
   "devices",
@@ -24,6 +25,7 @@ export function createSnapshotSyncState(): SnapshotSyncState {
   return {
     versions: {
       dcsbiosStatus: 0,
+      falconBmsStatus: 0,
       mcpStatus: 0,
       logs: 0,
       devices: 0,
@@ -72,6 +74,9 @@ export function mergeSnapshotResponse(
   return {
     ...incoming,
     dcsbiosStatus: updated("dcsbiosStatus") ? current.dcsbiosStatus : incoming.dcsbiosStatus,
+    falconBmsStatus: updated("falconBmsStatus")
+      ? current.falconBmsStatus
+      : incoming.falconBmsStatus,
     mcpStatus: updated("mcpStatus") ? current.mcpStatus : incoming.mcpStatus,
     logs: updated("logs") ? current.logs : incoming.logs,
     devices: updated("devices") ? current.devices : incoming.devices,

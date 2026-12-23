@@ -142,12 +142,12 @@ pub(crate) struct DcsBiosAdapter;
 impl InputAdapter for DcsBiosAdapter {
     fn dispatch_input(
         &self,
-        config: &DcsBiosConnectionConfig,
+        config: &AdapterRuntimeConfig,
         action: &AdapterActionConfig,
         event: &LogicalInputEvent,
     ) -> Result<(), String> {
         let payload = encode_dcsbios_action_payload(action, event)?;
-        send_command_to_dcsbios(config, &payload)
+        send_command_to_dcsbios(&config.dcsbios, &payload)
     }
 }
 
@@ -741,7 +741,7 @@ pub(crate) fn parse_u16_value(value: &str) -> Option<u16> {
     }
 }
 
-pub(crate) fn resolve_dcsbios_output_range(
+pub(crate) fn resolve_adapter_output_range(
     catalog: &AdapterCatalog,
     config: &AdapterMappingConfig,
     mapping: &AdapterOutputMapping,
@@ -778,6 +778,45 @@ pub(crate) fn resolve_dcsbios_output_range(
                     .and_then(|value| value.parse::<usize>().ok()),
             )
         })
+}
+
+pub(crate) fn resolve_falcon_bms_output_encoding(
+    catalog: &AdapterCatalog,
+    config: &AdapterMappingConfig,
+    mapping: &AdapterOutputMapping,
+) -> ByteEncoding {
+    if let Some(encoding) = mapping
+        .parameters
+        .get("encoding")
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        return match encoding.as_str() {
+            "segment-map" => ByteEncoding::SegmentMap,
+            "utf8-text" | "utf8" => ByteEncoding::Utf8Text,
+            _ => ByteEncoding::MonoBitmap1bpp,
+        };
+    }
+
+    let output_type = mapping
+        .parameters
+        .get("referenceProfile")
+        .or_else(|| mapping.parameters.get("referenceModule"))
+        .zip(
+            mapping
+                .parameters
+                .get("referenceControl")
+                .or_else(|| mapping.parameters.get("identifier")),
+        )
+        .zip(mapping.parameters.get("referenceOutput"))
+        .and_then(|((profile_id, control_id), output_id)| {
+            catalog.find_output(&config.adapter_id, profile_id, control_id, output_id)
+        })
+        .map(|output| output.output_type.as_str());
+    if output_type == Some("string") {
+        ByteEncoding::Utf8Text
+    } else {
+        ByteEncoding::MonoBitmap1bpp
+    }
 }
 
 pub(crate) fn normalize_command_request(request: DcsBiosCommandRequest) -> Result<String, String> {

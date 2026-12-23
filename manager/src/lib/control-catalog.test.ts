@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  findAdapterProfileForAdapterAircraft,
   findAdapterProfileForAircraft,
   getImplementedRoleControls,
   getPhysicalControlCatalog,
@@ -55,6 +56,64 @@ test("findAdapterProfileForAircraft normalizes names from both sides", () => {
   assert.equal(findAdapterProfileForAircraft(catalog, "F/A-18C_HORNET")?.profile.profileId, "fa-18c");
   assert.equal(findAdapterProfileForAircraft(catalog, null), null);
   assert.equal(findAdapterProfileForAircraft(catalog, "unknown-aircraft"), null);
+});
+
+test("findAdapterProfileForAdapterAircraft prefers explicit matches over Falcon BMS F-16 fallback", () => {
+  const catalog: AdapterCatalog = {
+    state: "loaded",
+    error: null,
+    adapters: [
+      {
+        adapterId: "falcon-bms",
+        label: "Falcon BMS",
+        profiles: [
+          {
+            profileId: "F-16C_50",
+            label: "F-16C Block 50 MFD",
+            controlCount: 1,
+            aircraftNames: ["F-16C-50"],
+            roleBindings: [{ roleId: "left-ddi", category: "MFD Left" }],
+            controls: [],
+          },
+          {
+            profileId: "f-16c-custom",
+            label: "Custom F-16C",
+            controlCount: 1,
+            aircraftNames: ["F-16C-52 ROKAF"],
+            roleBindings: [{ roleId: "left-ddi", category: "MFD Left" }],
+            controls: [],
+          },
+        ],
+      },
+      {
+        adapterId: "dcs-bios",
+        label: "DCS-BIOS",
+        profiles: [
+          {
+            profileId: "F-16C_50",
+            label: "DCS F-16C",
+            controlCount: 1,
+            aircraftNames: ["F-16C_50"],
+            roleBindings: [{ roleId: "left-ddi", category: "MFD Left" }],
+            controls: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(
+    findAdapterProfileForAdapterAircraft(catalog, "falcon-bms", "F-16C-52 ROKAF")?.profile.profileId,
+    "f-16c-custom",
+  );
+  assert.equal(
+    findAdapterProfileForAdapterAircraft(catalog, "falcon-bms", "F-16C-40")?.profile.profileId,
+    "F-16C_50",
+  );
+  assert.equal(
+    findAdapterProfileForAdapterAircraft(catalog, "dcs-bios", "F-16C-40"),
+    null,
+  );
 });
 
 test("getPhysicalControlCatalog builds fixed catalogs only for known device kinds", () => {

@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MARKER = '<!-- homecockpit-kicad-ci -->';
-const REPORT_ARTIFACT = /^(?:button-panel-erc|button-panel-drc|main-board-erc)-reports$/;
+const REPORT_ARTIFACT = /^(?:button-panel-erc|button-panel-drc|main-board-erc|hub-board-erc|hub-board-drc)-reports$/;
 const SUMMARY_NAME = /^[a-z0-9-]+\.summary\.md$/;
 const IMAGE_NAME = /^[a-z0-9-]+\.violations\.svg$/;
 const MAX_SUMMARY_BYTES = 512 * 1024;
@@ -46,7 +46,7 @@ async function prepare({ github, context, core }) {
   const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
     ...context.repo, run_id: run.id, per_page: 100,
   });
-  const kicadJobs = jobs.filter((job) => /^KiCad (?:button panel|main board)\b/.test(job.name));
+  const kicadJobs = jobs.filter((job) => /^KiCad (?:button panel|main board|hub board)\b/.test(job.name));
   const shouldComment = kicadJobs.some((job) =>
     ['failure', 'timed_out', 'cancelled'].includes(job.conclusion));
   return { run, pr, metadataArtifact, reportArtifacts, shouldComment };

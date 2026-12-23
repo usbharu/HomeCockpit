@@ -267,3 +267,28 @@ test('privileged comment workflow executes only default-branch code from workflo
   }
   assert.match(cleanup, /permissions:\n\s+contents: write/);
 });
+
+test('prepare includes hub board ERC/DRC artifacts and failing hub board jobs', async () => {
+  await withMock({
+    prepareDirectory({ reportDirectory }) {
+      fs.writeFileSync(path.join(reportDirectory, 'hub-board-drc.summary.md'),
+        '## KiCad DRC: hub-board-drc\n\nFound **1 error-level DRC violation(s)**.\n');
+      fs.writeFileSync(path.join(reportDirectory, 'hub-board-drc.violations.svg'), SVG);
+    },
+    artifacts: [
+      { name: 'ci-pr-metadata', id: 4 },
+      { name: 'hub-board-erc-reports', id: 6 },
+      { name: 'hub-board-drc-reports', id: 7 },
+    ],
+    jobs: [
+      { name: 'KiCad hub board erc', conclusion: 'success' },
+      { name: 'KiCad hub board drc', conclusion: 'failure' },
+    ],
+  }, (calls) => {
+    const comment = calls.find((c) => c.name === 'createComment');
+    assert.ok(comment);
+    assert.match(comment.args.body, /hub-board-erc-reports/);
+    assert.match(comment.args.body, /hub-board-drc-reports/);
+    assert.match(comment.args.body, /raw\/image-commit\/hub-board-drc\.violations\.svg/);
+  });
+});

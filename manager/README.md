@@ -55,6 +55,12 @@ Manager decodes export UDP traffic with `dcs-bios-rs::DcsBiosStreamDecoder`, so 
 
 Trace tools return arrays in observation order. `id` is a process-local cursor: pass the last observed `id` as `sinceId` to read later entries. `limit` defaults to 50 and allows 1–128 entries; each trace keeps the latest 128 entries in memory. DCS packet previews contain at most 256 bytes in `hexPreview`; `truncated` marks a longer datagram. Use `dcsbios_packet_read` for its complete hex bytes while the ID remains in the trace. `startsWithSync` only reports whether the datagram starts with a DCS-BIOS sync marker (continuation datagrams can validly omit it). IMCP entries include `direction` (`rx` or `tx`), frame fields, and optional decoded `hcp` or `decodeError`. The TX trace records writes requested through the MCP endpoint queue; automatic Manager protocol writes are not included. A received ACK can be observed in `imcp_recent_frames`, but it is not automatically correlated with a prior send or proof that a command was applied. The trace is cleared when Manager exits.
 
+## Serial IMCP compatibility
+
+Manager speaks the current sequenced IMCP frame format and automatically falls back to the pre-#234 legacy frame format (no Seq field, one-byte address ACK) when a connected device only emits legacy frames. Both formats use the same HCP payloads.
+
 ## Development checks
+
+Requires Node.js 22.12 or newer (CI uses Node 26). Node 20.18 fails when Turbopack loads Tailwind CSS because its `magic-string` dependency is ESM-only.
 
 Run `pnpm run typecheck`, `pnpm run test`, and `pnpm run build` in `manager/`. Run `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --locked --lib --bins -- -D warnings` in `manager/src-tauri/`.

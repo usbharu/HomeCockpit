@@ -14,6 +14,8 @@ pub(crate) struct PersistedManagerState {
     #[serde(default)]
     pub(crate) dcsbios_config: DcsBiosConnectionConfig,
     #[serde(default)]
+    pub(crate) falcon_bms_config: FalconBmsConnectionConfig,
+    #[serde(default)]
     pub(crate) mcp_config: McpConfig,
     #[serde(default)]
     pub(crate) device_endpoints: Vec<DeviceEndpointConfig>,
@@ -30,6 +32,7 @@ impl Default for PersistedManagerState {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             dcsbios_config: DcsBiosConnectionConfig::default(),
+            falcon_bms_config: FalconBmsConnectionConfig::default(),
             mcp_config: McpConfig::default(),
             device_endpoints: Vec::new(),
             device_role_assignments: Vec::new(),
@@ -435,6 +438,7 @@ pub(crate) fn migrate_legacy_state(legacy: LegacyPersistedManagerState) -> Persi
     normalize_persisted_state(PersistedManagerState {
         schema_version: STATE_SCHEMA_VERSION,
         dcsbios_config: DcsBiosConnectionConfig::default(),
+        falcon_bms_config: FalconBmsConnectionConfig::default(),
         mcp_config: McpConfig::default(),
         device_endpoints: legacy.device_endpoints,
         device_role_assignments: assignments,

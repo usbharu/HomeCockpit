@@ -14,6 +14,7 @@
 - IMCP ワイヤ仕様: [`.agents/skills/imcp-protocol/SKILL.md`](.agents/skills/imcp-protocol/SKILL.md)
 - IMCP CLI デバッグ: [`.agents/skills/imcp-cli-debug/SKILL.md`](.agents/skills/imcp-cli-debug/SKILL.md)
 - DCS-BIOS 接続診断: [`.agents/skills/dcs-bios-connection/SKILL.md`](.agents/skills/dcs-bios-connection/SKILL.md)
+- Falcon BMS 接続: [`docs/falcon-bms.md`](docs/falcon-bms.md)
 - Pico/Pico 2 の SWD 手順: [`.agents/skills/pico-rust-probe-rs/SKILL.md`](.agents/skills/pico-rust-probe-rs/SKILL.md)
 
 作業内容が上記スキルの対象なら、該当する `SKILL.md` を先に読んでください。
@@ -32,7 +33,7 @@
 | IMCP CLI | [`utils/imcp-cli/src/main.rs`](utils/imcp-cli/src/main.rs) |
 | Manager | [`manager/AGENTS.md`](manager/AGENTS.md) |
 | SolidCraft 変更プレビュー | [`docs/solidcraft-previews.md`](docs/solidcraft-previews.md) |
-| KiCad hardware | 現行 Upper Panel DDI 基板 [`upper_panel_ddi/pcb/button_panel/`](upper_panel_ddi/pcb/button_panel/)、メイン基板 [`upper_panel_ddi/pcb/main_board/`](upper_panel_ddi/pcb/main_board/)、機械部品 [`upper_panel_ddi/mechanical/`](upper_panel_ddi/mechanical/)、構成 [`upper_panel_ddi/README.md`](upper_panel_ddi/README.md)、共有ライブラリ [`HomeCockpit.kicad_sym`](HomeCockpit.kicad_sym) / [`Library.pretty/`](Library.pretty/) |
+| KiCad hardware | 現行 Upper Panel DDI 基板 [`upper_panel_ddi/pcb/button_panel/`](upper_panel_ddi/pcb/button_panel/)、メイン基板 [`upper_panel_ddi/pcb/main_board/`](upper_panel_ddi/pcb/main_board/)、IMCP Hub 回路図 [`imcp_hub/pcb/main_board/`](imcp_hub/pcb/main_board/)、物理層仕様 [`docs/imcp-physical-layer.md`](docs/imcp-physical-layer.md)、機械部品 [`upper_panel_ddi/mechanical/`](upper_panel_ddi/mechanical/)、構成 [`upper_panel_ddi/README.md`](upper_panel_ddi/README.md)、共有ライブラリ [`HomeCockpit.kicad_sym`](HomeCockpit.kicad_sym) / [`Library.pretty/`](Library.pretty/) |
 
 ## 文書化されていない重要事項
 

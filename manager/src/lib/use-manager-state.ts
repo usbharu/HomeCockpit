@@ -21,6 +21,8 @@ import {
   type DcsBiosCommandRequest,
   type DcsBiosConnectionConfig,
   type DcsBiosStatus,
+  type FalconBmsConnectionConfig,
+  type FalconBmsStatus,
   type DeviceRoleAssignment,
   type DeviceEndpointConfig,
   type AdapterMappingConfig,
@@ -69,6 +71,11 @@ export function useManagerState() {
   const mergeStatus = useCallback((status: DcsBiosStatus) => {
     bumpSnapshotSliceVersion(syncState.current, "dcsbiosStatus");
     setSnapshot((current) => ({ ...current, dcsbiosStatus: status }));
+  }, []);
+
+  const mergeFalconBmsStatus = useCallback((status: FalconBmsStatus) => {
+    bumpSnapshotSliceVersion(syncState.current, "falconBmsStatus");
+    setSnapshot((current) => ({ ...current, falconBmsStatus: status }));
   }, []);
 
   const mergeMcpStatus = useCallback((status: McpStatus) => {
@@ -209,6 +216,60 @@ export function useManagerState() {
     try {
       const next = await runAction("stop-dcsbios", () =>
         invoke<AppSnapshot>("stop_dcsbios"),
+      );
+      applySnapshotResponse(next, versionsBeforeRequest);
+    } catch (error) {
+      setRuntimeError(String(error));
+    }
+  }, [applySnapshotResponse, runAction]);
+
+  const saveFalconBmsConfig = useCallback(
+    async (config: FalconBmsConnectionConfig): Promise<boolean> => {
+      if (!isTauri()) {
+        setSnapshot((current) => ({ ...current, falconBmsConfig: config }));
+        return true;
+      }
+
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
+      try {
+        const next = await runAction("save-falcon-bms-config", () =>
+          invoke<AppSnapshot>("update_falcon_bms_config", { config }),
+        );
+        applySnapshotResponse(next, versionsBeforeRequest);
+        return true;
+      } catch (error) {
+        setRuntimeError(String(error));
+        return false;
+      }
+    },
+    [applySnapshotResponse, runAction],
+  );
+
+  const startFalconBms = useCallback(async () => {
+    if (!isTauri()) {
+      return;
+    }
+
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
+    try {
+      const next = await runAction("start-falcon-bms", () =>
+        invoke<AppSnapshot>("start_falcon_bms"),
+      );
+      applySnapshotResponse(next, versionsBeforeRequest);
+    } catch (error) {
+      setRuntimeError(String(error));
+    }
+  }, [applySnapshotResponse, runAction]);
+
+  const stopFalconBms = useCallback(async () => {
+    if (!isTauri()) {
+      return;
+    }
+
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
+    try {
+      const next = await runAction("stop-falcon-bms", () =>
+        invoke<AppSnapshot>("stop_falcon_bms"),
       );
       applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
@@ -467,6 +528,10 @@ export function useManagerState() {
           if (!disposed) mergeStatus(event.payload);
         }),
       () =>
+        listen<FalconBmsStatus>("falcon-bms-status-changed", (event) => {
+          if (!disposed) mergeFalconBmsStatus(event.payload);
+        }),
+      () =>
         listen<ManagerLogEntry>("manager-log", (event) => {
           if (!disposed) mergeLog(event.payload);
         }),
@@ -507,6 +572,7 @@ export function useManagerState() {
     mergeLog,
     mergeAdapterMappings,
     mergeLearnSession,
+    mergeFalconBmsStatus,
     mergeStatus,
     mergeMcpStatus,
     refreshSnapshot,
@@ -523,6 +589,9 @@ export function useManagerState() {
     saveMcpConfig,
     startDcsBios,
     stopDcsBios,
+    saveFalconBmsConfig,
+    startFalconBms,
+    stopFalconBms,
     refreshDevices,
     saveDeviceEndpoints,
     saveDeviceRoleAssignments,

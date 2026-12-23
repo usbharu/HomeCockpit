@@ -2,6 +2,8 @@
 **/mutants.out
 **/production/**
 **/fp-info-cache
+!imcp_hub/pcb/main_board/fp-lib-table
+!imcp_hub/pcb/main_board/sym-lib-table
 **/*-backups/*.zip
 
 *.bak

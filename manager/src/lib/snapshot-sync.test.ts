@@ -51,9 +51,15 @@ test("mergeSnapshotResponse keeps slices updated by partial events during a requ
     connectionState: "receiving",
     totalPackets: 42,
   };
+  current.falconBmsStatus = {
+    ...current.falconBmsStatus,
+    connectionState: "receiving",
+    totalUpdates: 12,
+  };
 
   bumpSnapshotSliceVersion(state, "devices");
   bumpSnapshotSliceVersion(state, "dcsbiosStatus");
+  bumpSnapshotSliceVersion(state, "falconBmsStatus");
 
   const incoming = cloneSnapshot();
   incoming.adapterCatalog = {
@@ -78,6 +84,7 @@ test("mergeSnapshotResponse keeps slices updated by partial events during a requ
   ];
   incoming.devices = [];
   incoming.dcsbiosStatus = { ...defaultSnapshot.dcsbiosStatus, connectionState: "stopped" };
+  incoming.falconBmsStatus = { ...defaultSnapshot.falconBmsStatus, connectionState: "stopped" };
 
   const merged = mergeSnapshotResponse(
     current,
@@ -88,6 +95,7 @@ test("mergeSnapshotResponse keeps slices updated by partial events during a requ
 
   assert.deepEqual(merged.devices, current.devices);
   assert.deepEqual(merged.dcsbiosStatus, current.dcsbiosStatus);
+  assert.deepEqual(merged.falconBmsStatus, current.falconBmsStatus);
   assert.deepEqual(merged.adapterCatalog, incoming.adapterCatalog);
   assert.deepEqual(merged.dcsbiosConfig, incoming.dcsbiosConfig);
   assert.deepEqual(merged.mcpConfig, incoming.mcpConfig);
