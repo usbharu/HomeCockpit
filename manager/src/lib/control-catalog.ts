@@ -103,7 +103,10 @@ export function getRoleDefinitions(
 }
 
 export function normalizeAircraftName(value: string): string {
-  return value.trim().toLowerCase().replace(/[_\-/\s]/g, "");
+  return value
+    .trim()
+    .replace(/[A-Z]/g, (character) => character.toLowerCase())
+    .replace(/[_\-/ ]/g, "");
 }
 
 export function findAdapterProfileForAircraft(
