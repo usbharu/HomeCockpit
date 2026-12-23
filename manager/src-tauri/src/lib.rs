@@ -1421,7 +1421,6 @@ impl RuntimeState {
                             }
                         }
                         let now = now_iso8601();
-                        let preview = extract_ascii_preview(&buf[..size]);
                         state.update_status(&app_for_thread, |status| {
                             status.connection_state = "receiving".to_string();
                             status.last_seen_at = Some(now.clone());
@@ -1432,14 +1431,6 @@ impl RuntimeState {
                                 status.aircraft_name = name.clone();
                             }
                         });
-                        let _ = app_for_thread.emit(
-                            "dcsbios-frame-received",
-                            DcsBiosFrameEvent {
-                                received_at: now,
-                                size,
-                                preview,
-                            },
-                        );
 
                         if last_rate_tick.elapsed() >= Duration::from_secs(1) {
                             let packets_per_second = packets_in_window;

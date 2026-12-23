@@ -30,7 +30,7 @@ commandTransport = udp
 ## Current behavior to preserve
 
 - `bind_export_socket` binds `0.0.0.0:<exportPort>`, sets `SO_REUSEADDR`, joins a parsed multicast group on the unspecified interface, and uses a 500 ms read timeout. Logs and diagnostics include the actual local bind (`0.0.0.0:<port>`) and whether the socket joined a multicast group or is a unicast listener.
-- The listener counts received datagrams, passes each UDP datagram to `dcs-bios-rs::DcsBiosStreamDecoder`, updates the shared memory map, and emits status/log/frame events. The stream decoder reassembles DCS-BIOS records split across datagram boundaries, including continuation datagrams that omit the sync prefix, and ignores noise while recovering from corrupt lengths.
+- The listener counts received datagrams, passes each UDP datagram to `dcs-bios-rs::DcsBiosStreamDecoder`, updates the shared memory map, and emits status and log events. The stream decoder reassembles DCS-BIOS records split across datagram boundaries, including continuation datagrams that omit the sync prefix, and ignores noise while recovering from corrupt lengths.
 - `send_dcsbios_command` sends a newline-terminated import line over UDP or TCP. UDP has no response path.
 - `update_dcsbios_config` / `manager_save_dcsbios_config` persists runtime configuration, restarts device endpoint listeners, and automatically rebinds an active DCS-BIOS export UDP listener when `exportHost` or `exportPort` changes. Command-only changes update diagnostics without restarting the UDP listener.
 

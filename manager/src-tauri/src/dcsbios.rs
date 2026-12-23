@@ -69,14 +69,6 @@ impl Default for DcsBiosStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DcsBiosFrameEvent {
-    pub(crate) received_at: String,
-    pub(crate) size: usize,
-    pub(crate) preview: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DcsBiosCommandRequest {
@@ -854,29 +846,6 @@ pub(crate) fn build_diagnostics(
         ],
         _ => Vec::new(),
     }
-}
-
-pub(crate) fn extract_ascii_preview(buf: &[u8]) -> Option<String> {
-    let mut current = String::new();
-    let mut segments = Vec::new();
-
-    for byte in buf {
-        let ch = *byte as char;
-        if ch.is_ascii_graphic() || ch == ' ' || ch == '_' || ch == '-' {
-            current.push(ch);
-        } else if current.len() >= 4 {
-            segments.push(current.clone());
-            current.clear();
-        } else {
-            current.clear();
-        }
-    }
-
-    if current.len() >= 4 {
-        segments.push(current);
-    }
-
-    segments.into_iter().max_by_key(|segment| segment.len())
 }
 
 pub(crate) fn update_overlaps_aircraft_name(update: &DcsBiosMemoryUpdate) -> bool {

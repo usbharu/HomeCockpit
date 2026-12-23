@@ -25,7 +25,7 @@ type DeviceSettingsProps = {
   busyAction: string | null;
   onRefresh: () => Promise<void>;
   onScanSerialPorts: () => Promise<void>;
-  onSaveEndpoints: (deviceEndpoints: DeviceEndpointConfig[]) => Promise<void>;
+  onSaveEndpoints: (deviceEndpoints: DeviceEndpointConfig[]) => Promise<string | null>;
   onSaveDeviceRoleAssignments: (deviceRoleAssignments: DeviceRoleAssignment[]) => Promise<boolean>;
 };
 

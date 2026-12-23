@@ -6,6 +6,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isTauri } from "@/lib/is-tauri";
 import {
+  bumpSnapshotSliceVersion,
+  beginSnapshotRefresh,
+  createSnapshotSyncState,
+  isLatestSnapshotRefresh,
+  mergeSnapshotResponse,
+  snapshotSliceVersions,
+  subscribeTauriListeners,
+  type SnapshotSyncState,
+} from "@/lib/snapshot-sync";
+import {
   defaultSnapshot,
   type AppSnapshot,
   type DcsBiosCommandRequest,
@@ -34,22 +44,40 @@ export function useManagerState() {
   const [serialPortScanError, setSerialPortScanError] = useState<string | null>(null);
   const [isScanningSerialPorts, setIsScanningSerialPorts] = useState(false);
   const serialPortScanInProgress = useRef(false);
-  const learnStateEventVersion = useRef(0);
+  const syncState = useRef<SnapshotSyncState>(createSnapshotSyncState());
+  const activeActions = useRef<Map<number, string>>(new Map());
+  const actionSequence = useRef(0);
 
-  const replaceSnapshot = useCallback((next: AppSnapshot) => {
-    setSnapshot(next);
-    setRuntimeError(null);
-  }, []);
+  const applySnapshotResponse = useCallback(
+    (
+      next: AppSnapshot,
+      versionsBeforeRequest: ReturnType<typeof snapshotSliceVersions>,
+    ) => {
+      setSnapshot((current) =>
+        mergeSnapshotResponse(
+          current,
+          next,
+          versionsBeforeRequest,
+          snapshotSliceVersions(syncState.current),
+        ),
+      );
+      setRuntimeError(null);
+    },
+    [],
+  );
 
   const mergeStatus = useCallback((status: DcsBiosStatus) => {
+    bumpSnapshotSliceVersion(syncState.current, "dcsbiosStatus");
     setSnapshot((current) => ({ ...current, dcsbiosStatus: status }));
   }, []);
 
   const mergeMcpStatus = useCallback((status: McpStatus) => {
+    bumpSnapshotSliceVersion(syncState.current, "mcpStatus");
     setSnapshot((current) => ({ ...current, mcpStatus: status }));
   }, []);
 
   const mergeLog = useCallback((entry: ManagerLogEntry) => {
+    bumpSnapshotSliceVersion(syncState.current, "logs");
     setSnapshot((current) => ({
       ...current,
       logs: [entry, ...current.logs.filter((log) => log.id !== entry.id)].slice(0, 250),
@@ -57,61 +85,62 @@ export function useManagerState() {
   }, []);
 
   const mergeDevices = useCallback((devices: ManagedDeviceSummary[]) => {
+    bumpSnapshotSliceVersion(syncState.current, "devices");
     setSnapshot((current) => ({ ...current, devices }));
   }, []);
 
   const mergeDeviceEndpoints = useCallback((deviceEndpoints: DeviceEndpointConfig[]) => {
+    bumpSnapshotSliceVersion(syncState.current, "deviceEndpoints");
     setSnapshot((current) => ({ ...current, deviceEndpoints }));
   }, []);
 
   const mergeDeviceRoleAssignments = useCallback((deviceRoleAssignments: DeviceRoleAssignment[]) => {
-    learnStateEventVersion.current += 1;
+    bumpSnapshotSliceVersion(syncState.current, "deviceRoleAssignments");
     setSnapshot((current) => ({ ...current, deviceRoleAssignments }));
   }, []);
 
   const mergeAdapterMappings = useCallback((adapterMappings: AdapterMappingConfig[]) => {
+    bumpSnapshotSliceVersion(syncState.current, "adapterMappings");
     setSnapshot((current) => ({ ...current, adapterMappings }));
   }, []);
 
   const mergeLearnSession = useCallback((learnSession: LearnSessionStatus) => {
-    learnStateEventVersion.current += 1;
+    bumpSnapshotSliceVersion(syncState.current, "learnSession");
     setSnapshot((current) => ({ ...current, learnSession }));
   }, []);
-
-  const replaceSnapshotAfterLearnAction = useCallback(
-    (next: AppSnapshot, eventVersionBeforeInvoke: number) => {
-      if (learnStateEventVersion.current === eventVersionBeforeInvoke) {
-        replaceSnapshot(next);
-      } else {
-        // A learn-related event already delivered a newer partial snapshot.
-        // Do not overwrite it with the command response, which may have been
-        // captured before the event was emitted.
-        setRuntimeError(null);
-      }
-    },
-    [replaceSnapshot],
-  );
 
   const refreshSnapshot = useCallback(async () => {
     if (!isTauri()) {
       return;
     }
 
+    const refreshId = beginSnapshotRefresh(syncState.current);
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
     try {
       const next = await invoke<AppSnapshot>("get_app_state");
-      replaceSnapshot(next);
+      if (!isLatestSnapshotRefresh(syncState.current, refreshId)) {
+        return;
+      }
+      applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
+      if (!isLatestSnapshotRefresh(syncState.current, refreshId)) {
+        return;
+      }
       setRuntimeError(String(error));
     }
-  }, [replaceSnapshot]);
+  }, [applySnapshotResponse]);
 
   const runAction = useCallback(
     async <T,>(label: string, action: () => Promise<T>) => {
+      const actionId = ++actionSequence.current;
+      activeActions.current.set(actionId, label);
       setBusyAction(label);
       try {
         return await action();
       } finally {
-        setBusyAction(null);
+        activeActions.current.delete(actionId);
+        const remaining = Array.from(activeActions.current.values());
+        setBusyAction(remaining.length > 0 ? remaining[remaining.length - 1] : null);
       }
     },
     [],
@@ -122,33 +151,37 @@ export function useManagerState() {
       setSnapshot((current) => ({ ...current, mcpConfig: config }));
       return;
     }
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
     try {
       const next = await runAction("save-mcp-config", () =>
         invoke<AppSnapshot>("update_mcp_config", { config }),
       );
-      replaceSnapshot(next);
+      applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
       setRuntimeError(String(error));
     }
-  }, [replaceSnapshot, runAction]);
+  }, [applySnapshotResponse, runAction]);
 
   const saveConfig = useCallback(
-    async (config: DcsBiosConnectionConfig) => {
+    async (config: DcsBiosConnectionConfig): Promise<boolean> => {
       if (!isTauri()) {
         setSnapshot((current) => ({ ...current, dcsbiosConfig: config }));
-        return;
+        return true;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
         const next = await runAction("save-config", () =>
           invoke<AppSnapshot>("update_dcsbios_config", { config }),
         );
-        replaceSnapshot(next);
+        applySnapshotResponse(next, versionsBeforeRequest);
+        return true;
       } catch (error) {
         setRuntimeError(String(error));
+        return false;
       }
     },
-    [replaceSnapshot, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const startDcsBios = useCallback(async () => {
@@ -156,30 +189,32 @@ export function useManagerState() {
       return;
     }
 
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
     try {
       const next = await runAction("start-dcsbios", () =>
         invoke<AppSnapshot>("start_dcsbios"),
       );
-      replaceSnapshot(next);
+      applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
       setRuntimeError(String(error));
     }
-  }, [replaceSnapshot, runAction]);
+  }, [applySnapshotResponse, runAction]);
 
   const stopDcsBios = useCallback(async () => {
     if (!isTauri()) {
       return;
     }
 
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
     try {
       const next = await runAction("stop-dcsbios", () =>
         invoke<AppSnapshot>("stop_dcsbios"),
       );
-      replaceSnapshot(next);
+      applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
       setRuntimeError(String(error));
     }
-  }, [replaceSnapshot, runAction]);
+  }, [applySnapshotResponse, runAction]);
 
   const refreshDevices = useCallback(async () => {
     if (!isTauri()) {
@@ -197,22 +232,26 @@ export function useManagerState() {
   }, [mergeDevices, runAction]);
 
   const saveDeviceEndpoints = useCallback(
-    async (deviceEndpoints: DeviceEndpointConfig[]) => {
+    async (deviceEndpoints: DeviceEndpointConfig[]): Promise<string | null> => {
       if (!isTauri()) {
         setSnapshot((current) => ({ ...current, deviceEndpoints }));
-        return;
+        return null;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
         const next = await runAction("save-device-endpoints", () =>
           invoke<AppSnapshot>("save_device_endpoints", { deviceEndpoints }),
         );
-        replaceSnapshot(next);
+        applySnapshotResponse(next, versionsBeforeRequest);
+        return null;
       } catch (error) {
-        setRuntimeError(String(error));
+        const message = String(error);
+        setRuntimeError(message);
+        return message;
       }
     },
-    [replaceSnapshot, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const scanSerialPorts = useCallback(async () => {
@@ -246,18 +285,19 @@ export function useManagerState() {
         return true;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
         const next = await runAction("save-device-role-assignments", () =>
           invoke<AppSnapshot>("save_device_role_assignments", { deviceRoleAssignments }),
         );
-        replaceSnapshot(next);
+        applySnapshotResponse(next, versionsBeforeRequest);
         return true;
       } catch (error) {
         setRuntimeError(String(error));
         return false;
       }
     },
-    [replaceSnapshot, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const saveAdapterMappings = useCallback(
@@ -267,16 +307,17 @@ export function useManagerState() {
         return;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
         const next = await runAction("save-adapter-mappings", () =>
           invoke<AppSnapshot>("save_adapter_mappings", { adapterMappings }),
         );
-        replaceSnapshot(next);
+        applySnapshotResponse(next, versionsBeforeRequest);
       } catch (error) {
         setRuntimeError(String(error));
       }
     },
-    [replaceSnapshot, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const previewAdapterProfile = useCallback(
@@ -301,17 +342,18 @@ export function useManagerState() {
         return;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
         const next = await runAction("save-adapter-profile", () =>
           invoke<AppSnapshot>("save_adapter_profile", { request }),
         );
-        replaceSnapshot(next);
+        applySnapshotResponse(next, versionsBeforeRequest);
       } catch (error) {
         setRuntimeError(String(error));
         throw error;
       }
     },
-    [replaceSnapshot, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const startLearn = useCallback(
@@ -335,18 +377,18 @@ export function useManagerState() {
         return;
       }
 
+      const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
       try {
-        const eventVersionBeforeInvoke = learnStateEventVersion.current;
         const next = await runAction("start-learn", () =>
           invoke<AppSnapshot>("start_learn", { request }),
         );
-        replaceSnapshotAfterLearnAction(next, eventVersionBeforeInvoke);
+        applySnapshotResponse(next, versionsBeforeRequest);
       } catch (error) {
         setRuntimeError(String(error));
         throw error;
       }
     },
-    [replaceSnapshotAfterLearnAction, runAction],
+    [applySnapshotResponse, runAction],
   );
 
   const cancelLearn = useCallback(async () => {
@@ -358,17 +400,17 @@ export function useManagerState() {
       return;
     }
 
+    const versionsBeforeRequest = snapshotSliceVersions(syncState.current);
     try {
-      const eventVersionBeforeInvoke = learnStateEventVersion.current;
       const next = await runAction("cancel-learn", () =>
         invoke<AppSnapshot>("cancel_learn"),
       );
-      replaceSnapshotAfterLearnAction(next, eventVersionBeforeInvoke);
+      applySnapshotResponse(next, versionsBeforeRequest);
     } catch (error) {
       setRuntimeError(String(error));
       throw error;
     }
-  }, [replaceSnapshotAfterLearnAction, runAction]);
+  }, [applySnapshotResponse, runAction]);
 
   const sendCommand = useCallback(
     async (request: DcsBiosCommandRequest) => {
@@ -415,60 +457,48 @@ export function useManagerState() {
     void refreshSnapshot();
 
     let disposed = false;
-    let unlistenFns: UnlistenFn[] = [];
-
-    const bindListeners = async () => {
-      const listeners = await Promise.all([
+    const unsubscribe = subscribeTauriListeners([
+      () =>
         listen<McpStatus>("mcp-status-changed", (event) => {
           if (!disposed) mergeMcpStatus(event.payload);
         }),
+      () =>
         listen<DcsBiosStatus>("dcsbios-status-changed", (event) => {
-          if (!disposed) {
-            mergeStatus(event.payload);
-          }
+          if (!disposed) mergeStatus(event.payload);
         }),
+      () =>
         listen<ManagerLogEntry>("manager-log", (event) => {
-          if (!disposed) {
-            mergeLog(event.payload);
-          }
+          if (!disposed) mergeLog(event.payload);
         }),
+      () =>
         listen<ManagedDeviceSummary[]>("devices-changed", (event) => {
-          if (!disposed) {
-            mergeDevices(event.payload);
-          }
+          if (!disposed) mergeDevices(event.payload);
         }),
+      () =>
         listen<DeviceEndpointConfig[]>("device-endpoints-changed", (event) => {
-          if (!disposed) {
-            mergeDeviceEndpoints(event.payload);
-          }
+          if (!disposed) mergeDeviceEndpoints(event.payload);
         }),
+      () =>
         listen<DeviceRoleAssignment[]>("device-role-assignments-changed", (event) => {
-          if (!disposed) {
-            mergeDeviceRoleAssignments(event.payload);
-          }
+          if (!disposed) mergeDeviceRoleAssignments(event.payload);
         }),
+      () =>
         listen<AdapterMappingConfig[]>("adapter-mappings-changed", (event) => {
-          if (!disposed) {
-            mergeAdapterMappings(event.payload);
-          }
+          if (!disposed) mergeAdapterMappings(event.payload);
         }),
+      () =>
         listen<LearnSessionStatus>("learn-session-changed", (event) => {
-          if (!disposed) {
-            mergeLearnSession(event.payload);
-          }
+          if (!disposed) mergeLearnSession(event.payload);
         }),
-      ]);
-
-      unlistenFns = listeners;
-    };
-
-    void bindListeners();
+      () =>
+        listen<unknown>("adapter-profiles-changed", () => {
+          if (!disposed) void refreshSnapshot();
+        }),
+    ]);
 
     return () => {
       disposed = true;
-      for (const unlisten of unlistenFns) {
-        void unlisten();
-      }
+      unsubscribe();
     };
   }, [
     mergeDeviceEndpoints,

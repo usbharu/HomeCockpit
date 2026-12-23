@@ -26,7 +26,7 @@ type SoftwareSettingsProps = {
   mcpStatus: McpStatus;
   runtimeError: string | null;
   busyAction: string | null;
-  onSave: (config: DcsBiosConnectionConfig) => Promise<void>;
+  onSave: (config: DcsBiosConnectionConfig) => Promise<boolean>;
   onStart: () => Promise<void>;
   onStop: () => Promise<void>;
   onSaveMcp: (config: McpConfig) => Promise<void>;
