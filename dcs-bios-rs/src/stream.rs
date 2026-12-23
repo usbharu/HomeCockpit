@@ -46,59 +46,61 @@ impl DcsBiosStreamDecoder {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<DcsBiosStreamEvent> {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        let mut offset = 0usize;
 
         loop {
             match self.state {
                 DecoderState::WaitingForSync => {
-                    let Some(sync_index) = self
-                        .buffer
+                    let Some(relative_index) = self.buffer[offset..]
                         .windows(DCS_BIOS_SYNC.len())
                         .position(|window| window == DCS_BIOS_SYNC)
                     else {
                         // Keep a partial sync marker that may be completed by
-                        // the next datagram chunk.
-                        let keep = self.buffer.len().min(DCS_BIOS_SYNC.len() - 1);
-                        let drain_until = self.buffer.len() - keep;
-                        if drain_until > 0 {
-                            self.buffer.drain(..drain_until);
-                        }
+                        // the next datagram chunk. Everything before the
+                        // retained tail is discarded in the single drain below.
+                        let available = self.buffer.len() - offset;
+                        let keep = available.min(DCS_BIOS_SYNC.len() - 1);
+                        offset = self.buffer.len() - keep;
                         break;
                     };
-                    self.buffer.drain(..sync_index + DCS_BIOS_SYNC.len());
+                    offset += relative_index + DCS_BIOS_SYNC.len();
                     self.state = DecoderState::InFrame;
                 }
                 DecoderState::InFrame => {
-                    if self.buffer.len() < 4 {
+                    let remaining = &self.buffer[offset..];
+                    if remaining.len() < 4 {
                         break;
                     }
 
-                    if self.buffer[..4] == DCS_BIOS_SYNC {
-                        self.buffer.drain(..4);
+                    if remaining[..4] == DCS_BIOS_SYNC {
+                        offset += 4;
                         events.push(DcsBiosStreamEvent::FrameBoundary);
                         continue;
                     }
 
-                    let address = u16::from_le_bytes([self.buffer[0], self.buffer[1]]);
-                    let length = u16::from_le_bytes([self.buffer[2], self.buffer[3]]);
+                    let address = u16::from_le_bytes([remaining[0], remaining[1]]);
+                    let length = u16::from_le_bytes([remaining[2], remaining[3]]);
                     let length_usize = usize::from(length);
 
                     // A record must fit in the 16-bit DCS-BIOS address space.
-                    // This rejects corrupt length fields (for example 0xFFFF
-                    // at address 0x1000) without rejecting valid boundary
-                    // records such as address 0xFFFF with length 1.
+                    // This rejects corrupt length fields without rejecting valid
+                    // boundary records such as address 0xFFFF with length 1.
                     if usize::from(address) + length_usize > ADDRESS_SPACE_SIZE {
-                        self.buffer.drain(..4);
+                        // Advance by one byte, not the whole header: a short
+                        // corrupt residue may be followed immediately by a sync
+                        // marker that starts within these four bytes.
+                        offset += 1;
                         self.state = DecoderState::WaitingForSync;
                         continue;
                     }
 
                     let total = 4 + length_usize;
-                    if self.buffer.len() < total {
+                    if remaining.len() < total {
                         break;
                     }
 
-                    let data = self.buffer[4..total].to_vec();
-                    self.buffer.drain(..total);
+                    let data = remaining[4..total].to_vec();
+                    offset += total;
                     events.push(DcsBiosStreamEvent::MemoryUpdate(DcsBiosMemoryUpdate {
                         address,
                         data,
@@ -107,6 +109,9 @@ impl DcsBiosStreamDecoder {
             }
         }
 
+        if offset > 0 {
+            self.buffer.drain(..offset);
+        }
         events
     }
 }
@@ -227,6 +232,50 @@ mod tests {
         let mut decoder = DcsBiosStreamDecoder::default();
 
         assert_eq!(decoder.feed(&bytes), vec![update(0x2000, &[0x7f])]);
+    }
+
+    #[test]
+    fn decoder_preserves_sync_after_a_two_byte_corrupt_residue() {
+        let mut bytes = DCS_BIOS_SYNC.to_vec();
+        bytes.extend_from_slice(&[0x00, 0xff]);
+        bytes.extend_from_slice(&DCS_BIOS_SYNC);
+        bytes.extend_from_slice(&record(0x2000, &[0x7f]));
+        let mut decoder = DcsBiosStreamDecoder::new();
+
+        assert_eq!(decoder.feed(&bytes), vec![update(0x2000, &[0x7f])]);
+    }
+
+    #[test]
+    fn decoder_preserves_sync_after_a_three_byte_corrupt_residue() {
+        let mut bytes = DCS_BIOS_SYNC.to_vec();
+        bytes.extend_from_slice(&[0x00, 0xff, 0x02]);
+        bytes.extend_from_slice(&DCS_BIOS_SYNC);
+        bytes.extend_from_slice(&record(0x2000, &[0x7f]));
+        let mut decoder = DcsBiosStreamDecoder::new();
+
+        assert_eq!(decoder.feed(&bytes), vec![update(0x2000, &[0x7f])]);
+    }
+
+    #[test]
+    fn decoder_accepts_and_rejects_the_u16_length_boundary_by_address() {
+        let payload = vec![0x5a; usize::from(u16::MAX)];
+        let mut accepted = DCS_BIOS_SYNC.to_vec();
+        accepted.extend_from_slice(&record(0x0001, &payload));
+        let mut decoder = DcsBiosStreamDecoder::new();
+        assert_eq!(
+            decoder.feed(&accepted),
+            vec![DcsBiosStreamEvent::MemoryUpdate(DcsBiosMemoryUpdate {
+                address: 0x0001,
+                data: payload,
+            })]
+        );
+
+        let mut rejected = DCS_BIOS_SYNC.to_vec();
+        rejected.extend_from_slice(&[0x02, 0x00, 0xff, 0xff]);
+        rejected.extend_from_slice(&DCS_BIOS_SYNC);
+        rejected.extend_from_slice(&record(0x2000, &[0x7f]));
+        let mut decoder = DcsBiosStreamDecoder::new();
+        assert_eq!(decoder.feed(&rejected), vec![update(0x2000, &[0x7f])]);
     }
 
     #[test]
