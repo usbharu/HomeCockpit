@@ -166,6 +166,11 @@ export function AdapterSettings({
 
   const selectedRole = roleDefinitions.find((role) => role.roleId === selectedRoleId) ?? null;
 
+  const updateForm = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
+    setForm((current) => ({ ...current, [key]: value }));
+    setPreviewProfile(null);
+  };
+
   const beginProfileEditor = () => {
     setEditing(true);
     setError(null);
@@ -221,10 +226,11 @@ export function AdapterSettings({
     setError(null);
     setNotice(null);
     const request = buildRequest();
-    if (!request || !previewProfile) {
-      if (!previewProfile && !error) {
-        setError("先にAdapter定義を読み込んでください。");
-      }
+    if (!request) {
+      return;
+    }
+    if (!previewProfile) {
+      setError("先にAdapter定義を読み込んでください。");
       return;
     }
     try {
@@ -288,6 +294,12 @@ export function AdapterSettings({
             </div>
           </div>
         </section>
+
+        {notice && (
+          <p className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            {notice}
+          </p>
+        )}
 
         {currentProfileMatch ? (
           <section className="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
@@ -409,7 +421,7 @@ export function AdapterSettings({
                   value={form.adapterId || selectedAdapterId}
                   onChange={(event) => {
                     setSelectedAdapterId(event.target.value);
-                    setForm((current) => ({ ...current, adapterId: event.target.value }));
+                    updateForm("adapterId", event.target.value);
                   }}
                   disabled={busyAction !== null || adapterCatalog.adapters.length === 0}
                   className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 disabled:bg-gray-100"
@@ -425,7 +437,7 @@ export function AdapterSettings({
                 <span>Profile ID</span>
                 <input
                   value={form.profileId}
-                  onChange={(event) => setForm((current) => ({ ...current, profileId: event.target.value }))}
+                  onChange={(event) => updateForm("profileId", event.target.value)}
                   placeholder="f-16c-unknown-block"
                   className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
                 />
@@ -434,7 +446,7 @@ export function AdapterSettings({
                 <span>表示名</span>
                 <input
                   value={form.label}
-                  onChange={(event) => setForm((current) => ({ ...current, label: event.target.value }))}
+                  onChange={(event) => updateForm("label", event.target.value)}
                   placeholder="F-16C custom profile"
                   className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
                 />
@@ -443,7 +455,7 @@ export function AdapterSettings({
                 <span>航空機名（改行またはカンマ区切り）</span>
                 <input
                   value={form.aircraftNames}
-                  onChange={(event) => setForm((current) => ({ ...current, aircraftNames: event.target.value }))}
+                  onChange={(event) => updateForm("aircraftNames", event.target.value)}
                   placeholder="F-16C_52"
                   className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
                 />
@@ -454,10 +466,7 @@ export function AdapterSettings({
               <span>Adapter定義ソース（JSON / JSONP）</span>
               <textarea
                 value={form.source}
-                onChange={(event) => {
-                  setForm((current) => ({ ...current, source: event.target.value }));
-                  setPreviewProfile(null);
-                }}
+                onChange={(event) => updateForm("source", event.target.value)}
                 rows={12}
                 placeholder={'{"MFD Left":{"MFD_L_1":{"identifier":"MFD_L_1","inputs":[]}}}'}
                 className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-xs outline-none transition focus:border-blue-500"
@@ -478,7 +487,6 @@ export function AdapterSettings({
             )}
 
             {error && <p className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
-            {notice && <p className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</p>}
 
             <div className="mt-5 flex flex-wrap justify-end gap-3">
               <button

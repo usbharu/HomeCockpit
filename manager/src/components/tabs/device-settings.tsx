@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Cable, Cpu, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 
 import { ManagerHelpTip, LabelWithHelp } from "@/components/help-tip";
@@ -49,6 +49,19 @@ const roleHintLabels: Record<EndpointRoleHint, string> = {
 
 const baudRateOptions = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
+function deviceStateBadgeClass(state: string): string {
+  switch (state) {
+    case "connected":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "reconnecting":
+      return "border-amber-200 bg-amber-50 text-amber-700";
+    case "error":
+      return "border-red-200 bg-red-50 text-red-700";
+    default:
+      return "border-gray-200 bg-gray-100 text-gray-700";
+  }
+}
+
 const DeviceSettings = ({
   devices,
   deviceEndpoints,
@@ -65,8 +78,15 @@ const DeviceSettings = ({
 }: DeviceSettingsProps) => {
   const [draftEndpoints, setDraftEndpoints] = useState<DeviceEndpointConfig[]>(deviceEndpoints);
   const [newEndpoint, setNewEndpoint] = useState<EndpointDraft>(defaultDraft);
+  const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
+  const lastSyncedEndpoints = useRef(JSON.stringify(deviceEndpoints));
 
   useEffect(() => {
+    const serialized = JSON.stringify(deviceEndpoints);
+    if (lastSyncedEndpoints.current === serialized) {
+      return;
+    }
+    lastSyncedEndpoints.current = serialized;
     setDraftEndpoints(deviceEndpoints);
   }, [deviceEndpoints]);
 
@@ -89,29 +109,38 @@ const DeviceSettings = ({
   const isNewEndpointDuplicate = registeredAddresses.has(newEndpoint.address.trim());
 
   useEffect(() => {
-    if (!hasUnsavedChanges) {
+    if (!hasUnsavedChanges || autoSaveError) {
       return;
     }
 
     const timeoutId = window.setTimeout(() => {
-      void onSaveEndpoints(draftEndpoints);
+      void (async () => {
+        const error = await onSaveEndpoints(draftEndpoints);
+        if (error) {
+          setAutoSaveError(error);
+        } else {
+          setAutoSaveError(null);
+        }
+      })();
     }, 400);
 
     return () => {
       window.clearTimeout(timeoutId);
     };
-  }, [draftEndpoints, hasUnsavedChanges, onSaveEndpoints]);
+  }, [autoSaveError, draftEndpoints, hasUnsavedChanges, onSaveEndpoints]);
 
   const updateEndpoint = (
     endpointId: string,
     updater: (endpoint: DeviceEndpointConfig) => DeviceEndpointConfig,
   ) => {
+    setAutoSaveError(null);
     setDraftEndpoints((current) =>
       current.map((endpoint) => (endpoint.id === endpointId ? updater(endpoint) : endpoint)),
     );
   };
 
   const removeEndpoint = (endpointId: string) => {
+    setAutoSaveError(null);
     setDraftEndpoints((current) => current.filter((endpoint) => endpoint.id !== endpointId));
   };
 
@@ -143,6 +172,7 @@ const DeviceSettings = ({
       return;
     }
 
+    setAutoSaveError(null);
     setDraftEndpoints((current) => [
       ...current,
       {
@@ -203,6 +233,23 @@ const DeviceSettings = ({
               </button>
             </div>
           </div>
+
+          {autoSaveError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="mt-4 flex flex-col gap-3 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span>自動保存に失敗しました: {autoSaveError}</span>
+              <button
+                type="button"
+                onClick={() => setAutoSaveError(null)}
+                className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 sm:self-auto"
+              >
+                再試行
+              </button>
+            </div>
+          )}
 
           <div className="mt-6 border-t border-gray-200 pt-6">
             <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-800">
@@ -436,7 +483,12 @@ const DeviceSettings = ({
                         {device.endpointName} · {device.endpointAddress}
                       </p>
                       <p className="mt-1 text-xs text-gray-500">
-                        {device.deviceKind ?? "Unknown"} · {device.state}
+                        {device.deviceKind ?? "Unknown"} ·{" "}
+                        <span
+                          className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${deviceStateBadgeClass(device.state)}`}
+                        >
+                          {device.state}
+                        </span>
                       </p>
                     </div>
                     <div className="min-w-[min(100%,20rem)] space-y-3">
@@ -536,7 +588,9 @@ const DeviceSettings = ({
                         )}
                       </div>
                     </div>
-                    <span className="rounded-full border border-gray-200 bg-gray-100 px-3 py-1 text-xs text-gray-700">
+                    <span
+                      className={`rounded-full border px-3 py-1 text-xs font-medium ${deviceStateBadgeClass(device.state)}`}
+                    >
                       {device.state}
                     </span>
                   </div>

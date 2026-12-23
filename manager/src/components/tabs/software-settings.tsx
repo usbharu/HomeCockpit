@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -67,12 +67,24 @@ export const SoftwareSettings = ({
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const [addedSoftwareIds, setAddedSoftwareIds] = useState<SoftwareId[]>(["dcs-bios"]);
   const [selectedSoftwareId, setSelectedSoftwareId] = useState<SoftwareId>("dcs-bios");
+  const lastSyncedConfig = useRef(JSON.stringify(config));
+  const lastSyncedMcpConfig = useRef(JSON.stringify(mcpConfig));
 
   useEffect(() => {
+    const serialized = JSON.stringify(config);
+    if (lastSyncedConfig.current === serialized) {
+      return;
+    }
+    lastSyncedConfig.current = serialized;
     setDraft(config);
   }, [config]);
 
   useEffect(() => {
+    const serialized = JSON.stringify(mcpConfig);
+    if (lastSyncedMcpConfig.current === serialized) {
+      return;
+    }
+    lastSyncedMcpConfig.current = serialized;
     setMcpDraft(mcpConfig);
   }, [mcpConfig]);
 
@@ -200,7 +212,7 @@ export const SoftwareSettings = ({
                   <div className="flex flex-wrap gap-3">
                     <button
                       type="button"
-                      onClick={() => onSave(draft)}
+                      onClick={() => void onSave(draft)}
                       disabled={busyAction !== null}
                       className="rounded-md border border-gray-300 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
                     >
@@ -209,8 +221,10 @@ export const SoftwareSettings = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await onSave(draft);
-                        await onStart();
+                        const saved = await onSave(draft);
+                        if (saved) {
+                          await onStart();
+                        }
                       }}
                       disabled={busyAction !== null}
                       className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
