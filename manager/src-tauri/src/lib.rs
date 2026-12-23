@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -72,6 +72,12 @@ fn next_imcp_sequence() -> u32 {
 
 fn new_frame(to: Address, from: u8, payload: FramePayload) -> Frame {
     Frame::with_seq(to, from, next_imcp_sequence(), payload)
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 const IMCP_SERIAL_READ_BUFFER_SIZE: usize = 512;
 const IMCP_PARSER_RX_BUFFER_SIZE: usize = 1024;
@@ -1106,7 +1112,9 @@ pub struct RuntimeState {
     log_counter: AtomicU64,
     dispatch_seq: AtomicU64,
     listener: Mutex<Option<ListenerHandle>>,
+    dcsbios_lifecycle_lock: Mutex<()>,
     endpoint_listeners: Mutex<Vec<ListenerHandle>>,
+    endpoint_lifecycle_lock: Mutex<()>,
     dispatch_worker: Mutex<Option<DispatchWorkerHandle>>,
     display_senders: Mutex<HashMap<String, SyncSender<DisplayCommand>>>,
     endpoint_senders: Mutex<HashMap<String, SyncSender<EndpointCommand>>>,
@@ -1142,7 +1150,9 @@ impl RuntimeState {
             log_counter: AtomicU64::new(0),
             dispatch_seq: AtomicU64::new(0),
             listener: Mutex::new(None),
+            dcsbios_lifecycle_lock: Mutex::new(()),
             endpoint_listeners: Mutex::new(Vec::new()),
+            endpoint_lifecycle_lock: Mutex::new(()),
             dispatch_worker: Mutex::new(None),
             display_senders: Mutex::new(HashMap::new()),
             endpoint_senders: Mutex::new(HashMap::new()),
@@ -1155,7 +1165,7 @@ impl RuntimeState {
         let id = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let preview = &bytes[..bytes.len().min(MAX_DCS_PACKET_PREVIEW_BYTES)];
         push_bounded(
-            &mut self.dcs_packet_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.dcs_packet_trace),
             DcsPacketTrace {
                 id,
                 received_at: now_iso8601(),
@@ -1181,7 +1191,7 @@ impl RuntimeState {
             _ => (None, None),
         };
         push_bounded(
-            &mut self.imcp_frame_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.imcp_frame_trace),
             ImcpFrameTrace {
                 id,
                 observed_at: now_iso8601(),
@@ -1197,7 +1207,7 @@ impl RuntimeState {
     fn record_imcp_decode_error(&self, endpoint_id: &str, error: String) {
         let id = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
         push_bounded(
-            &mut self.imcp_frame_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.imcp_frame_trace),
             ImcpFrameTrace {
                 id,
                 observed_at: now_iso8601(),
@@ -1211,23 +1221,20 @@ impl RuntimeState {
     }
 
     fn snapshot(&self) -> AppSnapshot {
-        let adapter_profiles = self.adapter_profiles.lock().unwrap().clone();
+        let adapter_profiles = lock_or_recover(&self.adapter_profiles).clone();
         AppSnapshot {
-            mcp_config: self.mcp_config.lock().unwrap().clone(),
-            mcp_status: self.mcp_status.lock().unwrap().clone(),
-            dcsbios_config: self.config.lock().unwrap().clone(),
-            dcsbios_status: self.status.lock().unwrap().clone(),
+            mcp_config: lock_or_recover(&self.mcp_config).clone(),
+            mcp_status: lock_or_recover(&self.mcp_status).clone(),
+            dcsbios_config: lock_or_recover(&self.config).clone(),
+            dcsbios_status: lock_or_recover(&self.status).clone(),
             adapter_catalog: self.adapter_catalog.with_custom_profiles(&adapter_profiles),
-            logs: self.logs.lock().unwrap().iter().cloned().collect(),
-            devices: self.devices.lock().unwrap().clone(),
-            device_endpoints: self.device_endpoints.lock().unwrap().clone(),
-            device_role_assignments: self.device_role_assignments.lock().unwrap().clone(),
-            adapter_mappings: self.adapter_mappings.lock().unwrap().clone(),
+            logs: lock_or_recover(&self.logs).iter().cloned().collect(),
+            devices: lock_or_recover(&self.devices).clone(),
+            device_endpoints: lock_or_recover(&self.device_endpoints).clone(),
+            device_role_assignments: lock_or_recover(&self.device_role_assignments).clone(),
+            adapter_mappings: lock_or_recover(&self.adapter_mappings).clone(),
             role_definitions: default_role_definitions(),
-            learn_session: self
-                .learn_session
-                .lock()
-                .unwrap()
+            learn_session: lock_or_recover(&self.learn_session)
                 .as_ref()
                 .map(|session| session.status.clone())
                 .unwrap_or_default(),
@@ -1237,17 +1244,17 @@ impl RuntimeState {
     fn persisted_state(&self) -> PersistedManagerState {
         PersistedManagerState {
             schema_version: STATE_SCHEMA_VERSION,
-            dcsbios_config: self.config.lock().unwrap().clone(),
-            mcp_config: self.mcp_config.lock().unwrap().clone(),
-            device_endpoints: self.device_endpoints.lock().unwrap().clone(),
-            device_role_assignments: self.device_role_assignments.lock().unwrap().clone(),
-            adapter_mappings: self.adapter_mappings.lock().unwrap().clone(),
-            adapter_profiles: self.adapter_profiles.lock().unwrap().clone(),
+            dcsbios_config: lock_or_recover(&self.config).clone(),
+            mcp_config: lock_or_recover(&self.mcp_config).clone(),
+            device_endpoints: lock_or_recover(&self.device_endpoints).clone(),
+            device_role_assignments: lock_or_recover(&self.device_role_assignments).clone(),
+            adapter_mappings: lock_or_recover(&self.adapter_mappings).clone(),
+            adapter_profiles: lock_or_recover(&self.adapter_profiles).clone(),
         }
     }
 
     fn set_mcp_status(&self, app: &AppHandle, status: McpStatus) {
-        *self.mcp_status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.mcp_status) = status.clone();
         let _ = app.emit("mcp-status-changed", status);
     }
 
@@ -1260,9 +1267,12 @@ impl RuntimeState {
         if config.port == 0 {
             return Err("MCP port must be 1..65535.".to_string());
         }
-        let previous = self.mcp_config.lock().unwrap().clone();
-        if previous == config && self.mcp_server.lock().unwrap().is_some() == config.enabled {
-            if self.mcp_status.lock().unwrap().error.is_some() {
+        let previous = lock_or_recover(&self.mcp_config).clone();
+        let server_running = lock_or_recover(&self.mcp_server)
+            .as_ref()
+            .is_some_and(mcp::McpServerHandle::is_running);
+        if previous == config && server_running == config.enabled {
+            if lock_or_recover(&self.mcp_status).error.is_some() {
                 self.set_mcp_status(
                     app,
                     if config.enabled {
@@ -1282,11 +1292,14 @@ impl RuntimeState {
             match mcp::start(app.clone(), Arc::clone(self), config.port) {
                 Ok(server) => Some(server),
                 Err(error) => {
-                    let current = self.mcp_status.lock().unwrap().clone();
+                    let current = lock_or_recover(&self.mcp_status).clone();
+                    let existing_running = lock_or_recover(&self.mcp_server)
+                        .as_ref()
+                        .is_some_and(mcp::McpServerHandle::is_running);
                     self.set_mcp_status(
                         app,
                         McpStatus {
-                            state: if self.mcp_server.lock().unwrap().is_some() {
+                            state: if existing_running {
                                 "listening"
                             } else {
                                 "error"
@@ -1309,7 +1322,7 @@ impl RuntimeState {
                 persisted.mcp_config = config.clone();
                 persist_manager_state(app, &persisted)?;
             }
-            *self.mcp_config.lock().unwrap() = config.clone();
+            *lock_or_recover(&self.mcp_config) = config.clone();
             Ok(())
         }) {
             if let Some(server) = next_server {
@@ -1317,7 +1330,7 @@ impl RuntimeState {
             }
             return Err(error);
         }
-        let old = std::mem::replace(&mut *self.mcp_server.lock().unwrap(), next_server);
+        let old = std::mem::replace(&mut *lock_or_recover(&self.mcp_server), next_server);
         if let Some(old) = old {
             old.stop();
         }
@@ -1354,9 +1367,9 @@ impl RuntimeState {
     ) {
         let config = config_override
             .cloned()
-            .unwrap_or_else(|| self.config.lock().unwrap().clone());
+            .unwrap_or_else(|| lock_or_recover(&self.config).clone());
         status.diagnostics = build_diagnostics(&config, &status);
-        *self.status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.status) = status.clone();
         let _ = app.emit("dcsbios-status-changed", status);
     }
 
@@ -1364,11 +1377,11 @@ impl RuntimeState {
     where
         F: FnOnce(&mut DcsBiosStatus),
     {
-        let config = self.config.lock().unwrap().clone();
-        let mut status = self.status.lock().unwrap().clone();
+        let config = lock_or_recover(&self.config).clone();
+        let mut status = lock_or_recover(&self.status).clone();
         mutator(&mut status);
         status.diagnostics = build_diagnostics(&config, &status);
-        *self.status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.status) = status.clone();
         let _ = app.emit("dcsbios-status-changed", status);
     }
 
@@ -1382,7 +1395,7 @@ impl RuntimeState {
         };
 
         {
-            let mut logs = self.logs.lock().unwrap();
+            let mut logs = lock_or_recover(&self.logs);
             logs.push_front(entry.clone());
             while logs.len() > MAX_LOG_ENTRIES {
                 logs.pop_back();
@@ -1397,14 +1410,24 @@ impl RuntimeState {
         app: &AppHandle,
         devices: Vec<ManagedDeviceSummary>,
     ) -> Vec<ManagedDeviceSummary> {
-        *self.devices.lock().unwrap() = devices.clone();
+        *lock_or_recover(&self.devices) = devices.clone();
         let _ = app.emit("devices-changed", devices.clone());
         devices
     }
 
+    fn mark_endpoint_reconnecting(&self, app: &AppHandle, endpoint: &DeviceEndpointConfig) {
+        let updated = {
+            let mut devices = lock_or_recover(&self.devices);
+            mark_endpoint_devices_reconnecting(&mut devices, endpoint).then(|| devices.clone())
+        };
+        if let Some(devices) = updated {
+            let _ = app.emit("devices-changed", devices);
+        }
+    }
+
     fn upsert_device_summary(&self, app: &AppHandle, summary: ManagedDeviceSummary) {
         let devices = {
-            let mut devices = self.devices.lock().unwrap();
+            let mut devices = lock_or_recover(&self.devices);
             let existing_index = devices.iter().position(|existing| {
                 let same_device = summary
                     .device_id
@@ -1435,7 +1458,7 @@ impl RuntimeState {
         app: &AppHandle,
         device_endpoints: Vec<DeviceEndpointConfig>,
     ) -> Vec<DeviceEndpointConfig> {
-        *self.device_endpoints.lock().unwrap() = device_endpoints.clone();
+        *lock_or_recover(&self.device_endpoints) = device_endpoints.clone();
         let _ = app.emit("device-endpoints-changed", device_endpoints.clone());
         device_endpoints
     }
@@ -1445,7 +1468,7 @@ impl RuntimeState {
         app: &AppHandle,
         device_role_assignments: Vec<DeviceRoleAssignment>,
     ) -> Vec<DeviceRoleAssignment> {
-        *self.device_role_assignments.lock().unwrap() = device_role_assignments.clone();
+        *lock_or_recover(&self.device_role_assignments) = device_role_assignments.clone();
         let _ = app.emit(
             "device-role-assignments-changed",
             device_role_assignments.clone(),
@@ -1458,7 +1481,7 @@ impl RuntimeState {
         app: &AppHandle,
         adapter_mappings: Vec<AdapterMappingConfig>,
     ) -> Vec<AdapterMappingConfig> {
-        *self.adapter_mappings.lock().unwrap() = adapter_mappings.clone();
+        *lock_or_recover(&self.adapter_mappings) = adapter_mappings.clone();
         let _ = app.emit("adapter-mappings-changed", adapter_mappings.clone());
         adapter_mappings
     }
@@ -1468,20 +1491,20 @@ impl RuntimeState {
         app: &AppHandle,
         adapter_profiles: Vec<AdapterProfileConfig>,
     ) -> Vec<AdapterProfileConfig> {
-        *self.adapter_profiles.lock().unwrap() = adapter_profiles.clone();
+        *lock_or_recover(&self.adapter_profiles) = adapter_profiles.clone();
         let _ = app.emit("adapter-profiles-changed", adapter_profiles.clone());
         adapter_profiles
     }
 
     fn effective_adapter_catalog(&self) -> AdapterCatalog {
-        let adapter_profiles = self.adapter_profiles.lock().unwrap().clone();
+        let adapter_profiles = lock_or_recover(&self.adapter_profiles).clone();
         self.adapter_catalog.with_custom_profiles(&adapter_profiles)
     }
 
     fn active_adapter_mappings(&self) -> Vec<AdapterMappingConfig> {
-        let aircraft_name = self.status.lock().unwrap().aircraft_name.clone();
+        let aircraft_name = lock_or_recover(&self.status).aircraft_name.clone();
         let catalog = self.effective_adapter_catalog();
-        let persisted = self.adapter_mappings.lock().unwrap().clone();
+        let persisted = lock_or_recover(&self.adapter_mappings).clone();
 
         if let Some(profile) =
             catalog.find_profile_for_aircraft("dcs-bios", aircraft_name.as_deref())
@@ -1520,21 +1543,15 @@ impl RuntimeState {
     }
 
     fn register_display_sender(&self, device_id: String, sender: SyncSender<DisplayCommand>) {
-        self.display_senders
-            .lock()
-            .unwrap()
-            .insert(device_id, sender);
+        lock_or_recover(&self.display_senders).insert(device_id, sender);
     }
 
     fn clear_display_senders(&self) {
-        self.display_senders.lock().unwrap().clear();
+        lock_or_recover(&self.display_senders).clear();
     }
 
     fn send_endpoint_frame(&self, endpoint_id: &str, frame: Frame) -> Result<(), String> {
-        let sender = self
-            .endpoint_senders
-            .lock()
-            .unwrap()
+        let sender = lock_or_recover(&self.endpoint_senders)
             .get(endpoint_id)
             .cloned()
             .ok_or_else(|| format!("Endpoint '{endpoint_id}' is not listening."))?;
@@ -1557,7 +1574,7 @@ impl RuntimeState {
     }
 
     fn next_display_sequence(&self, device_id: &str) -> u16 {
-        let mut sequences = self.display_sequences.lock().unwrap();
+        let mut sequences = lock_or_recover(&self.display_sequences);
         let sequence = sequences.entry(device_id.to_string()).or_insert(0);
         *sequence = sequence.wrapping_add(1);
         *sequence
@@ -1570,7 +1587,7 @@ impl RuntimeState {
         event: &LogicalOutputEvent,
     ) {
         let dispatch_seq = self.dispatch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let senders = self.display_senders.lock().unwrap().clone();
+        let senders = lock_or_recover(&self.display_senders).clone();
         for (device_id, physical_display_id) in resolve_output_devices(assignments, event) {
             let Some(sender) = senders.get(&device_id) else {
                 self.push_log(
@@ -1628,7 +1645,7 @@ impl RuntimeState {
     fn dispatch_dcsbios_memory_update(&self, app: &AppHandle, update: &DcsBiosMemoryUpdate) {
         let adapter_mappings = self.active_adapter_mappings();
         let catalog = self.effective_adapter_catalog();
-        let assignments = self.device_role_assignments.lock().unwrap().clone();
+        let assignments = lock_or_recover(&self.device_role_assignments).clone();
         for config in adapter_mappings
             .iter()
             .filter(|config| config.adapter_id == "dcs-bios")
@@ -1726,7 +1743,7 @@ impl RuntimeState {
             captured_device_id: None,
             captured_physical_control_id: None,
         };
-        *self.learn_session.lock().unwrap() = Some(ActiveLearnSession {
+        *lock_or_recover(&self.learn_session) = Some(ActiveLearnSession {
             request,
             armed_at,
             status: status.clone(),
@@ -1742,7 +1759,7 @@ impl RuntimeState {
     }
 
     fn cancel_learn(&self, app: &AppHandle) {
-        let was_active = self.learn_session.lock().unwrap().take().is_some();
+        let was_active = lock_or_recover(&self.learn_session).take().is_some();
         if was_active {
             self.emit_learn_session(app, LearnSessionStatus::default());
             self.push_log(
@@ -1756,7 +1773,7 @@ impl RuntimeState {
 
     fn expire_learn(&self, app: &AppHandle) {
         let expired = {
-            let mut session = self.learn_session.lock().unwrap();
+            let mut session = lock_or_recover(&self.learn_session);
             if session.as_ref().is_some_and(|active| {
                 active.armed_at.elapsed().as_millis() >= u128::from(active.status.timeout_ms)
             }) {
@@ -1783,7 +1800,7 @@ impl RuntimeState {
         physical_event: &PhysicalControlEvent,
         event_kinds: &[EventKind],
     ) -> Result<bool, String> {
-        let Some(mut session) = self.learn_session.lock().unwrap().take() else {
+        let Some(mut session) = lock_or_recover(&self.learn_session).take() else {
             return Ok(false);
         };
 
@@ -1797,14 +1814,14 @@ impl RuntimeState {
             .expected_event_kind
             .is_none_or(|expected| event_kinds.contains(&expected));
         if !target_matches || !event_matches {
-            *self.learn_session.lock().unwrap() = Some(session);
+            *lock_or_recover(&self.learn_session) = Some(session);
             return Ok(false);
         }
 
         let request = session.request.clone();
         let persist_result = with_persistence_lock(|| {
             let assignments = apply_learn_binding(
-                self.device_role_assignments.lock().unwrap().clone(),
+                lock_or_recover(&self.device_role_assignments).clone(),
                 &request,
                 &physical_event.device_id,
                 physical_event.control_event.control_id,
@@ -1816,7 +1833,7 @@ impl RuntimeState {
             Ok(())
         });
         if let Err(error) = persist_result {
-            *self.learn_session.lock().unwrap() = Some(session);
+            *lock_or_recover(&self.learn_session) = Some(session);
             return Err(error);
         }
 
@@ -1841,7 +1858,12 @@ impl RuntimeState {
     }
 
     fn stop_listener(&self, app: &AppHandle) {
-        let handle = self.listener.lock().unwrap().take();
+        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
+        self.stop_listener_locked(app);
+    }
+
+    fn stop_listener_locked(&self, app: &AppHandle) {
+        let handle = lock_or_recover(&self.listener).take();
         if let Some(mut handle) = handle {
             handle.stop.store(true, Ordering::Relaxed);
             if let Some(join) = handle.join.take() {
@@ -1866,8 +1888,13 @@ impl RuntimeState {
     }
 
     fn stop_endpoint_listeners(&self, app: &AppHandle) {
+        let _guard = lock_or_recover(&self.endpoint_lifecycle_lock);
+        self.stop_endpoint_listeners_locked(app);
+    }
+
+    fn stop_endpoint_listeners_locked(&self, app: &AppHandle) {
         let listeners = {
-            let mut listeners = self.endpoint_listeners.lock().unwrap();
+            let mut listeners = lock_or_recover(&self.endpoint_listeners);
             std::mem::take(&mut *listeners)
         };
 
@@ -1878,7 +1905,7 @@ impl RuntimeState {
             }
         }
 
-        let dispatch_worker = self.dispatch_worker.lock().unwrap().take();
+        let dispatch_worker = lock_or_recover(&self.dispatch_worker).take();
         if let Some(mut worker) = dispatch_worker {
             worker.stop.store(true, Ordering::Relaxed);
             if let Some(join) = worker.join.take() {
@@ -1886,15 +1913,20 @@ impl RuntimeState {
             }
         }
         self.clear_display_senders();
-        self.endpoint_senders.lock().unwrap().clear();
+        lock_or_recover(&self.endpoint_senders).clear();
 
         self.push_log(app, "INFO", "devices", "Stopped device endpoint listeners.");
     }
 
     fn start_endpoint_listeners(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_endpoint_listeners(&app);
+        let _guard = lock_or_recover(&self.endpoint_lifecycle_lock);
+        self.start_endpoint_listeners_locked(app)
+    }
 
-        let endpoints = sanitize_device_endpoints(self.device_endpoints.lock().unwrap().clone());
+    fn start_endpoint_listeners_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_endpoint_listeners_locked(&app);
+
+        let endpoints = sanitize_device_endpoints(lock_or_recover(&self.device_endpoints).clone());
         validate_device_endpoints(&endpoints)?;
         let (dispatch_sender, dispatch_receiver) = mpsc::sync_channel(256);
         let dispatch_stop = Arc::new(AtomicBool::new(false));
@@ -1909,7 +1941,7 @@ impl RuntimeState {
                 dispatch_stop_for_thread,
             );
         });
-        *self.dispatch_worker.lock().unwrap() = Some(DispatchWorkerHandle {
+        *lock_or_recover(&self.dispatch_worker) = Some(DispatchWorkerHandle {
             stop: dispatch_stop,
             join: Some(dispatch_join),
         });
@@ -1917,7 +1949,7 @@ impl RuntimeState {
         let mut listeners = Vec::new();
         for endpoint in endpoints.into_iter().filter(|entry| entry.enabled) {
             let initial_known_devices =
-                known_runtime_devices_for_endpoint(&self.devices.lock().unwrap(), &endpoint);
+                known_runtime_devices_for_endpoint(&lock_or_recover(&self.devices), &endpoint);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_for_thread = stop.clone();
             let app_for_thread = app.clone();
@@ -1930,10 +1962,7 @@ impl RuntimeState {
                 display_receiver,
                 command_receiver,
             };
-            self.endpoint_senders
-                .lock()
-                .unwrap()
-                .insert(endpoint.id.clone(), command_sender);
+            lock_or_recover(&self.endpoint_senders).insert(endpoint.id.clone(), command_sender);
             for device in initial_known_devices.values() {
                 self.register_display_sender(
                     device.device_id.clone(),
@@ -1961,7 +1990,7 @@ impl RuntimeState {
             });
         }
 
-        *self.endpoint_listeners.lock().unwrap() = listeners;
+        *lock_or_recover(&self.endpoint_listeners) = listeners;
         Ok(())
     }
 
@@ -1970,9 +1999,20 @@ impl RuntimeState {
     }
 
     fn start_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_listener(&app);
+        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
+        self.start_listener_locked(app)
+    }
 
-        let config = self.config.lock().unwrap().clone();
+    fn rebind_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
+        self.stop_listener_locked(&app);
+        self.start_listener_locked(app)
+    }
+
+    fn start_listener_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_listener_locked(&app);
+
+        let config = lock_or_recover(&self.config).clone();
         self.set_status(
             &app,
             DcsBiosStatus {
@@ -2113,7 +2153,7 @@ impl RuntimeState {
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) =>
                     {
-                        let status = state.status.lock().unwrap().clone();
+                        let status = lock_or_recover(&state.status).clone();
                         let stale = status
                             .last_seen_at
                             .as_ref()
@@ -2144,7 +2184,7 @@ impl RuntimeState {
             }
         });
 
-        *self.listener.lock().unwrap() = Some(ListenerHandle {
+        *lock_or_recover(&self.listener) = Some(ListenerHandle {
             stop,
             join: Some(join),
         });
@@ -2255,19 +2295,18 @@ fn update_dcsbios_config_inner(
     config: DcsBiosConnectionConfig,
 ) -> Result<(), String> {
     validate_dcsbios_config(&config)?;
-    let listener_active = state.listener.lock().unwrap().is_some();
+    let listener_active = lock_or_recover(&state.listener).is_some();
     let previous = with_persistence_lock(|| {
-        let previous = state.config.lock().unwrap().clone();
+        let previous = lock_or_recover(&state.config).clone();
         let mut persisted = state.persisted_state();
         persisted.dcsbios_config = config.clone();
         persist_manager_state(app, &persisted)?;
-        *state.config.lock().unwrap() = config.clone();
+        *lock_or_recover(&state.config) = config.clone();
         Ok(previous)
     })?;
     state.restart_endpoint_listeners(app)?;
     if export_listener_needs_rebind(listener_active, &previous, &config) {
-        state.stop_listener(app);
-        state.start_listener(app.clone())?;
+        state.rebind_listener(app.clone())?;
     } else {
         state.update_status(app, |_| {});
     }
@@ -2313,7 +2352,7 @@ fn send_dcsbios_command_inner(
     state: &Arc<RuntimeState>,
     request: DcsBiosCommandRequest,
 ) -> Result<CommandTransport, String> {
-    let config = state.config.lock().unwrap().clone();
+    let config = lock_or_recover(&state.config).clone();
     let payload = normalize_command_request(request)?;
     send_command_to_dcsbios(&config, &payload)?;
     state.push_log(
@@ -2355,7 +2394,7 @@ fn trigger_role_input_inner(
         ));
     }
 
-    let config = state.config.lock().unwrap().clone();
+    let config = lock_or_recover(&state.config).clone();
     let registry = AdapterRegistry::new();
     for resolved in &actions {
         let adapter = registry
@@ -2442,7 +2481,6 @@ fn save_device_endpoints_inner(
         state.set_device_endpoints(app, device_endpoints.clone());
         Ok(())
     })?;
-    state.stop_endpoint_listeners(app);
     state.restart_endpoint_listeners(app)?;
     state.push_log(
         app,
@@ -2461,10 +2499,7 @@ async fn scan_serial_ports(state: State<'_, AppState>) -> Result<Vec<SerialPortC
 async fn scan_serial_ports_inner(
     state: Arc<RuntimeState>,
 ) -> Result<Vec<SerialPortCandidate>, String> {
-    let configured = state
-        .device_endpoints
-        .lock()
-        .unwrap()
+    let configured = lock_or_recover(&state.device_endpoints)
         .iter()
         .map(|endpoint| endpoint.address.clone())
         .collect::<HashSet<_>>();
@@ -2530,7 +2565,7 @@ async fn refresh_devices(
     runtime: Arc<RuntimeState>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
     runtime.stop_endpoint_listeners(&app);
-    let endpoints = runtime.device_endpoints.lock().unwrap().clone();
+    let endpoints = lock_or_recover(&runtime.device_endpoints).clone();
     let endpoints = sanitize_device_endpoints(endpoints);
     let count_endpoints = endpoints.len();
     let (result, warnings) = tauri::async_runtime::spawn_blocking(move || {
@@ -2675,7 +2710,7 @@ fn save_adapter_profile_inner(
 ) -> Result<(), String> {
     let profile = parse_adapter_profile_request(request)?;
     with_persistence_lock(|| {
-        let mut adapter_profiles = state.adapter_profiles.lock().unwrap().clone();
+        let mut adapter_profiles = lock_or_recover(&state.adapter_profiles).clone();
         if let Some(existing) = adapter_profiles.iter_mut().find(|existing| {
             existing.adapter_id == profile.adapter_id
                 && existing.profile.profile_id == profile.profile.profile_id
@@ -3229,14 +3264,8 @@ fn probed_device_to_summary(
     }
 }
 
-fn lock_persistence() -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    PERSISTENCE_LOCK
-        .lock()
-        .map_err(|_| "Manager state persistence lock is poisoned.".to_string())
-}
-
 fn with_persistence_lock<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let _guard = lock_persistence()?;
+    let _guard = lock_or_recover(&PERSISTENCE_LOCK);
     operation()
 }
 
@@ -3829,6 +3858,38 @@ fn bind_export_socket(config: &DcsBiosConnectionConfig) -> Result<BoundExportSoc
     })
 }
 
+const COMMAND_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn connect_command_tcp(target: &str) -> Result<TcpStream, String> {
+    let addresses = target
+        .to_socket_addrs()
+        .map_err(|error| format!("TCP address resolution failed for {target}: {error}"))?;
+    let mut last_error = None;
+    let mut connected = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, COMMAND_TRANSPORT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => {
+                last_error = Some(format!("TCP connect to {address} failed: {error}"));
+            }
+        }
+    }
+    let stream = connected.ok_or_else(|| {
+        last_error
+            .unwrap_or_else(|| format!("TCP connect failed for {target}: no address resolved"))
+    })?;
+    stream
+        .set_write_timeout(Some(COMMAND_TRANSPORT_TIMEOUT))
+        .map_err(|error| format!("TCP write timeout configuration failed: {error}"))?;
+    stream
+        .set_read_timeout(Some(COMMAND_TRANSPORT_TIMEOUT))
+        .map_err(|error| format!("TCP read timeout configuration failed: {error}"))?;
+    Ok(stream)
+}
+
 fn send_command_to_dcsbios(config: &DcsBiosConnectionConfig, payload: &str) -> Result<(), String> {
     let target = format!("{}:{}", config.command_host, config.command_port);
     match config.command_transport {
@@ -3836,13 +3897,15 @@ fn send_command_to_dcsbios(config: &DcsBiosConnectionConfig, payload: &str) -> R
             let socket = UdpSocket::bind("0.0.0.0:0")
                 .map_err(|error| format!("UDP bind failed: {error}"))?;
             socket
+                .set_write_timeout(Some(COMMAND_TRANSPORT_TIMEOUT))
+                .map_err(|error| format!("UDP write timeout configuration failed: {error}"))?;
+            socket
                 .send_to(payload.as_bytes(), &target)
                 .map_err(|error| format!("UDP send failed: {error}"))?;
             Ok(())
         }
         CommandTransport::Tcp => {
-            let mut stream = TcpStream::connect(&target)
-                .map_err(|error| format!("TCP connect failed: {error}"))?;
+            let mut stream = connect_command_tcp(&target)?;
             stream
                 .write_all(payload.as_bytes())
                 .map_err(|error| format!("TCP send failed: {error}"))?;
@@ -4249,8 +4312,8 @@ fn run_dispatch_worker(
     while !stop.load(Ordering::Relaxed) {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(physical_event) => {
-                let config = state.config.lock().unwrap().clone();
-                let assignments = state.device_role_assignments.lock().unwrap().clone();
+                let config = lock_or_recover(&state.config).clone();
+                let assignments = lock_or_recover(&state.device_role_assignments).clone();
                 let adapter_mappings = state.active_adapter_mappings();
                 let context = ControlEventContext {
                     state: state.as_ref(),
@@ -4318,6 +4381,22 @@ fn drain_display_commands(
     }
 }
 
+fn mark_endpoint_devices_reconnecting(
+    devices: &mut [ManagedDeviceSummary],
+    endpoint: &DeviceEndpointConfig,
+) -> bool {
+    let mut changed = false;
+    for device in devices.iter_mut().filter(|device| {
+        device.endpoint_id == endpoint.id && device.endpoint_address == endpoint.address
+    }) {
+        if device.state != "reconnecting" {
+            device.state = "reconnecting".to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn run_endpoint_listener(
     state: Arc<RuntimeState>,
     app: AppHandle,
@@ -4335,6 +4414,7 @@ fn run_endpoint_listener(
             &channels,
             &mut known_devices,
             &stop,
+            &mut failure_logged,
         ) {
             Ok(()) => return Ok(()),
             Err(error) => {
@@ -4350,6 +4430,7 @@ fn run_endpoint_listener(
                     );
                     failure_logged = true;
                 }
+                state.mark_endpoint_reconnecting(&app, &endpoint);
                 wait_for_endpoint_reconnect(&stop);
             }
         }
@@ -4375,6 +4456,7 @@ fn run_endpoint_listener_session(
     channels: &EndpointListenerChannels,
     known_devices: &mut HashMap<u8, KnownRuntimeDevice>,
     stop: &AtomicBool,
+    failure_logged: &mut bool,
 ) -> Result<(), String> {
     let mut port = open_serial_endpoint(endpoint).map_err(|error| {
         format!(
@@ -4383,6 +4465,18 @@ fn run_endpoint_listener_session(
         )
     })?;
     let _ = port.clear(serialport::ClearBuffer::All);
+    if *failure_logged {
+        *failure_logged = false;
+        state.push_log(
+            app,
+            "INFO",
+            "devices",
+            format!(
+                "Endpoint {} reconnected; listening for HCP events.",
+                endpoint.address
+            ),
+        );
+    }
 
     let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
     let mut rx_buffer = [0u8; IMCP_PARSER_RX_BUFFER_SIZE];
@@ -4831,8 +4925,8 @@ pub fn run() {
 
             match load_manager_state(&app_handle) {
                 Ok(manager_state) => {
-                    *state.config.lock().unwrap() = manager_state.dcsbios_config.clone();
-                    *state.mcp_config.lock().unwrap() = manager_state.mcp_config.clone();
+                    *lock_or_recover(&state.config) = manager_state.dcsbios_config.clone();
+                    *lock_or_recover(&state.mcp_config) = manager_state.mcp_config.clone();
                     state.set_device_endpoints(&app_handle, manager_state.device_endpoints.clone());
                     state.set_device_role_assignments(
                         &app_handle,
@@ -4909,13 +5003,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(server) = app
-                    .state::<AppState>()
-                    .inner
-                    .mcp_server
-                    .lock()
-                    .unwrap()
-                    .take()
+                if let Some(server) =
+                    lock_or_recover(&app.state::<AppState>().inner.mcp_server).take()
                 {
                     server.stop();
                 }
@@ -5245,6 +5334,66 @@ mod tests {
                 entry.decode_error
             );
         }
+    }
+
+    #[test]
+    fn lock_or_recover_recovers_from_poisoned_mutex() {
+        let mutex = Arc::new(Mutex::new(7_u8));
+        let poisoned = mutex.clone();
+        let _ = thread::spawn(move || {
+            let _guard = poisoned.lock().expect("lock before panic");
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_or_recover(&mutex), 7);
+    }
+
+    #[test]
+    fn tcp_command_connection_sets_timeouts_and_reports_failures() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let address = listener.local_addr().expect("local addr");
+        let stream = connect_command_tcp(&address.to_string()).expect("connect");
+        assert_eq!(
+            stream.write_timeout().expect("write timeout"),
+            Some(COMMAND_TRANSPORT_TIMEOUT)
+        );
+        assert_eq!(
+            stream.read_timeout().expect("read timeout"),
+            Some(COMMAND_TRANSPORT_TIMEOUT)
+        );
+        drop(stream);
+        drop(listener);
+
+        let config = DcsBiosConnectionConfig {
+            command_host: Ipv4Addr::LOCALHOST.to_string(),
+            command_port: address.port(),
+            command_transport: CommandTransport::Tcp,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let error =
+            send_command_to_dcsbios(&config, "TEST 1\n").expect_err("closed port must fail");
+        assert!(error.contains("TCP connect"), "{error}");
+    }
+
+    #[test]
+    fn mark_endpoint_devices_reconnecting_updates_only_matching_endpoint_devices() {
+        let endpoint = test_serial_endpoint();
+        let mut matching = unavailable_device_summary(&endpoint, "error".to_string());
+        matching.state = "connected".to_string();
+        let mut other_address = matching.clone();
+        other_address.id = "other-address".to_string();
+        other_address.endpoint_address = "COM9".to_string();
+        let mut other_endpoint = matching.clone();
+        other_endpoint.id = "other-endpoint".to_string();
+        other_endpoint.endpoint_id = "serial-other".to_string();
+        let mut devices = vec![matching, other_address, other_endpoint];
+
+        assert!(mark_endpoint_devices_reconnecting(&mut devices, &endpoint));
+        assert_eq!(devices[0].state, "reconnecting");
+        assert_eq!(devices[1].state, "connected");
+        assert_eq!(devices[2].state, "connected");
+        assert!(!mark_endpoint_devices_reconnecting(&mut devices, &endpoint));
     }
 
     #[test]
