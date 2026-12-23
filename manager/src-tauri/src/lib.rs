@@ -4686,6 +4686,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imcp_compat::encode_frame;
 
     #[test]
     fn parse_mcp_cli_overrides_accepts_flags() {
@@ -5231,12 +5232,11 @@ mod tests {
             thread::spawn(move || probe_endpoint_root_device_on_port(port, &endpoint));
 
         let mut serial_buffer = [0u8; 64];
-        let mut rx_buffer = [0u8; 256];
-        let mut frame_buffer = [0u8; 256];
-        let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+        let mut parser = CompatFrameParser::new();
         let mut requests_seen = 0;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut hello_sent = false;
+        let mut response_format = None;
 
         while Instant::now() < deadline {
             let bytes_read = match master.read(&mut serial_buffer) {
@@ -5246,12 +5246,9 @@ mod tests {
                 Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => continue,
                 Err(error) => panic!("failed to read PTY master: {error}"),
             };
-            parser
-                .write_data(&serial_buffer[..bytes_read])
-                .expect("manager request should be parseable");
 
-            while let Some(frame) = parser.next_frame() {
-                let frame = frame.expect("manager request should decode");
+            for parsed in parser.feed(&serial_buffer[..bytes_read]) {
+                let (frame_format, frame) = parsed.expect("manager request should decode");
                 let is_request = matches!(
                     frame.payload(),
                     FramePayload::Set(payload)
@@ -5269,9 +5266,11 @@ mod tests {
                 }
 
                 requests_seen += 1;
-                if requests_seen != 2 {
+                if requests_seen == 1 {
+                    assert_eq!(frame_format, ImcpWireFormat::Modern);
                     continue;
                 }
+                assert_eq!(frame_format, ImcpWireFormat::Legacy);
 
                 let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
                     device_id: 0x0059,
@@ -5294,11 +5293,12 @@ mod tests {
                     0x02,
                     FramePayload::Set(hello),
                 );
-                let mut encoded = [0u8; MAX_ENCODED_FRAME_SIZE];
-                let encoded_len = hello_frame.encode(&mut encoded).expect("DeviceHello frame");
+                let encoded = encode_frame(&hello_frame, frame_format)
+                    .expect("DeviceHello should encode for the probed format");
                 master
-                    .write_all(&encoded[..encoded_len])
+                    .write_all(&encoded)
                     .expect("DeviceHello should cross PTY");
+                response_format = Some(frame_format);
                 hello_sent = true;
                 break;
             }
@@ -5313,9 +5313,13 @@ mod tests {
         let probe = probe_thread
             .join()
             .expect("probe thread")
-            .expect("second request should succeed");
+            .expect("legacy fallback request should succeed");
         assert!(hello_sent, "manager should send a second request");
         assert_eq!(probe.root.device_id, "0000000000000059");
+        assert_eq!(
+            probe.wire_format,
+            response_format.expect("legacy response format")
+        );
         assert_eq!(requests_seen, 2);
     }
 
