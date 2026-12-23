@@ -50,7 +50,7 @@ Use manager_snapshot for full AppSnapshot; manager_logs is logs only. \
 manager_devices returns cached discovery results; call manager_refresh_devices to rescan endpoints (restarts listeners). \
 manager_save_* tools replace entire arrays from the snapshot—partial patches are not supported. \
 manager_preview_adapter_profile validates without saving; manager_save_adapter_profile persists. \
-manager_save_dcsbios_config persists export/command settings and restarts serial endpoint listeners; it does not rebind the export UDP listener—after export host/port changes, call dcsbios_stop then dcsbios_start. \
+manager_save_dcsbios_config persists export/command settings, restarts serial endpoint listeners, and rebinds an active export UDP listener when export host or port changes. \
 Trace tools (dcsbios_recent_packets, imcp_recent_frames, hcp_recent_packets) poll in-memory rings (128 entries max) with sinceId; limit defaults to 50. \
 Use dcsbios_packet_read for full UDP payload bytes by trace id.";
 
@@ -551,7 +551,7 @@ fn tool_catalog() -> Vec<Tool> {
     );
     add!(
         "manager_save_dcsbios_config",
-        "Persist DCS-BIOS export and command settings; restarts serial endpoint listeners; use dcsbios_stop/start to rebind export UDP; returns AppSnapshot",
+        "Persist DCS-BIOS export and command settings; restarts serial endpoint listeners and rebinds an active export UDP listener when host or port changes; returns AppSnapshot",
         json!({"config":dcs_config}),
         &["config"]
     );
@@ -1061,7 +1061,7 @@ mod tests {
             ),
             (
                 "manager_save_dcsbios_config",
-                ["serial endpoint", "dcsbios_stop"],
+                ["serial endpoint", "rebinds an active export UDP listener"],
             ),
             ("manager_trigger_role_input", ["action count", "DCS-BIOS"]),
             ("dcsbios_send_command", ["rawCommand", "does not confirm"]),

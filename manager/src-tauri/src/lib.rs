@@ -17,6 +17,7 @@ use chrono::Utc;
 use dcs_bios::{
     import::ImportCommand,
     mem::{MemoryMap, VecMemoryMap},
+    DcsBiosMemoryUpdate, DcsBiosStreamDecoder, DcsBiosStreamEvent,
 };
 use hcp::{
     decode_set_packet, encode_data_packet, encode_set_packet, AppPacketKind, ByteEncoding,
@@ -577,12 +578,6 @@ struct EndpointCommand {
     cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DcsBiosMemoryUpdate {
-    address: u16,
-    data: Vec<u8>,
-}
-
 const DCS_BIOS_ADDRESS_SPACE_BYTES: usize = 1 << 16;
 const DCS_BIOS_RECEIVED_WORDS: usize = DCS_BIOS_ADDRESS_SPACE_BYTES / 64;
 
@@ -602,10 +597,13 @@ impl Default for DcsBiosMemoryStore {
 
 impl DcsBiosMemoryStore {
     fn write_update(&mut self, update: &DcsBiosMemoryUpdate) -> Result<(), String> {
+        if update.data.is_empty() {
+            return Ok(());
+        }
         let range = self
             .map
             .write(update.address, &update.data)
-            .map_err(|error| format!("Failed to update DCS-BIOS memory map: {error:?}"))?;
+            .map_err(|error| format!("Failed to update DCS-BIOS memory map: {error}"))?;
         self.mark_received(range);
         Ok(())
     }
@@ -636,78 +634,6 @@ impl DcsBiosMemoryStore {
             return None;
         }
         self.map.read(range)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DcsBiosStreamEvent {
-    FrameBoundary,
-    MemoryUpdate(DcsBiosMemoryUpdate),
-}
-
-#[derive(Debug, Default)]
-struct DcsBiosStreamDecoder {
-    buffer: Vec<u8>,
-    in_frame: bool,
-}
-
-impl DcsBiosStreamDecoder {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<DcsBiosStreamEvent> {
-        self.buffer.extend_from_slice(bytes);
-        let mut events = Vec::new();
-
-        loop {
-            if !self.in_frame {
-                let Some(sync_index) = self
-                    .buffer
-                    .windows(4)
-                    .position(|window| window == [0x55; 4])
-                else {
-                    let keep = self.buffer.len().min(3);
-                    if self.buffer.len() > keep {
-                        let drain_until = self.buffer.len() - keep;
-                        self.buffer.drain(..drain_until);
-                    }
-                    break;
-                };
-                self.buffer.drain(..sync_index + 4);
-                self.in_frame = true;
-            }
-
-            if self.buffer.len() < 4 {
-                break;
-            }
-
-            if self.buffer[..4] == [0x55; 4] {
-                self.buffer.drain(..4);
-                events.push(DcsBiosStreamEvent::FrameBoundary);
-                continue;
-            }
-
-            let address = u16::from_le_bytes([self.buffer[0], self.buffer[1]]);
-            let length = u16::from_le_bytes([self.buffer[2], self.buffer[3]]) as usize;
-            let total = 4 + length;
-            if self.buffer.len() < total {
-                if let Some(sync_index) = self
-                    .buffer
-                    .windows(4)
-                    .position(|window| window == [0x55; 4])
-                {
-                    self.buffer.drain(..sync_index);
-                    self.in_frame = false;
-                    continue;
-                }
-                break;
-            }
-
-            events.push(DcsBiosStreamEvent::MemoryUpdate(DcsBiosMemoryUpdate {
-                address,
-                data: self.buffer[4..total].to_vec(),
-            }));
-            self.buffer.drain(..total);
-        }
-
-        events
     }
 }
 
@@ -2039,12 +1965,13 @@ impl RuntimeState {
             "INFO",
             "dcsbios",
             format!(
-                "Starting listener on {}:{}.",
-                config.export_host, config.export_port
+                "Starting DCS-BIOS export listener: {} for exportHost {}.",
+                export_binding_description(&config),
+                config.export_host
             ),
         );
 
-        let socket = bind_export_socket(&config).inspect_err(|error| {
+        let binding = bind_export_socket(&config).inspect_err(|error| {
             self.set_status(
                 &app,
                 DcsBiosStatus {
@@ -2062,6 +1989,8 @@ impl RuntimeState {
             self.push_log(&app, "ERROR", "dcsbios", error.clone());
         })?;
 
+        let bind_summary = binding.description();
+        let socket = binding.socket;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = stop.clone();
         let state = Arc::clone(self);
@@ -2073,7 +2002,7 @@ impl RuntimeState {
                 &app_for_thread,
                 "INFO",
                 "dcsbios",
-                "Socket bound successfully.",
+                format!("DCS-BIOS export socket bound on {bind_summary}."),
             );
             state.update_status(&app_for_thread, |status| {
                 status.connection_state = "listening".to_string();
@@ -2236,13 +2165,61 @@ fn update_dcsbios_config(
 }
 
 fn validate_dcsbios_config(config: &DcsBiosConnectionConfig) -> Result<(), String> {
-    if config.export_host.trim().is_empty() || config.command_host.trim().is_empty() {
-        return Err("DCS-BIOS host must not be empty.".to_string());
-    }
+    validate_dcsbios_host("exportHost", &config.export_host)?;
+    validate_dcsbios_host("commandHost", &config.command_host)?;
     if config.export_port == 0 || config.command_port == 0 {
         return Err("DCS-BIOS port must be 1..65535.".to_string());
     }
     Ok(())
+}
+
+fn validate_dcsbios_host(field: &str, host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err(format!("DCS-BIOS {field} must not be empty."));
+    }
+    if host
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(format!(
+            "DCS-BIOS {field} must not contain whitespace or control characters."
+        ));
+    }
+    if host.contains(':') {
+        return Err(format!(
+            "DCS-BIOS {field} must be a host name or IPv4 address without a port."
+        ));
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    let hostname = host.strip_suffix('.').unwrap_or(host);
+    let valid_hostname = !hostname.is_empty()
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+    if valid_hostname {
+        Ok(())
+    } else {
+        Err(format!(
+            "DCS-BIOS {field} must be a valid host name or IPv4 address."
+        ))
+    }
+}
+
+fn export_listener_needs_rebind(
+    listener_active: bool,
+    previous: &DcsBiosConnectionConfig,
+    next: &DcsBiosConnectionConfig,
+) -> bool {
+    listener_active
+        && (previous.export_host != next.export_host || previous.export_port != next.export_port)
 }
 
 fn update_dcsbios_config_inner(
@@ -2251,15 +2228,22 @@ fn update_dcsbios_config_inner(
     config: DcsBiosConnectionConfig,
 ) -> Result<(), String> {
     validate_dcsbios_config(&config)?;
-    with_persistence_lock(|| {
+    let listener_active = state.listener.lock().unwrap().is_some();
+    let previous = with_persistence_lock(|| {
+        let previous = state.config.lock().unwrap().clone();
         let mut persisted = state.persisted_state();
         persisted.dcsbios_config = config.clone();
         persist_manager_state(app, &persisted)?;
         *state.config.lock().unwrap() = config.clone();
-        Ok(())
+        Ok(previous)
     })?;
     state.restart_endpoint_listeners(app)?;
-    state.update_status(app, |_| {});
+    if export_listener_needs_rebind(listener_active, &previous, &config) {
+        state.stop_listener(app);
+        state.start_listener(app.clone())?;
+    } else {
+        state.update_status(app, |_| {});
+    }
     state.push_log(
         app,
         "INFO",
@@ -3724,7 +3708,36 @@ fn format_capability_flags(features: u32) -> String {
     }
 }
 
-fn bind_export_socket(config: &DcsBiosConnectionConfig) -> Result<UdpSocket, String> {
+struct BoundExportSocket {
+    socket: UdpSocket,
+    bind_addr: SocketAddr,
+    multicast_group: Option<Ipv4Addr>,
+}
+
+impl BoundExportSocket {
+    fn description(&self) -> String {
+        describe_export_binding(self.bind_addr, self.multicast_group)
+    }
+}
+
+fn describe_export_binding(bind_addr: SocketAddr, multicast_group: Option<Ipv4Addr>) -> String {
+    match multicast_group {
+        Some(group) => format!("UDP {bind_addr} (multicast group {group} joined)"),
+        None => format!("UDP {bind_addr} (unicast listener)"),
+    }
+}
+
+fn export_binding_description(config: &DcsBiosConnectionConfig) -> String {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
+    let multicast_group = config
+        .export_host
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|address| address.is_multicast());
+    describe_export_binding(bind_addr, multicast_group)
+}
+
+fn bind_export_socket(config: &DcsBiosConnectionConfig) -> Result<BoundExportSocket, String> {
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|error| format!("Failed to create UDP socket: {error}"))?;
@@ -3735,23 +3748,30 @@ fn bind_export_socket(config: &DcsBiosConnectionConfig) -> Result<UdpSocket, Str
         .bind(&bind_addr.into())
         .map_err(|error| format!("Failed to bind UDP socket on {}: {error}", bind_addr))?;
 
+    let mut multicast_group = None;
     if let Ok(multicast_addr) = config.export_host.parse::<Ipv4Addr>() {
         if multicast_addr.is_multicast() {
             socket
                 .join_multicast_v4(&multicast_addr, &Ipv4Addr::UNSPECIFIED)
                 .map_err(|error| {
                     format!(
-                        "Failed to join multicast group {}:{}: {error}",
-                        config.export_host, config.export_port
+                        "Failed to join multicast group {}:{} (local bind {}): {error}",
+                        config.export_host, config.export_port, bind_addr
                     )
                 })?;
+            multicast_group = Some(multicast_addr);
         }
     }
 
     let udp = UdpSocket::from(socket);
     udp.set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(|error| format!("Failed to set read timeout: {error}"))?;
-    Ok(udp)
+    let local_addr = udp.local_addr().unwrap_or(bind_addr);
+    Ok(BoundExportSocket {
+        socket: udp,
+        bind_addr: local_addr,
+        multicast_group,
+    })
 }
 
 fn send_command_to_dcsbios(config: &DcsBiosConnectionConfig, payload: &str) -> Result<(), String> {
@@ -3782,7 +3802,7 @@ fn send_command_to_dcsbios(config: &DcsBiosConnectionConfig, payload: &str) -> R
 fn encode_import_command(identifier: &str, argument: &str) -> Result<String, String> {
     ImportCommand::new(identifier.trim(), argument.trim())
         .map(|command| command.encode())
-        .map_err(|error| format!("Invalid DCS-BIOS command: {error:?}"))
+        .map_err(|error| format!("Invalid DCS-BIOS command: {error}"))
 }
 
 fn build_profile_adapter_mapping(
@@ -4599,24 +4619,25 @@ fn normalize_command_request(request: DcsBiosCommandRequest) -> Result<String, S
 }
 
 fn build_diagnostics(config: &DcsBiosConnectionConfig, status: &DcsBiosStatus) -> Vec<String> {
+    let binding = export_binding_description(config);
     match status.connection_state.as_str() {
         "stopped" => vec!["DCS-BIOS listener is stopped.".to_string()],
         "connecting" => vec![format!(
-            "Binding local UDP listener for {}:{}.",
-            config.export_host, config.export_port
+            "Binding {binding} for exportHost {}.",
+            config.export_host
         )],
         "listening" => vec![
             format!(
-                "Listening on UDP {}:{} but no fresh export packets are arriving.",
-                config.export_host, config.export_port
+                "Listening on {binding} for exportHost {} but no fresh export packets are arriving.",
+                config.export_host
             ),
             "Check Export.lua / DCS-BIOS installation, firewall rules, and ProtocolIO.lua export target."
                 .to_string(),
         ],
         "receiving" => {
             let mut diagnostics = vec![format!(
-                "Receiving export packets on {}:{}.",
-                config.export_host, config.export_port
+                "Receiving export packets on {binding} for exportHost {}.",
+                config.export_host
             )];
             diagnostics.push(format!(
                 "Commands will be sent to {}:{} via {:?}.",
@@ -5049,7 +5070,139 @@ mod tests {
         };
 
         let diagnostics = build_diagnostics(&config, &status);
-        assert!(diagnostics[0].contains("Listening on UDP"));
+        assert!(diagnostics[0].contains("Listening on UDP 0.0.0.0:5010"));
+        assert!(diagnostics[0].contains("multicast group 239.255.50.10 joined"));
+
+        let unicast_config = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: 5011,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let unicast_diagnostics = build_diagnostics(&unicast_config, &status);
+        assert!(unicast_diagnostics[0].contains("UDP 0.0.0.0:5011 (unicast listener)"));
+        assert!(unicast_diagnostics[0].contains("exportHost 127.0.0.1"));
+    }
+
+    #[test]
+    fn validate_dcsbios_config_rejects_invalid_hosts_and_ports() {
+        let valid = DcsBiosConnectionConfig::default();
+        assert!(validate_dcsbios_config(&valid).is_ok());
+        assert!(validate_dcsbios_config(&DcsBiosConnectionConfig {
+            command_host: "localhost".to_string(),
+            ..valid.clone()
+        })
+        .is_ok());
+
+        for (label, config) in [
+            (
+                "empty export host",
+                DcsBiosConnectionConfig {
+                    export_host: String::new(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "empty command host",
+                DcsBiosConnectionConfig {
+                    command_host: "  ".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "export host with whitespace",
+                DcsBiosConnectionConfig {
+                    export_host: "239.255.50.10 ".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "command host with control character",
+                DcsBiosConnectionConfig {
+                    command_host: "127.0.0.1\n".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "export host with port",
+                DcsBiosConnectionConfig {
+                    export_host: "239.255.50.10:5010".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "command host with port",
+                DcsBiosConnectionConfig {
+                    command_host: "127.0.0.1:7778".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "invalid host syntax",
+                DcsBiosConnectionConfig {
+                    command_host: "bad/host".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zero export port",
+                DcsBiosConnectionConfig {
+                    export_port: 0,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zero command port",
+                DcsBiosConnectionConfig {
+                    command_port: 0,
+                    ..valid
+                },
+            ),
+        ] {
+            assert!(
+                validate_dcsbios_config(&config).is_err(),
+                "{label} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn export_listener_rebinds_only_for_active_export_endpoint_changes() {
+        let previous = DcsBiosConnectionConfig::default();
+        let command_changed = DcsBiosConnectionConfig {
+            command_host: "192.168.1.20".to_string(),
+            command_port: 7779,
+            command_transport: CommandTransport::Tcp,
+            ..previous.clone()
+        };
+        let export_host_changed = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            ..previous.clone()
+        };
+        let export_port_changed = DcsBiosConnectionConfig {
+            export_port: 5011,
+            ..previous.clone()
+        };
+
+        assert!(!export_listener_needs_rebind(
+            true,
+            &previous,
+            &command_changed
+        ));
+        assert!(export_listener_needs_rebind(
+            true,
+            &previous,
+            &export_host_changed
+        ));
+        assert!(export_listener_needs_rebind(
+            true,
+            &previous,
+            &export_port_changed
+        ));
+        assert!(!export_listener_needs_rebind(
+            false,
+            &previous,
+            &export_port_changed
+        ));
     }
 
     #[test]
@@ -6427,6 +6580,55 @@ mod tests {
             .read_received(0x1000..=0x1001)
             .expect("bytes must exist");
         assert_eq!(bytes, &[0x34, 0x12]);
+    }
+
+    #[test]
+    fn dcsbios_memory_store_ignores_empty_updates() {
+        let memory = Arc::new(Mutex::new(DcsBiosMemoryStore::default()));
+        apply_dcsbios_memory_updates(
+            memory.clone(),
+            &[DcsBiosMemoryUpdate {
+                address: 0x1000,
+                data: Vec::new(),
+            }],
+        )
+        .expect("empty update must be a no-op");
+
+        let binding = memory.lock().unwrap();
+        assert!(binding.read_received(0x1000..=0x1000).is_none());
+    }
+
+    #[test]
+    fn dcs_bios_stream_decoder_reassembles_cross_datagram_records_into_memory() {
+        let mut decoder = dcs_bios::DcsBiosStreamDecoder::new();
+        let first = [0x55, 0x55, 0x55, 0x55, 0x00, 0x10, 0x04, 0x00, 0xAA, 0xBB];
+        let second = [0xCC, 0xDD];
+        let mut updates = decoder
+            .feed(&first)
+            .into_iter()
+            .filter_map(|event| match event {
+                DcsBiosStreamEvent::MemoryUpdate(update) => Some(update),
+                DcsBiosStreamEvent::FrameBoundary => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(updates.is_empty());
+        updates.extend(
+            decoder
+                .feed(&second)
+                .into_iter()
+                .filter_map(|event| match event {
+                    DcsBiosStreamEvent::MemoryUpdate(update) => Some(update),
+                    DcsBiosStreamEvent::FrameBoundary => None,
+                }),
+        );
+
+        let memory = Arc::new(Mutex::new(DcsBiosMemoryStore::default()));
+        apply_dcsbios_memory_updates(memory.clone(), &updates).expect("cross-datagram update");
+        let binding = memory.lock().unwrap();
+        assert_eq!(
+            binding.read_received(0x1000..=0x1003).expect("bytes"),
+            &[0xAA, 0xBB, 0xCC, 0xDD]
+        );
     }
 
     #[test]
