@@ -96,8 +96,7 @@ pub struct DeviceDescriptor {
 
 impl DeviceDescriptor {
     pub fn protocol_version(&self) -> u8 {
-        // Returning the literal 1 is equivalent while APP_PROTOCOL_VERSION is 1.
-        // That replacement is excluded in .cargo/mutants.toml.
+        // Keep this tied to APP_PROTOCOL_VERSION (currently HCP v2).
         APP_PROTOCOL_VERSION
     }
 }

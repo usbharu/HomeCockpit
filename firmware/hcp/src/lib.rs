@@ -19,6 +19,10 @@ pub const MAX_DISPLAY_TEXT_BYTES: usize = MAX_PAYLOAD_SIZE - DISPLAY_DATA_MAX_OV
 pub const MAX_DISPLAY_BINARY_BYTES: usize = MAX_PAYLOAD_SIZE - DISPLAY_DATA_MAX_OVERHEAD;
 const _: () = assert!(MAX_DISPLAY_TEXT_BYTES + DISPLAY_DATA_MAX_OVERHEAD <= MAX_PAYLOAD_SIZE);
 const _: () = assert!(MAX_DISPLAY_BINARY_BYTES + DISPLAY_DATA_MAX_OVERHEAD <= MAX_PAYLOAD_SIZE);
+const _: () = assert!(MAX_DISPLAY_TEXT_BYTES <= MAX_TEXT_LEN);
+const _: () = assert!(MAX_DISPLAY_BINARY_BYTES <= MAX_BINARY_LEN);
+const _: () = assert!(MAX_DISPLAY_TEXT_BYTES <= u8::MAX as usize);
+const _: () = assert!(MAX_DISPLAY_BINARY_BYTES <= u8::MAX as usize);
 
 const KIND_DISPLAY_DATA: u8 = 0x01;
 const KIND_DEVICE_HELLO: u8 = 0x02;
@@ -150,6 +154,14 @@ impl DeviceKind {
             Self::ButtonPanel => 0x0001,
             Self::ImcpHub => 0x0002,
             Self::Unknown(id) => id,
+        }
+    }
+
+    /// Wire ID for encoding, rejecting reserved IDs hidden in `Unknown`.
+    pub const fn try_to_wire_id(self) -> Result<u16, AppPacketError> {
+        match self {
+            Self::Unknown(id) if id <= 0x0002 => Err(AppPacketError::Serialize),
+            other => Ok(other.to_wire_id()),
         }
     }
 
@@ -358,7 +370,7 @@ fn encode_device_hello(encoder: &mut Encoder, hello: &DeviceHello) -> Result<(),
         return Err(AppPacketError::UnsupportedVersion(hello.protocol_version));
     }
     encoder.u64_le(hello.device_id)?;
-    encoder.u16_le(hello.device_kind.to_wire_id())?;
+    encoder.u16_le(hello.device_kind.try_to_wire_id()?)?;
     encoder.byte(hello.protocol_version)?;
     encoder.byte(hello.firmware_version.major)?;
     encoder.byte(hello.firmware_version.minor)?;
@@ -857,30 +869,36 @@ mod tests {
             control_id: 12,
             event: ControlValue::Button { pressed: true },
         });
+        let encoded = encode_set_packet(&button).unwrap();
         assert_eq!(
-            encode_set_packet(&button).unwrap().as_slice(),
+            encoded.as_slice(),
             &[0x02, 0x03, 0x07, 0x00, 0x0C, 0x00, 0x01, 0x01]
         );
+        assert_eq!(decode_set_packet(&encoded).unwrap(), button);
 
         let encoder = AppPacketKind::ControlEvent(ControlEvent {
             seq: 8,
             control_id: 14,
             event: ControlValue::EncoderDelta { steps: -2 },
         });
+        let encoded = encode_set_packet(&encoder).unwrap();
         assert_eq!(
-            encode_set_packet(&encoder).unwrap().as_slice(),
+            encoded.as_slice(),
             &[0x02, 0x03, 0x08, 0x00, 0x0E, 0x00, 0x02, 0xFE]
         );
+        assert_eq!(decode_set_packet(&encoded).unwrap(), encoder);
 
         let request = AppPacketKind::ControlEvent(ControlEvent {
             seq: 9,
             control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
             event: ControlValue::RequestDeviceHello,
         });
+        let encoded = encode_set_packet(&request).unwrap();
         assert_eq!(
-            encode_set_packet(&request).unwrap().as_slice(),
+            encoded.as_slice(),
             &[0x02, 0x03, 0x09, 0x00, 0x00, 0xFF, 0x05]
         );
+        assert_eq!(decode_set_packet(&encoded).unwrap(), request);
     }
 
     #[test]
@@ -1072,6 +1090,38 @@ mod tests {
     }
 
     #[test]
+    fn reserved_device_kind_unknown_ids_are_rejected() {
+        for reserved in [0u16, 1, 2] {
+            let hello = AppPacketKind::DeviceHello(DeviceHello {
+                device_id: 1,
+                device_kind: DeviceKind::Unknown(reserved),
+                protocol_version: APP_PROTOCOL_VERSION,
+                firmware_version: Version {
+                    major: 0,
+                    minor: 1,
+                    patch: 0,
+                },
+                capabilities: Capabilities {
+                    displays: 0,
+                    controls: 1,
+                    features: 0,
+                },
+            });
+            assert_eq!(
+                DeviceKind::Unknown(reserved).try_to_wire_id(),
+                Err(AppPacketError::Serialize)
+            );
+            assert_eq!(
+                encode_set_packet(&hello),
+                Err(AppPacketError::Serialize),
+                "reserved wire ID {reserved} must not encode as DeviceKind::Unknown"
+            );
+        }
+        assert_eq!(DeviceKind::Unknown(3).try_to_wire_id(), Ok(3));
+        assert_eq!(DeviceKind::UpperPanelDdi.try_to_wire_id(), Ok(0));
+    }
+
+    #[test]
     fn control_bool_values_other_than_zero_or_one_are_rejected() {
         let button = AppPacketKind::ControlEvent(ControlEvent {
             seq: 7,
@@ -1175,14 +1225,44 @@ mod tests {
             Err(AppPacketError::Deserialize)
         );
 
-        let display = bytes_display(1, DisplayTarget::Screen(0), &[]);
-        let mut encoded = encode_data_packet(&display).unwrap();
-        let len_index = encoded.len() - 1;
-        encoded[len_index] = u8::try_from(MAX_DISPLAY_BINARY_BYTES + 1).unwrap();
-        encoded.push(0).unwrap();
+        let oversized_len = u8::try_from(MAX_DISPLAY_BINARY_BYTES + 1).unwrap();
+        let mut binary_wire = std::vec![
+            0x02,
+            0x01,
+            0x01,
+            0x00,
+            0x01,
+            0x00,
+            0x02,
+            0x01,
+            oversized_len
+        ];
+        binary_wire.resize(MAX_PAYLOAD_SIZE, 0xAB);
+        assert_eq!(binary_wire.len(), MAX_PAYLOAD_SIZE);
         assert_eq!(
-            decode_data_packet(&encoded),
-            Err(AppPacketError::Deserialize)
+            decode_data_packet(&binary_wire),
+            Err(AppPacketError::Deserialize),
+            "119-byte Bytes payload in a 128-byte Screen packet must hit the explicit guard"
+        );
+
+        let oversized_text_len = u8::try_from(MAX_DISPLAY_TEXT_BYTES + 1).unwrap();
+        let mut text_wire = std::vec![
+            0x02,
+            0x01,
+            0x01,
+            0x00,
+            0x01,
+            0x00,
+            0x01,
+            0x01,
+            oversized_text_len
+        ];
+        text_wire.resize(MAX_PAYLOAD_SIZE, b'x');
+        assert_eq!(text_wire.len(), MAX_PAYLOAD_SIZE);
+        assert_eq!(
+            decode_data_packet(&text_wire),
+            Err(AppPacketError::Deserialize),
+            "119-byte Text payload in a 128-byte Screen packet must hit the explicit guard"
         );
     }
 }
