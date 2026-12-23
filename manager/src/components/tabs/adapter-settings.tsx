@@ -296,7 +296,11 @@ export function AdapterSettings({
         </section>
 
         {notice && (
-          <p className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          <p
+            role="status"
+            aria-live="polite"
+            className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
+          >
             {notice}
           </p>
         )}
@@ -310,7 +314,7 @@ export function AdapterSettings({
               <button
                 type="button"
                 onClick={beginProfileEditor}
-                className="inline-flex items-center justify-center gap-2 rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="inline-flex items-center justify-center gap-2 rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <FileJson size={16} />
                 別の機体プロファイルを作成
@@ -356,7 +360,7 @@ export function AdapterSettings({
                       key={role.roleId}
                       type="button"
                       onClick={() => setSelectedRoleId(role.roleId)}
-                      className={`w-full rounded-lg border p-4 text-left transition ${
+                      className={`w-full rounded-lg border p-4 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                         isSelected
                           ? "border-blue-200 bg-blue-50"
                           : "border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50"
@@ -424,7 +428,7 @@ export function AdapterSettings({
                     updateForm("adapterId", event.target.value);
                   }}
                   disabled={busyAction !== null || adapterCatalog.adapters.length === 0}
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 disabled:bg-gray-100"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:bg-gray-100"
                 >
                   {adapterCatalog.adapters.map((adapter) => (
                     <option key={adapter.adapterId} value={adapter.adapterId}>
@@ -439,7 +443,7 @@ export function AdapterSettings({
                   value={form.profileId}
                   onChange={(event) => updateForm("profileId", event.target.value)}
                   placeholder="f-16c-unknown-block"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
               <label className="space-y-2 text-sm text-gray-700">
@@ -448,7 +452,7 @@ export function AdapterSettings({
                   value={form.label}
                   onChange={(event) => updateForm("label", event.target.value)}
                   placeholder="F-16C custom profile"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
               <label className="space-y-2 text-sm text-gray-700">
@@ -457,7 +461,7 @@ export function AdapterSettings({
                   value={form.aircraftNames}
                   onChange={(event) => updateForm("aircraftNames", event.target.value)}
                   placeholder="F-16C_52"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
             </div>
@@ -469,7 +473,7 @@ export function AdapterSettings({
                 onChange={(event) => updateForm("source", event.target.value)}
                 rows={12}
                 placeholder={'{"MFD Left":{"MFD_L_1":{"identifier":"MFD_L_1","inputs":[]}}}'}
-                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-xs outline-none transition focus:border-blue-500"
+                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-xs outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
             </label>
 
@@ -486,7 +490,7 @@ export function AdapterSettings({
               </div>
             )}
 
-            {error && <p className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
+            {error && <p role="alert" className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
 
             <div className="mt-5 flex flex-wrap justify-end gap-3">
               <button
@@ -496,7 +500,7 @@ export function AdapterSettings({
                   setError(null);
                   setNotice(null);
                 }}
-                className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 閉じる
               </button>
@@ -504,7 +508,7 @@ export function AdapterSettings({
                 type="button"
                 onClick={() => void preview()}
                 disabled={busyAction !== null}
-                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw size={16} />
                 定義を読み込む
@@ -513,7 +517,7 @@ export function AdapterSettings({
                 type="button"
                 onClick={() => void save()}
                 disabled={busyAction !== null || !previewProfile}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Save size={16} />
                 プロファイルを保存
@@ -526,7 +530,7 @@ export function AdapterSettings({
           <button
             type="button"
             onClick={beginProfileEditor}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             <FileJson size={16} />
             未知の航空機のプロファイルを作成
