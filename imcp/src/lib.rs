@@ -27,6 +27,10 @@ const ADDRESS_BITMAP_BYTES: usize = CLIENT_ADDRESS_COUNT.div_ceil(8);
 
 pub const MAX_PENDING_RESPONSES: usize = 8;
 pub const MAX_RESPONSE_TRANSMISSIONS: u8 = 3;
+/// Retries allowed after the initial transmission of a client's reliable
+/// pending frame (Join, SetAddress or Set), matching the master LRU limit of
+/// three total transmissions.
+pub const MAX_CLIENT_RETRANSMISSIONS: u8 = MAX_RESPONSE_TRANSMISSIONS - 1;
 pub type EncodedFrame = Vec<u8, MAX_ENCODED_FRAME_SIZE>;
 
 #[cfg(feature = "defmt")]
@@ -156,6 +160,9 @@ pub struct Imcp<'rx_buf, 'parser_frame_buffer, R, S> {
     address: u8,
     node_id: Option<u32>,
     pending_frame: Option<Frame>,
+    /// Total transmissions of `pending_frame`, including the initial one.
+    /// `0` marks a Join queued by `send_join` that has not been sent yet.
+    pending_frame_transmissions: u8,
     next_sequence: u32,
     frame_parser: FrameParser<'rx_buf, 'parser_frame_buffer>,
     node_type: NodeType,
@@ -375,6 +382,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
             address: MASTER_ADDRESS,
             node_id: None,
             pending_frame: None,
+            pending_frame_transmissions: 0,
             next_sequence: 0,
             frame_parser,
             node_type: NodeType::Master(MasterState::new()),
@@ -395,6 +403,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
             address: UNASSIGNED_ADDRESS,
             node_id: None,
             pending_frame: None,
+            pending_frame_transmissions: 0,
             next_sequence: 0,
             frame_parser,
             node_type: NodeType::Client(ClientState::NotReady),
@@ -403,37 +412,39 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
         }
     }
 
+    /// Clear client-side transport state before starting a fresh JOIN.
+    fn reset_client_session(&mut self) {
+        self.address = UNASSIGNED_ADDRESS;
+        self.node_id = None;
+        self.pending_frame = None;
+        self.pending_frame_transmissions = 0;
+        self.frame_parser.reset();
+        self.node_type = NodeType::Client(ClientState::NotReady);
+    }
+
     pub async fn send_join(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
-        if !matches!(&self.node_type, NodeType::Client(_)) {
+        if !matches!(self.node_type, NodeType::Client(_)) {
             return Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
                 FrameType::Join,
             )));
         }
 
+        // A new Join replaces any stale pending Set/Join and buffered partial
+        // frame so only the latest handshake can be transmitted.
+        self.reset_client_session();
         self.node_id = Some(id);
         self.node_type = NodeType::Client(ClientState::Joining(id));
-        let frame = Frame::new(
+        self.pending_frame = Some(Frame::new(
             Address::Unicast(MASTER_ADDRESS),
             UNASSIGNED_ADDRESS,
             FramePayload::Join(id),
-        );
-        self.tx_sender
-            .send(frame)
-            .await
-            .map_err(ImcpError::SendError)?;
+        ));
+        self.pending_frame_transmissions = 0;
         Ok(())
     }
 
     /// Clear client-side transport state and start a fresh JOIN handshake.
     pub async fn restart_client(&mut self, id: u32) -> Result<(), ImcpError<R::Error, S::Error>> {
-        if matches!(self.node_type, NodeType::Client(_)) {
-            self.address = 0x00;
-            self.node_id = None;
-            self.pending_frame = None;
-            self.frame_parser.reset();
-            self.node_type = NodeType::Client(ClientState::NotReady);
-        }
-
         self.send_join(id).await
     }
 
@@ -459,8 +470,18 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
             (frame, false)
         } else if matches!(self.node_type, NodeType::Client(_)) {
             if let Some(frame) = self.pending_frame.take() {
+                let is_retry = self.pending_frame_transmissions != 0;
+                if is_retry && self.pending_frame_transmissions > MAX_CLIENT_RETRANSMISSIONS {
+                    self.pending_frame = None;
+                    self.pending_frame_transmissions = 0;
+                    return Err(ImcpError::ProtocolError(
+                        ProtocolError::PendingFrameExhausted,
+                    ));
+                }
+                self.pending_frame_transmissions =
+                    self.pending_frame_transmissions.saturating_add(1);
                 trace!("rewrite pending_frame: {:?}", frame);
-                (frame, true)
+                (frame, is_retry)
             } else {
                 trace!("wait for write new frame");
                 let frame = self
@@ -497,6 +518,9 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                 ) {
                     trace!("set pending_frame to {:?}", next_frame);
                     self.pending_frame = Some(next_frame.clone());
+                    if !is_retry {
+                        self.pending_frame_transmissions = 1;
+                    }
                 }
             }
         }
@@ -513,6 +537,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
             .is_some_and(|frame| matches!(frame.payload(), FramePayload::Set(_)))
         {
             self.pending_frame = None;
+            self.pending_frame_transmissions = 0;
             true
         } else {
             false
@@ -662,6 +687,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                                 FramePayload::Set(_) | FramePayload::SetAddress { .. }
                             ) {
                                 self.pending_frame = None;
+                                self.pending_frame_transmissions = 0;
                             }
                         }
                     }
@@ -708,6 +734,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                             let own_id = *own_id;
                             self.address = assigned_address;
                             self.pending_frame = None;
+                            self.pending_frame_transmissions = 0;
                             self.node_type = NodeType::Client(ClientState::Ready(own_id));
                             self.tx_sender
                                 .send(Frame::new(
@@ -772,6 +799,7 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                 self.address = UNASSIGNED_ADDRESS;
                 self.node_id = None;
                 self.pending_frame = None;
+                self.pending_frame_transmissions = 0;
                 self.node_type = NodeType::Client(ClientState::NotReady);
             }
             FramePayload::Join(id) => {
@@ -924,12 +952,14 @@ pub mod imcp_test {
             frame_parser: FrameParser<'rx_buf, 'parser_frame_buffer>,
             node_type: NodeType,
         ) -> Imcp<'rx_buf, 'parser_frame_buffer, R, S> {
+            let pending_frame_transmissions = u8::from(pending_frame.is_some());
             Imcp {
                 tx_receiver,
                 tx_sender,
                 address,
                 node_id: None,
                 pending_frame,
+                pending_frame_transmissions,
                 next_sequence: 0,
                 frame_parser,
                 node_type,
@@ -1730,6 +1760,7 @@ mod tests {
                 address: 0x02,
                 node_id: Some(0x1234),
                 pending_frame: Some(pending_set.clone()),
+                pending_frame_transmissions: 1,
                 next_sequence: 0,
                 frame_parser: FrameParser::new(
                     Box::leak(Box::new([0u8; 64])),

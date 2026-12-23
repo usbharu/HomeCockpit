@@ -2,10 +2,10 @@
 
 use futures::executor::block_on;
 use imcp::{
-    ClientState, Imcp, MAX_PENDING_RESPONSES, NodeType,
+    ClientState, Imcp, MAX_CLIENT_RETRANSMISSIONS, MAX_PENDING_RESPONSES, NodeType,
     channel::Sender,
     error::{ImcpError, ProtocolError},
-    frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE, MAX_FRAME_SIZE},
+    frame::{Address, Frame, FramePayload, FrameType, MAX_ENCODED_FRAME_SIZE, MAX_FRAME_SIZE},
     imcp_test::{MemoryReceiver, MemorySender, memory_channel},
     parser::FrameParser,
 };
@@ -648,6 +648,105 @@ fn master_ignores_join_not_addressed_to_or_from_the_expected_node() {
             join(&mut master.master, &mut client, 0x5555_5555).await,
             0x02
         );
+    });
+}
+
+#[test]
+fn client_pending_set_retry_limit_clears_frame_and_recovers() {
+    block_on(async {
+        let (mut client, mut injector) = new_client();
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let initial = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(initial.payload().frame_type(), FrameType::Set);
+        assert_eq!(client.pending_response_count(), 1);
+
+        for _ in 0..MAX_CLIENT_RETRANSMISSIONS {
+            let retry = decode_frame(&client.write_tick().await.unwrap());
+            assert_eq!(retry.sequence(), initial.sequence());
+            assert_eq!(retry.payload(), initial.payload());
+            assert_eq!(client.pending_response_count(), 1);
+        }
+
+        assert_eq!(
+            client.write_tick().await,
+            Err(ImcpError::ProtocolError(
+                ProtocolError::PendingFrameExhausted
+            ))
+        );
+        assert_eq!(client.pending_response_count(), 0);
+
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Data(heapless::Vec::from_slice(&[0x20]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let recovered = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(
+            recovered.payload(),
+            &FramePayload::Data(heapless::Vec::from_slice(&[0x20]).unwrap())
+        );
+        assert_ne!(recovered.sequence(), initial.sequence());
+    });
+}
+
+#[test]
+fn send_join_replaces_pending_set_and_stale_join() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut client, mut injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut client, 0xAAAA_0001).await,
+            0x02
+        );
+
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
+            ))
+            .await
+            .unwrap();
+        let set = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(set.payload().frame_type(), FrameType::Set);
+        assert_eq!(client.pending_response_count(), 1);
+
+        client.send_join(0xBBBB_0002).await.unwrap();
+        assert_eq!(client.address(), 0x00);
+        assert_eq!(client.pending_response_count(), 1);
+        let join_frame = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(join_frame.payload(), &FramePayload::Join(0xBBBB_0002));
+        assert_ne!(join_frame.sequence(), set.sequence());
+
+        client.send_join(0xCCCC_0003).await.unwrap();
+        let replaced = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(replaced.payload(), &FramePayload::Join(0xCCCC_0003));
+        assert_ne!(replaced.sequence(), join_frame.sequence());
+    });
+}
+
+#[test]
+fn double_send_join_before_write_uses_only_the_latest_id() {
+    block_on(async {
+        let (mut client, _injector) = new_client();
+        client.send_join(0x1111_1111).await.unwrap();
+        client.send_join(0x2222_2222).await.unwrap();
+
+        let sent = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(sent.payload(), &FramePayload::Join(0x2222_2222));
+        let retry = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(retry.payload(), &FramePayload::Join(0x2222_2222));
+        assert_eq!(retry.sequence(), sent.sequence());
     });
 }
 
