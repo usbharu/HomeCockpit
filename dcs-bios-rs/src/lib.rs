@@ -8,6 +8,9 @@ pub mod error;
 pub mod import;
 pub mod mem;
 pub mod source;
+pub mod stream;
+
+pub use stream::{DcsBiosMemoryUpdate, DcsBiosStreamDecoder, DcsBiosStreamEvent, DCS_BIOS_SYNC};
 
 pub trait DcsBios<M: MemoryMap> {
     fn get_self_integer(&self, address: u16, mask: u16, shift_by: u16) -> Option<u16>;
@@ -19,13 +22,17 @@ pub trait DcsBios<M: MemoryMap> {
     fn read_packet(&mut self) -> Result<DcsBiosPacket, Error>;
 
     fn get_integer(memory_map: &M, address: u16, mask: u16, shift_by: u16) -> Option<u16> {
-        let data = memory_map.read(address..=(address + 1))?;
-        Some((u16::from_le_bytes([data[0], data[1]]) & mask) >> shift_by)
+        let end = address.checked_add(1)?;
+        let data = memory_map.read(address..=end)?;
+        let bytes = data.get(..2)?;
+        let value = u16::from_le_bytes([bytes[0], bytes[1]]) & mask;
+        Some(value.checked_shr(u32::from(shift_by)).unwrap_or(0))
     }
 
     fn get_string(memory_map: &M, address: u16, length: u16) -> Option<&str> {
-        let data = memory_map.read(address..=(address + (length - 1)))?;
-        str::from_utf8(data).ok().or(Some("&E&"))
+        let end = address.checked_add(length.checked_sub(1)?)?;
+        let data = memory_map.read(address..=end)?;
+        str::from_utf8(data).ok()
     }
 }
 
@@ -53,6 +60,9 @@ impl<S: Source, M: MemoryMap> DcsBiosImpl<S, M> {
 
     fn apply_packet(memory_map: &mut M, packet: &DcsBiosPacket) -> Result<(), Error> {
         for write in packet.iter() {
+            if write.data.is_empty() {
+                continue;
+            }
             memory_map.write(write.address, write.data)?;
         }
 
@@ -81,7 +91,13 @@ impl<S: Source, M: MemoryMap> DcsBios<M> for DcsBiosImpl<S, M> {
         Self::apply_packet(&mut self.memory_map, &packet)?;
 
         for write in packet.iter() {
-            let range = write.address..=(write.address + (write.length - 1));
+            let Some(last_offset) = write.length.checked_sub(1) else {
+                continue;
+            };
+            let Some(end) = write.address.checked_add(last_offset) else {
+                continue;
+            };
+            let range = write.address..=end;
 
             if listener.contains(&range) {
                 (listener.func)(range, &self.memory_map);
@@ -154,9 +170,13 @@ fn parse_packet_iter(data: &[u8], offset: usize) -> Option<(Receive<'_>, usize)>
         offset
     };
 
-    let address = u16::from_le_bytes(data.get(start..start + 2)?.try_into().ok()?);
-    let length = u16::from_le_bytes(data.get(start + 2..start + 4)?.try_into().ok()?);
-    let payload = data.get(start + 4..start + 4 + length as usize)?;
+    let address_end = start.checked_add(2)?;
+    let length_end = start.checked_add(4)?;
+    let payload_start = start.checked_add(4)?;
+    let address = u16::from_le_bytes(data.get(start..address_end)?.try_into().ok()?);
+    let length = u16::from_le_bytes(data.get(address_end..length_end)?.try_into().ok()?);
+    let payload_end = payload_start.checked_add(usize::from(length))?;
+    let payload = data.get(payload_start..payload_end)?;
 
     Some((
         Receive {
@@ -164,7 +184,7 @@ fn parse_packet_iter(data: &[u8], offset: usize) -> Option<(Receive<'_>, usize)>
             length,
             data: payload,
         },
-        start + 4 + length as usize,
+        payload_end,
     ))
 }
 
@@ -262,6 +282,60 @@ mod tests {
         );
 
         assert_eq!(value, Some(0b00_111011));
+    }
+
+    #[test]
+    fn get_integer_and_string_handle_boundary_addresses_without_panicking() {
+        let mut memory = TestMemoryMap::new();
+        memory.write(0x1ff0, &[0x01, 0x02]).unwrap();
+
+        assert_eq!(
+            DcsBiosImpl::<MockSource, TestMemoryMap>::get_integer(&memory, 0xffff, 0xffff, 0),
+            None
+        );
+        assert_eq!(
+            DcsBiosImpl::<MockSource, TestMemoryMap>::get_integer(&memory, 0x1fff, 0xffff, 0),
+            None
+        );
+        assert_eq!(
+            DcsBiosImpl::<MockSource, TestMemoryMap>::get_string(&memory, 0x1ff0, 0),
+            None
+        );
+        assert_eq!(
+            DcsBiosImpl::<MockSource, TestMemoryMap>::get_string(&memory, 0x1fff, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn get_string_returns_none_for_invalid_utf8() {
+        let mut memory = TestMemoryMap::new();
+        memory.write(0x1000, &[0xff, 0xfe]).unwrap();
+
+        assert_eq!(
+            DcsBiosImpl::<MockSource, TestMemoryMap>::get_string(&memory, 0x1000, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn read_ignores_zero_length_records_without_underflow() {
+        let frame = [0x55, 0x55, 0x55, 0x55, 0x00, 0x10, 0x00, 0x00];
+        let source = MockSource::new(&frame);
+        let memory = TestMemoryMap::new();
+        let mut bios = DcsBiosImpl::new(source, memory);
+        let calls = RefCell::new(0usize);
+
+        let listener = Listener {
+            _phantom: PhantomData,
+            address: 0x1000..=0x1010,
+            func: |_, _: &TestMemoryMap| {
+                *calls.borrow_mut() += 1;
+            },
+        };
+
+        bios.read(&listener).unwrap();
+        assert_eq!(*calls.borrow(), 0);
     }
 
     #[test]

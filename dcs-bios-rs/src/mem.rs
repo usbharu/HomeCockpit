@@ -25,7 +25,13 @@ impl Default for VecMemoryMap {
 
 impl MemoryMap for VecMemoryMap {
     fn write(&mut self, address: u16, data: &[u8]) -> Result<RangeInclusive<u16>, Error> {
-        let start = address as usize;
+        if data.is_empty() {
+            // An inclusive range cannot represent an empty write; returning a
+            // reversed range (address..=address - 1) hides the invalid request.
+            return Err(Error::MemoryMapError());
+        }
+
+        let start = usize::from(address);
         let end = start
             .checked_add(data.len())
             .ok_or(Error::MemoryMapError())?;
@@ -44,13 +50,11 @@ impl MemoryMap for VecMemoryMap {
     }
 
     fn read(&self, range: RangeInclusive<u16>) -> Option<&[u8]> {
-        let start = *range.start() as usize;
-        let end = *range.end() as usize + 1;
+        let start = usize::from(*range.start());
+        let end = usize::from(*range.end()).checked_add(1)?;
         self.map.get(start..end)
     }
 }
-
-pub type HeaplessMemoryMap = VecMemoryMap;
 
 #[cfg(test)]
 mod tests {
@@ -73,5 +77,23 @@ mod tests {
         let mut memory = VecMemoryMap::new();
 
         assert!(memory.write(0xffff, &[0x38, 0x03]).is_err());
+    }
+
+    #[test]
+    fn write_rejects_empty_slices_instead_of_returning_a_reversed_range() {
+        let mut memory = VecMemoryMap::new();
+
+        assert!(memory.write(0x1000, &[]).is_err());
+        assert!(memory.write(0x0000, &[]).is_err());
+        assert!(memory.read(0x1000..=0x1000).is_none());
+    }
+
+    #[test]
+    fn write_accepts_the_last_address() {
+        let mut memory = VecMemoryMap::new();
+
+        let range = memory.write(0xffff, &[0x42]).unwrap();
+        assert_eq!(range, 0xffff..=0xffff);
+        assert_eq!(memory.read(0xffff..=0xffff), Some(&[0x42][..]));
     }
 }
