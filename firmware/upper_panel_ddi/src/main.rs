@@ -13,7 +13,7 @@ mod transport;
 
 use defmt::{debug, info, warn};
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select, select3};
 use embassy_rp::{
     Peri, bind_interrupts,
     gpio::{Input, Level, Output},
@@ -63,10 +63,9 @@ const BAUD_RATE: u32 = 115200;
 // Development-only USB identity. Replace before shipping production firmware.
 const USB_VENDOR_ID: u16 = 0xc0de;
 const USB_PRODUCT_ID: u16 = 0xcafe;
-const CONTROL_MATRIX_COLUMNS: u8 = 5;
-const CONTROL_MATRIX_ROWS: u8 = 8;
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
+const PROTOCOL_CHANNEL_CAPACITY: usize = 2;
 const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -76,7 +75,8 @@ static DEVICE_STATE: Mutex<CriticalSectionRawMutex, DeviceRuntimeState> =
 
 static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, FRAME_CHANNEL_CAPACITY> =
     Channel::new();
-static PROTOCOL_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 2> = Channel::new();
+static PROTOCOL_CHANNEL: Channel<CriticalSectionRawMutex, Frame, PROTOCOL_CHANNEL_CAPACITY> =
+    Channel::new();
 
 static RX_BUFFER_CELL: StaticCell<[u8; IMCP_RX_BUFFER_SIZE]> = StaticCell::new();
 static PARSER_FRAME_BUFFER_CELL: StaticCell<[u8; IMCP_FRAME_BUFFER_SIZE]> = StaticCell::new();
@@ -235,20 +235,29 @@ type ImcpClientType = ImcpClient<
     'static,
     'static,
     PriorityReceiver,
-    EmbassySender<'static, CriticalSectionRawMutex, 2>,
+    EmbassySender<'static, CriticalSectionRawMutex, PROTOCOL_CHANNEL_CAPACITY>,
 >;
+type ImcpWriteResult = Result<imcp::EncodedFrame, ImcpError<Infallible, Infallible>>;
 
 // The encoded frame is bounded by MAX_ENCODED_FRAME_SIZE; this enum stays on
 // the imcp_task stack only between select and write handling.
 #[allow(clippy::large_enum_variant)]
 enum WaitOutcome {
     Read(ReadEvent),
-    Write(Result<imcp::EncodedFrame, ImcpError<Infallible, Infallible>>),
+    Write(ImcpWriteResult),
     RetryDue,
 }
 
+fn earliest_deadline(first: Option<Instant>, second: Option<Instant>) -> Option<Instant> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, other) => other,
+    }
+}
+
 struct PriorityReceiver {
-    protocol: EmbassyReceiver<'static, CriticalSectionRawMutex, 2>,
+    protocol: EmbassyReceiver<'static, CriticalSectionRawMutex, PROTOCOL_CHANNEL_CAPACITY>,
     application: embassy_sync::channel::Receiver<
         'static,
         CriticalSectionRawMutex,
@@ -322,6 +331,8 @@ async fn imcp_task(
     let tx_sender = FRAME_CHANNEL.sender();
     let protocol_sender = PROTOCOL_CHANNEL.sender();
     let mut retry_deadline: Option<Instant> = None;
+    let mut write_backoff_deadline: Option<Instant> = None;
+    let mut read_backoff_deadline: Option<Instant> = None;
     let mut force_write = false;
 
     reset_device_runtime_state().await;
@@ -373,35 +384,74 @@ async fn imcp_task(
             continue;
         }
 
+        let now = Instant::now();
+        let read_backoff_active = match read_backoff_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                read_backoff_deadline = None;
+                false
+            }
+            None => false,
+        };
+        let write_backoff_active = match write_backoff_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                write_backoff_deadline = None;
+                false
+            }
+            None => false,
+        };
+        let read_allowed = !read_backoff_active;
         let pending_before = imcp.pending_response_count() != 0;
-        let retry_due = retry_deadline.is_none_or(|deadline| Instant::now() >= deadline);
-        let urgent_waiting = protocol_sender.free_capacity() == 0;
-        let can_write = if pending_before {
+        let retry_due = retry_deadline.is_none_or(|deadline| now >= deadline);
+        let urgent_waiting = protocol_sender.free_capacity() < PROTOCOL_CHANNEL_CAPACITY;
+        let can_write = if write_backoff_active {
+            false
+        } else if pending_before {
             force_write || urgent_waiting || retry_due
         } else {
             retry_deadline = None;
             true
         };
 
+        let mut next_wakeup = None;
+        if !read_allowed {
+            next_wakeup = earliest_deadline(next_wakeup, read_backoff_deadline);
+        }
+        if !can_write {
+            next_wakeup = earliest_deadline(
+                next_wakeup,
+                retry_deadline.filter(|deadline| *deadline > now),
+            );
+            next_wakeup = earliest_deadline(next_wakeup, write_backoff_deadline);
+        }
+
         let read = async {
-            if pending_read.is_pending() {
+            if pending_read.is_pending() || !read_allowed {
                 core::future::pending::<ReadEvent>().await
             } else {
                 imcp_transport.read(&mut read_buffer[..]).await
             }
         };
+        let write = async {
+            if can_write {
+                imcp.write_tick().await
+            } else {
+                core::future::pending::<ImcpWriteResult>().await
+            }
+        };
+        let timer = async {
+            if let Some(deadline) = next_wakeup {
+                Timer::at(deadline).await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
 
-        let outcome = if can_write {
-            match select(read, imcp.write_tick()).await {
-                Either::First(event) => WaitOutcome::Read(event),
-                Either::Second(result) => WaitOutcome::Write(result),
-            }
-        } else {
-            let deadline = retry_deadline.unwrap_or_else(Instant::now);
-            match select(read, Timer::at(deadline)).await {
-                Either::First(event) => WaitOutcome::Read(event),
-                Either::Second(()) => WaitOutcome::RetryDue,
-            }
+        let outcome = match select3(read, write, timer).await {
+            Either3::First(event) => WaitOutcome::Read(event),
+            Either3::Second(result) => WaitOutcome::Write(result),
+            Either3::Third(()) => WaitOutcome::RetryDue,
         };
 
         match outcome {
@@ -429,6 +479,8 @@ async fn imcp_task(
                 pending_read.clear();
                 deferred_hello = None;
                 retry_deadline = None;
+                write_backoff_deadline = None;
+                read_backoff_deadline = None;
                 force_write = false;
                 reset_device_runtime_state().await;
                 imcp.restart_client(device_identity.join_id)
@@ -440,6 +492,8 @@ async fn imcp_task(
                 pending_read.clear();
                 deferred_hello = None;
                 retry_deadline = None;
+                write_backoff_deadline = None;
+                read_backoff_deadline = None;
                 force_write = false;
                 reset_device_runtime_state().await;
                 imcp.restart_client(device_identity.join_id)
@@ -447,12 +501,18 @@ async fn imcp_task(
                     .unwrap_or_else(|e| warn!("UART restart error {:?}", e));
             }
             WaitOutcome::Read(ReadEvent::UartError) => {
-                warn!("UART transport read error");
+                // transport.rs already logged the read error; back off instead
+                // of spinning and flooding logs while UART stays unavailable.
+                read_backoff_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
             }
-            WaitOutcome::Read(ReadEvent::UsbIgnoredWhileFaulted) => {}
+            WaitOutcome::Read(ReadEvent::UsbIgnoredWhileFaulted) => {
+                // Faulted USB reads can complete on every poll; keep them paced.
+                read_backoff_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
+            }
             WaitOutcome::Write(Ok(encoded)) => match imcp_transport.write_frame(&encoded).await {
                 WriteEvent::Sent => {
                     info!("write {:?}", encoded);
+                    write_backoff_deadline = None;
                     let now = Instant::now();
                     let pending_after = imcp.pending_response_count() != 0;
                     if !pending_after {
@@ -471,6 +531,8 @@ async fn imcp_task(
                     pending_read.clear();
                     deferred_hello = None;
                     retry_deadline = None;
+                    write_backoff_deadline = None;
+                    read_backoff_deadline = None;
                     force_write = false;
                     reset_device_runtime_state().await;
                     imcp.restart_client(device_identity.join_id)
@@ -478,9 +540,9 @@ async fn imcp_task(
                         .unwrap_or_else(|e| warn!("UART restart error {:?}", e));
                 }
                 WriteEvent::UartError => {
-                    warn!("UART transport write error");
+                    // transport.rs already logged the UART write failure.
                     force_write = false;
-                    retry_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
+                    write_backoff_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
                 }
             },
             WaitOutcome::Write(Err(ImcpError::ProtocolError(
@@ -489,12 +551,13 @@ async fn imcp_task(
                 warn!("pending frame exhausted; dropping unacknowledged frame");
                 let _ = imcp.abandon_pending_set();
                 retry_deadline = None;
+                write_backoff_deadline = None;
                 force_write = false;
             }
             WaitOutcome::Write(Err(error)) => {
                 warn!("write error {:?}", error);
                 force_write = false;
-                retry_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
+                write_backoff_deadline = Instant::now().checked_add(CLIENT_RETRY_INTERVAL);
             }
             WaitOutcome::RetryDue => {}
         }
@@ -504,7 +567,12 @@ async fn imcp_task(
 async fn process_received_frames(
     imcp: &mut ImcpClientType,
     sender: &FrameSender,
-    protocol_sender: &embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, Frame, 2>,
+    protocol_sender: &embassy_sync::channel::Sender<
+        'static,
+        CriticalSectionRawMutex,
+        Frame,
+        PROTOCOL_CHANNEL_CAPACITY,
+    >,
     deferred_hello: &mut Option<Frame>,
     mut new_data: &[u8],
     device_id: u64,
@@ -560,11 +628,11 @@ fn enqueue_control_event(sender: &FrameSender, row: u8, column: u8, pressed: boo
         let Some(address) = state.address() else {
             return;
         };
-        let Some(control_id) = control_id_from_matrix_position(row, column, CONTROL_MATRIX_COLUMNS)
-        else {
+        let columns = u8::try_from(MATRIX_COLUMNS).unwrap_or(u8::MAX);
+        let Some(control_id) = control_id_from_matrix_position(row, column, columns) else {
             warn!(
                 "matrix position out of range row={} column={} columns={}",
-                row, column, CONTROL_MATRIX_COLUMNS
+                row, column, columns
             );
             return;
         };
@@ -599,7 +667,7 @@ fn device_descriptor() -> DeviceDescriptor {
         },
         capabilities: Capabilities {
             displays: 0,
-            controls: u16::from(CONTROL_MATRIX_ROWS) * u16::from(CONTROL_MATRIX_COLUMNS),
+            controls: u16::try_from(MATRIX_ROWS.saturating_mul(MATRIX_COLUMNS)).unwrap_or(u16::MAX),
             features: FEATURE_CONTROL_EVENTS,
         },
     }

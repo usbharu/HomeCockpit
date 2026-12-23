@@ -193,8 +193,12 @@ mod tests {
     #[test]
     fn consecutive_max_size_frames_drain_from_one_transport_read() {
         let mut data_payload = FramePayload::Data(Default::default());
+        assert!(
+            matches!(data_payload, FramePayload::Data(_)),
+            "Data payload"
+        );
         let FramePayload::Data(data) = &mut data_payload else {
-            panic!("Data payload");
+            return;
         };
         for _ in 0..128 {
             data.push(0xFE).unwrap();
