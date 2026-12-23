@@ -45,6 +45,7 @@ use imcp_embassy::{EmbassyReceiver, EmbassySender, new};
 use imcp_embedded::{ImcpEmbedded, RpUartCarrierSense};
 use static_cell::StaticCell;
 use transport::{ImcpTransport, ReadEvent, USB_MAX_PACKET_SIZE, WriteEvent};
+use upper_panel_ddi::matrix::{MATRIX_COLUMNS, MATRIX_ROWS, MatrixDebouncer, MatrixScan};
 use upper_panel_ddi::packetization::{
     FRAME_CHANNEL_CAPACITY, IMCP_FRAME_BUFFER_SIZE, IMCP_RX_BUFFER_SIZE, PendingRead,
     TRANSPORT_RX_CHUNK_SIZE, can_enqueue_control_event,
@@ -61,7 +62,7 @@ const CONTROL_MATRIX_ROWS: u8 = 8;
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-static RESULT: Mutex<CriticalSectionRawMutex, [[Level; 5]; 8]> = Mutex::new([[Level::Low; 5]; 8]);
+static RESULT: Mutex<CriticalSectionRawMutex, MatrixScan> = Mutex::new(MatrixScan::new());
 static DEVICE_STATE: Mutex<CriticalSectionRawMutex, DeviceRuntimeState> =
     Mutex::new(DeviceRuntimeState::new());
 
@@ -157,8 +158,6 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(scan_matrix(inputs, outputs).expect("failed spawn scan_matrix"));
 
-    let mut old: [[Level; 5]; 8] = [[Level::Low; 5]; 8];
-
     let mut config = Config::default();
     config.baudrate = BAUD_RATE;
 
@@ -193,31 +192,23 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(imcp_task(imcp, imcp_transport, device_identity).expect("failed spawn imcp_task"));
 
+    let mut debouncer = MatrixDebouncer::new();
+    let mut last_cycle = 0u32;
     loop {
-        if let Ok(g) = RESULT.try_lock() {
-            for (r_index, (g_row, o_row)) in g.iter().zip(old.iter()).enumerate() {
-                let Ok(row_index) = u8::try_from(r_index) else {
-                    warn!("matrix row index does not fit in a u8: {}", r_index);
-                    continue;
-                };
-
-                for (c_index, (g_col, o_col)) in g_row.iter().zip(o_row.iter()).enumerate() {
-                    if g_col != o_col {
-                        info!("r:{} c{} {} → {}", r_index, c_index, o_col, g_col);
-                        let Ok(column_index) = u8::try_from(c_index) else {
-                            warn!("matrix column index does not fit in a u8: {}", c_index);
-                            continue;
-                        };
-                        enqueue_control_event(
-                            &sender2,
-                            row_index,
-                            column_index,
-                            bool::from(*g_col),
-                        );
-                    }
-                }
-            }
-            old = *g;
+        let scan = RESULT.try_lock().ok().map(|result| *result);
+        if let Some(scan) = scan
+            && scan.cycle() != last_cycle
+        {
+            last_cycle = scan.cycle();
+            debouncer.update(scan.keys(), |row_index, column_index, pressed| {
+                info!(
+                    "r:{} c{} {}",
+                    row_index,
+                    column_index,
+                    if pressed { "pressed" } else { "released" }
+                );
+                enqueue_control_event(&sender2, row_index, column_index, pressed);
+            });
         }
         Timer::after_millis(5).await;
     }
@@ -287,19 +278,22 @@ async fn usb_task(mut usb: UsbDeviceType) -> ! {
 #[embassy_executor::task]
 async fn scan_matrix(inputs: [Input<'static>; 5], mut outputs: [Output<'static>; 8]) {
     loop {
-        for (index, ele) in outputs.iter_mut().enumerate() {
-            ele.set_high();
+        let mut keys = [[false; MATRIX_COLUMNS]; MATRIX_ROWS];
+        for (row_index, output) in outputs.iter_mut().enumerate() {
+            output.set_high();
 
             Timer::after_millis(1).await;
 
-            for (index2, ele) in inputs.iter().enumerate() {
-                if let Ok(mut g) = RESULT.try_lock() {
-                    g[index][index2] = ele.level();
-                }
+            for (column_index, input) in inputs.iter().enumerate() {
+                keys[row_index][column_index] = bool::from(input.level());
             }
 
-            ele.set_low();
+            output.set_low();
             Timer::after_millis(1).await;
+        }
+
+        if let Ok(mut result) = RESULT.try_lock() {
+            result.replace(keys);
         }
     }
 }
