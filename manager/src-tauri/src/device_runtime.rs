@@ -1483,17 +1483,9 @@ pub(crate) fn run_endpoint_listener_session(
         )
     })?;
     let _ = port.clear(serialport::ClearBuffer::All);
-    if *failure_logged {
+    let reconnected = *failure_logged;
+    if reconnected {
         *failure_logged = false;
-        state.push_log(
-            app,
-            "INFO",
-            "devices",
-            format!(
-                "Endpoint {} reconnected; listening for HCP events.",
-                endpoint.address
-            ),
-        );
     }
 
     let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
@@ -1512,7 +1504,14 @@ pub(crate) fn run_endpoint_listener_session(
         app,
         "INFO",
         "devices",
-        format!("Listening for HCP events on {}.", endpoint.address),
+        if reconnected {
+            format!(
+                "Endpoint {} reconnected; listening for HCP events.",
+                endpoint.address
+            )
+        } else {
+            format!("Listening for HCP events on {}.", endpoint.address)
+        },
     );
 
     while !stop.load(Ordering::Relaxed) {

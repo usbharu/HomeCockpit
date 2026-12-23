@@ -663,9 +663,7 @@ pub(crate) fn apply_dcsbios_memory_updates(
     memory_map: Arc<Mutex<DcsBiosMemoryStore>>,
     updates: &[DcsBiosMemoryUpdate],
 ) -> Result<(), String> {
-    let mut memory_map = memory_map
-        .lock()
-        .map_err(|_| "DCS-BIOS memory map lock is poisoned.".to_string())?;
+    let mut memory_map = lock_or_recover(&memory_map);
     for update in updates {
         memory_map.write_update(update)?;
     }
@@ -825,9 +823,7 @@ pub(crate) fn update_overlaps_aircraft_name(update: &DcsBiosMemoryUpdate) -> boo
 pub(crate) fn extract_aircraft_name_from_memory(
     memory_map: &Arc<Mutex<DcsBiosMemoryStore>>,
 ) -> Result<Option<String>, String> {
-    let memory_map = memory_map
-        .lock()
-        .map_err(|_| "DCS-BIOS memory map lock is poisoned.".to_string())?;
+    let memory_map = lock_or_recover(memory_map);
     let end_address = DCS_BIOS_AIRCRAFT_NAME_ADDRESS
         .saturating_add(DCS_BIOS_AIRCRAFT_NAME_LENGTH as u16)
         .saturating_sub(1);

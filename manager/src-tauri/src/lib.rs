@@ -384,6 +384,7 @@ pub struct RuntimeState {
     mcp_config: Mutex<McpConfig>,
     mcp_status: Mutex<McpStatus>,
     mcp_server: Mutex<Option<mcp::McpServerHandle>>,
+    mcp_lifecycle_lock: Mutex<()>,
     config: Mutex<DcsBiosConnectionConfig>,
     status: Mutex<DcsBiosStatus>,
     adapter_catalog: AdapterCatalog,
@@ -423,6 +424,7 @@ impl RuntimeState {
             mcp_config: Mutex::new(McpConfig::default()),
             mcp_status: Mutex::new(McpStatus::default()),
             mcp_server: Mutex::new(None),
+            mcp_lifecycle_lock: Mutex::new(()),
             config: Mutex::new(DcsBiosConnectionConfig::default()),
             status: Mutex::new(DcsBiosStatus::default()),
             adapter_catalog: AdapterCatalog::builtin(),
@@ -571,6 +573,7 @@ impl RuntimeState {
         if config.port == 0 {
             return Err("MCP port must be 1..65535.".to_string());
         }
+        let _mcp_lifecycle_guard = lock_or_recover(&self.mcp_lifecycle_lock);
         let previous = lock_or_recover(&self.mcp_config).clone();
         let server_running = lock_or_recover(&self.mcp_server)
             .as_ref()
@@ -1729,7 +1732,15 @@ async fn refresh_devices(
     app: AppHandle,
     runtime: Arc<RuntimeState>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
-    runtime.stop_endpoint_listeners(&app);
+    {
+        let stop_runtime = runtime.clone();
+        let stop_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            stop_runtime.stop_endpoint_listeners(&stop_app)
+        })
+        .await
+        .map_err(|error| format!("Failed to join endpoint stop task: {error}"))?;
+    }
     let endpoints = lock_or_recover(&runtime.device_endpoints).clone();
     let endpoints = sanitize_device_endpoints(endpoints);
     let count_endpoints = endpoints.len();
@@ -1747,7 +1758,15 @@ async fn refresh_devices(
 
     let count_devices = devices.len();
     let devices = runtime.set_devices(&app, devices);
-    runtime.restart_endpoint_listeners(&app)?;
+    {
+        let restart_runtime = runtime.clone();
+        let restart_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            restart_runtime.restart_endpoint_listeners(&restart_app)
+        })
+        .await
+        .map_err(|error| format!("Failed to join endpoint restart task: {error}"))??;
+    }
     runtime.push_log(
         &app,
         "INFO",

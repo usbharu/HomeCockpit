@@ -48,6 +48,27 @@ impl Drop for McpServerHandle {
     }
 }
 
+fn classify_mcp_server_exit(cancelled: bool, serve_error: Option<String>) -> Option<String> {
+    if cancelled {
+        return None;
+    }
+    Some(match serve_error {
+        Some(error) => format!("MCP server failed: {error}"),
+        None => "MCP server exited unexpectedly.".to_string(),
+    })
+}
+
+fn mcp_abnormal_exit_message(
+    cancelled: bool,
+    serve_error: Option<String>,
+    current: Option<&McpServerHandle>,
+    exited: &Arc<AtomicBool>,
+) -> Option<String> {
+    let message = classify_mcp_server_exit(cancelled, serve_error)?;
+    let is_current = current.is_some_and(|handle| Arc::ptr_eq(&handle.exited, exited));
+    is_current.then_some(message)
+}
+
 #[derive(Clone)]
 struct McpHandler {
     app: AppHandle,
@@ -736,6 +757,7 @@ pub fn start(
     let exited = Arc::new(AtomicBool::new(false));
     let exited_for_task = exited.clone();
     let (done_sender, done) = std::sync::mpsc::channel();
+    let (setup_sender, setup_receiver) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let config = server_config(port, cancel.child_token());
     let handler = McpHandler {
         app: app.clone(),
@@ -748,18 +770,12 @@ pub fn start(
     );
     tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => listener,
+            Ok(listener) => {
+                let _ = setup_sender.send(Ok(()));
+                listener
+            }
             Err(error) => {
-                let message = format!("MCP listener setup failed: {error}");
-                state.set_mcp_status(
-                    &app,
-                    McpStatus {
-                        state: "error".to_string(),
-                        url: None,
-                        error: Some(message.clone()),
-                    },
-                );
-                state.push_log(&app, "ERROR", "mcp", &message);
+                let _ = setup_sender.send(Err(format!("MCP listener setup failed: {error}")));
                 exited_for_task.store(true, Ordering::Release);
                 let _ = done_sender.send(());
                 return;
@@ -769,13 +785,14 @@ pub fn start(
         let serve_result = axum::serve(listener, router)
             .with_graceful_shutdown(cancel_for_shutdown.cancelled_owned())
             .await;
-        let abnormal_exit = match serve_result {
-            Err(error) => Some(format!("MCP server failed: {error}")),
-            Ok(()) if !cancel_for_server.is_cancelled() => {
-                Some("MCP server exited unexpectedly.".to_string())
-            }
-            Ok(()) => None,
-        };
+        let serve_error = serve_result.err().map(|error| error.to_string());
+        let current = lock_or_recover(&state.mcp_server);
+        let abnormal_exit = mcp_abnormal_exit_message(
+            cancel_for_server.is_cancelled(),
+            serve_error,
+            current.as_ref(),
+            &exited_for_task,
+        );
         if let Some(message) = abnormal_exit {
             state.set_mcp_status(
                 &app,
@@ -787,9 +804,18 @@ pub fn start(
             );
             state.push_log(&app, "ERROR", "mcp", &message);
         }
+        drop(current);
         exited_for_task.store(true, Ordering::Release);
         let _ = done_sender.send(());
     });
+    match setup_receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            cancel.cancel();
+            return Err(format!("MCP listener setup timed out: {error}"));
+        }
+    }
     Ok(McpServerHandle {
         cancel,
         exited,
@@ -1095,6 +1121,81 @@ mod tests {
         assert!(handle.is_running());
         exited.store(true, Ordering::Release);
         assert!(!handle.is_running());
+    }
+
+    #[test]
+    fn mcp_abnormal_exit_ignores_cancelled_and_replaced_handles() {
+        let active_exited = Arc::new(AtomicBool::new(false));
+        let replaced_exited = Arc::new(AtomicBool::new(false));
+        let (_active_sender, active_done) = std::sync::mpsc::channel();
+        let active_handle = McpServerHandle {
+            cancel: CancellationToken::new(),
+            exited: active_exited.clone(),
+            done: active_done,
+        };
+        let (_replaced_sender, replaced_done) = std::sync::mpsc::channel();
+        let replaced_handle = McpServerHandle {
+            cancel: CancellationToken::new(),
+            exited: replaced_exited.clone(),
+            done: replaced_done,
+        };
+        let mut status = McpStatus {
+            state: "listening".to_string(),
+            url: Some("http://127.0.0.1:8765/mcp".to_string()),
+            error: None,
+        };
+        let apply_abnormal_exit = |decision: Option<String>, status: &mut McpStatus| {
+            if let Some(message) = decision {
+                *status = McpStatus {
+                    state: "error".to_string(),
+                    url: None,
+                    error: Some(message),
+                };
+            }
+        };
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(
+                true,
+                Some("cancelled".to_string()),
+                Some(&active_handle),
+                &active_exited,
+            ),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(
+                false,
+                Some("old task".to_string()),
+                Some(&replaced_handle),
+                &active_exited,
+            ),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(false, None, None, &replaced_exited),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        assert_eq!(
+            mcp_abnormal_exit_message(
+                false,
+                Some("boom".to_string()),
+                Some(&active_handle),
+                &active_exited
+            ),
+            Some("MCP server failed: boom".to_string())
+        );
+        assert_eq!(
+            mcp_abnormal_exit_message(false, None, Some(&active_handle), &active_exited),
+            Some("MCP server exited unexpectedly.".to_string())
+        );
+        assert_eq!(classify_mcp_server_exit(true, None), None);
     }
 
     #[test]
