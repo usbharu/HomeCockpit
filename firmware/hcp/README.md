@@ -283,24 +283,28 @@ let bytes = encode_set_packet(&request_hello)?;
 Manager 側には Hub を root とする child 列挙・gateway 相関処理がありますが、実機 Hub の
 firmware 実装は別途用意する前提です。
 
-想定するワイヤ上の振る舞い:
+想定するワイヤ上の振る舞いと、現時点の Manager 実装:
 
 - Hub は Manager から見ると 1 つの IMCP endpoint（root）として接続し、自身の `DeviceHello`
   （`device_kind = ImcpHub`）を返します。`device_id` は Hub 固有の安定 ID です。
-- Hub は配下の child device の IMCP/HCP フレームを中継します。Manager は Hub の root
-  address に対して、master `0x01` から `Set` で
-  `ControlEvent { control_id: CONTROL_ID_REQUEST_DEVICE_HELLO, event: RequestDeviceHello }`
-  をユニキャスト送信し、child の `DeviceHello` 応答を同じ接続上で受け取ります。
-  Manager は child の応答フレームに ACK を返します。
-- child の `Join` / `SetAddress` / `Data` / `Set` も Hub 経由で中継されます。Manager は
-  child の `Join` を観測してアドレスを割り当て、その `SetAddress` を返します。child の
-  `assigned_address` と `DeviceHello.device_id` の組み合わせから gateway を相関します。
+  `protocol_version` は他の HCP デバイスと同じく `APP_PROTOCOL_VERSION`（v2）と一致必須です。
+- 初期プローブの `enumerate_children_via_hub` は Hub の root address へ master `0x01` から
+  `Set` で `ControlEvent { control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+  event: RequestDeviceHello }` をユニキャスト送信し、`IMCP_CHILD_ENUMERATION_TIMEOUT` 内に
+  受信した `Set` の `DeviceHello` を調べます。`probed.device_id != hub.device_id` の
+  `DeviceHello` はその Hub の child として列挙し、応答フレームに ACK を返します。この
+  初期プローブは `Join` / `SetAddress` を処理しません。
+- 常時リスナーの `run_endpoint_listener_session` は、`from_address == 0x00` の `Join` を
+  観測すると master として child 用アドレスを割り当てて `SetAddress` を返し、pending な
+  Hub discovery 文脈へ記録します。`Set` の `DeviceHello` には ACK を返し、gateway 相関は
+  `gateway_for_device_hello` が `previous_gateway == Some(&pending_gateway)` を満たす場合
+  だけ成立します。したがって、既知の同一 gateway を持たない新規 `device_id` は
+  `"hub-child"` ではなく `"direct"` として扱われます（Hub 自身は `"hub"`）。
 - アドレス空間は Hub 自身と child で IMCP の client アドレス `0x02..=0xFE` を共有します。
   `0x00`（未割り当て）、`0x01`（master）、`0xFF`（broadcast）は予約値です。Hub は
   自身と child が同じアドレスを使わないよう、Manager の割り当てを尊重する必要があります。
 - Hub の `Capabilities`（displays / controls / features）は Hub 自体の能力を表し、child の
   能力は child の `DeviceHello` 側で通知します。
-- `protocol_version` は他の HCP デバイスと同じく `APP_PROTOCOL_VERSION`（v2）と一致必須です。
 - 専用 Hub firmware crate が未実装の間、Hub 経路の実機検証は Hub hardware / firmware の
   所在と version を確認してから計画してください。Manager の Hub 列挙ロジックは
   `DeviceKind::ImcpHub` を返す互換デバイスに対してのみ有効です。
@@ -314,4 +318,6 @@ firmware 実装は別途用意する前提です。
 - producer（Manager, firmware, mock, CLI）と consumer は同一コミットで v2 へ移行します。
 - 将来の拡張では、既存タグを維持したまま新タグや新 kind を追加し、未知タグを拒否します。
 - `DeviceKind::Unknown(id)` により、未知のデバイス種別でも `DeviceHello` を損失なく中継できます。
+  ただし `0x0000..=0x0002` は既知種別の予約 wire ID であり、`Unknown` にこれらを入れた値は
+  エンコード時に `Serialize` エラーとして拒否されます。
 - IMCP 自体の frame type や ACK 挙動は HCP では変更しません。

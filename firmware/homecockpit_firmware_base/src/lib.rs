@@ -20,11 +20,18 @@ pub enum FirmwareBaseError {
     InvalidAddress(u8),
 }
 
+/// Per-device runtime state for IMCP addressing and HCP sequencing.
+///
+/// `last_display_seq` is a single sequence value for the whole device, not one
+/// value per `DisplayTarget`; all `Screen` and `Indicator` updates share the
+/// same monotonic sequence space and stale-filter state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct DeviceRuntimeState {
     address: Option<u8>,
     next_control_seq: u16,
+    /// Last accepted `DisplayData.seq` for this device (shared across all
+    /// `DisplayTarget` values). Reset to `None` on assign and release.
     last_display_seq: Option<u16>,
 }
 
@@ -41,6 +48,12 @@ impl DeviceRuntimeState {
         self.address
     }
 
+    /// Assign a client address in `0x02..=0xFE`.
+    ///
+    /// Reserved values (`0x00`, `0x01`, `0xFF`) return
+    /// `FirmwareBaseError::InvalidAddress` without changing state. A successful
+    /// assignment resets both `next_control_seq` and the device-wide
+    /// `last_display_seq`.
     pub fn assign_address(&mut self, address: u8) -> Result<(), FirmwareBaseError> {
         if !is_client_address(address) {
             return Err(FirmwareBaseError::InvalidAddress(address));
@@ -51,6 +64,10 @@ impl DeviceRuntimeState {
         Ok(())
     }
 
+    /// Release the assigned address and reset both sequence states.
+    ///
+    /// Returns `None` when the device is not assigned. The device-wide
+    /// `last_display_seq` is cleared whenever an address is released.
     pub fn release_address(&mut self) -> Option<u8> {
         let address = self.address.take()?;
         self.next_control_seq = 0;
@@ -68,6 +85,12 @@ impl DeviceRuntimeState {
         Ok(seq)
     }
 
+    /// Apply the device-wide display sequence check.
+    ///
+    /// All `DisplayTarget` variants (`Screen` and `Indicator`) share this one
+    /// `last_display_seq`; a newer sequence supersedes the previous accepted
+    /// sequence for the device as a whole, and only an accepted update advances
+    /// it.
     pub fn accept_display_data(&mut self, display: &DisplayData) -> bool {
         let accepted = self
             .last_display_seq
@@ -118,6 +141,15 @@ pub fn control_id_from_matrix_position(row: u8, column: u8, columns: u8) -> Opti
         .checked_add(u16::from(column))
 }
 
+/// Assign the runtime address from a `SetAddress` frame.
+///
+/// Precondition: callers pass only frames that have already been accepted by
+/// `imcp::ImcpClient::read_tick` for the current client state (`NotReady`,
+/// `Joining(own_id)`, or `Ready`) and whose `SetAddress.id` matched the
+/// expected join/session id. This helper keeps the existing API compatible
+/// while re-validating the master source, unassigned destination
+/// (`Address::Unicast(0x00)`), payload kind, and the `0x02..=0xFE` client
+/// address range. Frames failing those checks return `None` unchanged.
 pub fn try_assign_address_from_frame(state: &mut DeviceRuntimeState, frame: &Frame) -> Option<u8> {
     if frame.from_address() != IMCP_MASTER_ADDRESS {
         return None;
@@ -195,6 +227,11 @@ pub struct AppliedDisplay {
 /// Direct connections have no hub that rewrites the source address, so these
 /// application commands apply only when the frame comes from the IMCP master.
 /// IMCP itself still delivers `Data` and `Set` from other stations.
+///
+/// Destination filtering (broadcast or unicast to this device's assigned
+/// address) is performed before calling by `ImcpClient::read_tick`; this
+/// effect type only records master-originated application commands for an
+/// already-addressed device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct MasterApplicationEffect {
@@ -211,11 +248,17 @@ impl MasterApplicationEffect {
     }
 }
 
+/// Apply master-originated application commands to an assigned device.
+///
+/// Destination filtering (broadcast or unicast to the assigned address) is
+/// expected to have been performed by `ImcpClient::read_tick` before this call.
+/// This function early-returns when the source is not the IMCP master or when
+/// no address is assigned, avoiding HCP payload decoding in that case.
 pub fn apply_master_application_frame(
     state: &mut DeviceRuntimeState,
     frame: &Frame,
 ) -> MasterApplicationEffect {
-    if frame.from_address() != IMCP_MASTER_ADDRESS {
+    if frame.from_address() != IMCP_MASTER_ADDRESS || state.address().is_none() {
         return MasterApplicationEffect::none();
     }
 
@@ -226,13 +269,11 @@ pub fn apply_master_application_frame(
             event: ControlValue::RequestDeviceHello,
             ..
         })) = decode_set_packet(payload.as_slice())
-        && state.address().is_some()
     {
         effect.queue_device_hello = true;
     }
 
     if let FramePayload::Data(payload) = frame.payload()
-        && state.address().is_some()
         && let Ok(data) = decode_data_packet(payload.as_slice())
     {
         let accepted = state.accept_display_data(&data);
@@ -466,6 +507,19 @@ mod tests {
         }
 
         state.assign_address(0x02).unwrap();
+        assert_eq!(state.take_next_control_seq().unwrap(), 0);
+        let display = hcp::DisplayData {
+            seq: 9,
+            target: hcp::DisplayTarget::Screen(0),
+            payload: hcp::DisplayPayload::Bytes {
+                encoding: hcp::ByteEncoding::Utf8Text,
+                data: Default::default(),
+            },
+        };
+        assert!(state.accept_display_data(&display));
+        assert_eq!(state.next_control_seq, 1);
+        assert_eq!(state.last_display_seq, Some(9));
+
         assert_eq!(
             state.assign_address(0x00),
             Err(FirmwareBaseError::InvalidAddress(0x00))
@@ -479,9 +533,13 @@ mod tests {
             Err(FirmwareBaseError::InvalidAddress(0xFF))
         );
         assert_eq!(state.address(), Some(0x02));
+        assert_eq!(state.next_control_seq, 1);
+        assert_eq!(state.last_display_seq, Some(9));
 
         assert_eq!(state.assign_address(0xFE), Ok(()));
         assert_eq!(state.address(), Some(0xFE));
+        assert_eq!(state.next_control_seq, 0);
+        assert_eq!(state.last_display_seq, None);
     }
 
     #[test]
@@ -497,6 +555,17 @@ mod tests {
         );
         assert_eq!(
             try_assign_address_from_frame(&mut state, &wrong_source),
+            None
+        );
+        assert_eq!(state.address(), None);
+
+        let non_set_address = Frame::new(
+            Address::Unicast(0x00),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::Ping,
+        );
+        assert_eq!(
+            try_assign_address_from_frame(&mut state, &non_set_address),
             None
         );
         assert_eq!(state.address(), None);
@@ -547,6 +616,18 @@ mod tests {
 
     #[test]
     fn release_address_requires_matching_unicast_destination() {
+        let mut unassigned = DeviceRuntimeState::new();
+        let unassigned_release = Frame::new(
+            Address::Unicast(0x00),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x00),
+        );
+        assert_eq!(
+            try_release_address_from_frame(&mut unassigned, &unassigned_release),
+            None
+        );
+        assert_eq!(unassigned.address(), None);
+
         let mut state = DeviceRuntimeState::new();
         state.assign_address(0x22).unwrap();
 
