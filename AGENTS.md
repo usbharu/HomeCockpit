@@ -28,7 +28,6 @@
 | HCP application protocol | [`firmware/hcp/README.md`](firmware/hcp/README.md)、[`firmware/hcp/src/lib.rs`](firmware/hcp/src/lib.rs) |
 | firmware 共通処理 | [`firmware/homecockpit_firmware_base/README.md`](firmware/homecockpit_firmware_base/README.md) |
 | Upper Panel DDI firmware | [`firmware/upper_panel_ddi/README.md`](firmware/upper_panel_ddi/README.md)、[`firmware/upper_panel_ddi/.cargo/config.toml`](firmware/upper_panel_ddi/.cargo/config.toml) |
-| Pico 2 bring-up | [`firmware/pico2_blinky/README.md`](firmware/pico2_blinky/README.md) |
 | DCS-BIOS library | [`dcs-bios-rs/src/lib.rs`](dcs-bios-rs/src/lib.rs)、[`dcs-bios-rs/src/import.rs`](dcs-bios-rs/src/import.rs) |
 | IMCP CLI | [`utils/imcp-cli/src/main.rs`](utils/imcp-cli/src/main.rs) |
 | Manager | [`manager/AGENTS.md`](manager/AGENTS.md) |

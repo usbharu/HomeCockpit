@@ -18,10 +18,7 @@
 | [`hcp/`](hcp/) | HCP application protocol。board非依存、`no_std` | [`hcp/README.md`](hcp/README.md)、[`hcp/Cargo.toml`](hcp/Cargo.toml) |
 | [`homecockpit_firmware_base/`](homecockpit_firmware_base/) | 共通runtime helper。board固有GPIOを置かない | [`homecockpit_firmware_base/README.md`](homecockpit_firmware_base/README.md)、[`homecockpit_firmware_base/Cargo.toml`](homecockpit_firmware_base/Cargo.toml) |
 | [`upper_panel_ddi/`](upper_panel_ddi/) | Upper Panel DDIの実機firmware | [`upper_panel_ddi/README.md`](upper_panel_ddi/README.md)、[`upper_panel_ddi/Cargo.toml`](upper_panel_ddi/Cargo.toml)、[`upper_panel_ddi/.cargo/config.toml`](upper_panel_ddi/.cargo/config.toml)、[`upper_panel_ddi/memory.x`](upper_panel_ddi/memory.x) |
-| [`pico2_blinky/`](pico2_blinky/) | Pico 2 bring-up用の独立firmware | [`pico2_blinky/README.md`](pico2_blinky/README.md)、[`pico2_blinky/Cargo.toml`](pico2_blinky/Cargo.toml)、[`pico2_blinky/.cargo/config.toml`](pico2_blinky/.cargo/config.toml)、[`pico2_blinky/memory.x`](pico2_blinky/memory.x) |
 | [`lib/`](lib/) | Embassy / Trouble submoduleとCYW43 firmware blob | [`../.gitmodules`](../.gitmodules)、[`lib/cyw43-firmware/README.md`](lib/cyw43-firmware/README.md) |
-
-`test/` はfirmware配下ではなくrepository rootの独立したhardware experimentです。対象をcrate名だけで推測せず、[`../test/Cargo.toml`](../test/Cargo.toml) と [`../test/.cargo/config.toml`](../test/.cargo/config.toml) を別途確認してください。
 
 ## 実機書き込み前に確定する情報
 
