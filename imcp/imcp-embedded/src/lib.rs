@@ -2,7 +2,9 @@
 
 use core::{error::Error, fmt::Display};
 
-use embassy_time::{Duration, Timer};
+#[cfg(feature = "embassy-rp")]
+use embassy_time::Instant;
+use embassy_time::{Duration, Timer, with_timeout};
 use embedded_hal::digital::OutputPin;
 use embedded_io_async::{ErrorType, Read, Write};
 
@@ -14,12 +16,15 @@ use embedded_io_async::{BufRead, ReadReady};
 /// Largest accepted baud rate. Higher rates would leave no whole-microsecond
 /// byte time and make idle timing meaningless.
 pub const MAX_BAUD_RATE: u32 = 10_000_000;
+/// Maximum encoded IMCP frame size (`MAX_ENCODED_FRAME_SIZE` in imcp).
+const MAX_ENCODED_FRAME_BYTES: u64 = 278;
 const BUS_IDLE_TIMEOUT_PERIODS: u64 = 64;
 const MIN_BUS_IDLE_TIMEOUT_US: u64 = 1_000;
-#[cfg(feature = "embassy-rp")]
-const TX_COMPLETION_POLL_INTERVAL_US: u64 = 1;
-#[cfg(feature = "embassy-rp")]
-const TX_COMPLETION_TIMEOUT_US: u64 = 100_000;
+const MAX_BUS_IDLE_TIMEOUT_US: u64 = 10_000_000;
+const TX_COMPLETION_BYTE_TIMES: u64 = 64;
+const MIN_TX_COMPLETION_TIMEOUT_US: u64 = 10_000;
+const MIN_TX_POLL_INTERVAL_US: u64 = 10;
+const MAX_TX_POLL_INTERVAL_US: u64 = 1_000;
 
 /// Error for carrier-sense and TX-completion waits. `Timeout` is explicit so
 /// a stuck bus or unread RX stream cannot block the caller forever.
@@ -39,9 +44,17 @@ pub trait CarrierSenseUart: Read + Write {
     ) -> Result<(), BusWaitError<Self::Error>>;
 
     /// Wait until the UART reports the last queued byte has left the
-    /// transmitter. The default falls back to flushing the embedded-io writer.
-    async fn wait_tx_complete(&mut self) -> Result<(), BusWaitError<Self::Error>> {
-        Write::flush(self).await.map_err(BusWaitError::Uart)
+    /// transmitter. The default falls back to flushing the embedded-io writer
+    /// under a finite timeout.
+    async fn wait_tx_complete(
+        &mut self,
+        timeout_us: u64,
+        _poll_interval_us: u64,
+    ) -> Result<(), BusWaitError<Self::Error>> {
+        with_timeout(Duration::from_micros(timeout_us), Write::flush(self))
+            .await
+            .map_err(|_| BusWaitError::Timeout)?
+            .map_err(BusWaitError::Uart)
     }
 }
 
@@ -53,8 +66,12 @@ where
     uart: U,
     de_pin: Option<D>,
     byte_time_micro: u64,
+    idle_for_micro: u64,
     tx_finish_margin_micro: u64,
     bus_idle_timeout_micro: u64,
+    tx_completion_timeout_micro: u64,
+    write_timeout_micro: u64,
+    tx_poll_interval_micro: u64,
 }
 
 struct DeGuard<'a, D: OutputPin> {
@@ -105,13 +122,23 @@ where
             return Err(ImcpEmbeddedError::InvalidBaudRate);
         }
 
-        let byte_time_us: u64 = (1_000_000u64 * 10) / u64::from(baud_rate);
+        let byte_time_us: u64 = (1_000_000u64 * 10).div_ceil(u64::from(baud_rate)).max(1);
         // マージンも設定 (例: 1バイト分)
-        let tx_finish_margin_us = byte_time_us.max(1);
-        let idle_for_us = tx_finish_margin_us + (tx_finish_margin_us / 2);
-        let bus_idle_timeout_us = idle_for_us
-            .saturating_mul(BUS_IDLE_TIMEOUT_PERIODS)
-            .max(MIN_BUS_IDLE_TIMEOUT_US);
+        let tx_finish_margin_us = byte_time_us;
+        let idle_for_us = byte_time_us + (byte_time_us / 2);
+        let encoded_frame_time_us = byte_time_us.saturating_mul(MAX_ENCODED_FRAME_BYTES);
+        let bus_idle_timeout_us = encoded_frame_time_us
+            .saturating_mul(2)
+            .max(idle_for_us.saturating_mul(BUS_IDLE_TIMEOUT_PERIODS))
+            .clamp(MIN_BUS_IDLE_TIMEOUT_US, MAX_BUS_IDLE_TIMEOUT_US);
+        let tx_completion_timeout_us = byte_time_us
+            .saturating_mul(TX_COMPLETION_BYTE_TIMES)
+            .max(MIN_TX_COMPLETION_TIMEOUT_US);
+        let write_timeout_us = encoded_frame_time_us
+            .saturating_add(tx_completion_timeout_us)
+            .max(tx_completion_timeout_us);
+        let tx_poll_interval_us =
+            (byte_time_us / 4).clamp(MIN_TX_POLL_INTERVAL_US, MAX_TX_POLL_INTERVAL_US);
 
         // 初期状態を受信モードに設定
         if let Some(ref mut pin) = de_pin {
@@ -121,9 +148,13 @@ where
         Ok(Self {
             uart,
             de_pin,
-            byte_time_micro: byte_time_us.max(1),
+            byte_time_micro: byte_time_us,
+            idle_for_micro: idle_for_us,
             tx_finish_margin_micro: tx_finish_margin_us,
             bus_idle_timeout_micro: bus_idle_timeout_us,
+            tx_completion_timeout_micro: tx_completion_timeout_us,
+            write_timeout_micro: write_timeout_us,
+            tx_poll_interval_micro: tx_poll_interval_us,
         })
     }
 }
@@ -152,7 +183,7 @@ where
 
         self.uart
             .wait_bus_idle(
-                self.byte_time_micro + (self.byte_time_micro / 2),
+                self.idle_for_micro,
                 (self.byte_time_micro / 8).max(1),
                 self.bus_idle_timeout_micro,
             )
@@ -163,16 +194,30 @@ where
             })?;
 
         // 2. 送信モードに設定 (DE=HIGH). The guard restores DE=LOW on every
-        // return path and when this write future is cancelled.
+        // return path when this write future is cancelled or times out.
         let mut de_guard = self.de_pin.as_mut().map(DeGuard::new);
         if let Some(guard) = de_guard.as_mut() {
             guard.set_high().map_err(ImcpEmbeddedError::Pin)?;
         }
 
         // 3. 内部の UART を使ってデータを送信
-        let write_result = Write::write_all(&mut self.uart, buf).await;
+        let write_result = with_timeout(
+            Duration::from_micros(self.write_timeout_micro),
+            Write::write_all(&mut self.uart, buf),
+        )
+        .await;
+        let write_result: Result<(), BusWaitError<U::Error>> = match write_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(BusWaitError::Uart(error)),
+            Err(_) => Err(BusWaitError::Timeout),
+        };
         let tx_result: Result<(), BusWaitError<U::Error>> = if write_result.is_ok() {
-            self.uart.wait_tx_complete().await
+            self.uart
+                .wait_tx_complete(
+                    self.tx_completion_timeout_micro,
+                    self.tx_poll_interval_micro,
+                )
+                .await
         } else {
             Ok(())
         };
@@ -189,7 +234,10 @@ where
             None => Ok(()),
         };
 
-        write_result.map_err(ImcpEmbeddedError::Uart)?;
+        write_result.map_err(|error| match error {
+            BusWaitError::Uart(error) => ImcpEmbeddedError::Uart(error),
+            BusWaitError::Timeout => ImcpEmbeddedError::TxTimeout,
+        })?;
         tx_result.map_err(|error| match error {
             BusWaitError::Uart(error) => ImcpEmbeddedError::Uart(error),
             BusWaitError::Timeout => ImcpEmbeddedError::TxTimeout,
@@ -312,6 +360,7 @@ mod tests {
         tx_timeout: bool,
         tx_uart_error: bool,
         fail_write: bool,
+        pending_write: bool,
         wait_bus_idle_calls: usize,
         wait_tx_complete_calls: usize,
     }
@@ -338,6 +387,9 @@ mod tests {
 
     impl Write for FakeUart {
         async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            if self.state.borrow().pending_write {
+                return core::future::pending::<Result<usize, Self::Error>>().await;
+            }
             let mut state = self.state.borrow_mut();
             if state.fail_write {
                 return Err(FakeUartError::WriteFailed);
@@ -367,7 +419,11 @@ mod tests {
             }
         }
 
-        async fn wait_tx_complete(&mut self) -> Result<(), BusWaitError<Self::Error>> {
+        async fn wait_tx_complete(
+            &mut self,
+            _timeout_us: u64,
+            _poll_interval_us: u64,
+        ) -> Result<(), BusWaitError<Self::Error>> {
             let mut state = self.state.borrow_mut();
             state.wait_tx_complete_calls += 1;
             if state.tx_timeout {
@@ -534,6 +590,90 @@ mod tests {
     }
 
     #[test]
+    fn bus_idle_timeout_covers_max_frame_at_115200_and_is_bounded_at_low_baud() {
+        let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+        let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+        let embedded = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), 115_200)
+            .expect("valid baud rate");
+        assert!(embedded.bus_idle_timeout_micro >= 48_000);
+        assert_eq!(
+            embedded.idle_for_micro,
+            embedded.byte_time_micro + embedded.byte_time_micro / 2
+        );
+
+        let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+        let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+        let extreme = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), 1)
+            .expect("baud 1 is still a positive rate");
+        assert!(extreme.bus_idle_timeout_micro <= super::MAX_BUS_IDLE_TIMEOUT_US);
+        assert!(extreme.tx_completion_timeout_micro > 0);
+        assert!(extreme.write_timeout_micro >= extreme.tx_completion_timeout_micro);
+        assert!(
+            (super::MIN_TX_POLL_INTERVAL_US..=super::MAX_TX_POLL_INTERVAL_US)
+                .contains(&extreme.tx_poll_interval_micro)
+        );
+    }
+
+    #[test]
+    fn low_baud_tx_completion_timeout_is_linked_to_byte_time() {
+        block_on(async {
+            let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+            let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+            let mut embedded = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), 1_200)
+                .expect("valid baud rate");
+            assert!(embedded.tx_completion_timeout_micro >= 500_000);
+            assert_eq!(embedded.tx_poll_interval_micro, 1_000);
+            uart_state.borrow_mut().tx_timeout = true;
+
+            let result = embedded.write(b"x").await;
+
+            assert!(matches!(result, Err(ImcpEmbeddedError::TxTimeout)));
+            assert_eq!(uart_state.borrow().wait_tx_complete_calls, 1);
+            assert_eq!(pin_state.borrow().transitions, [false, true, false]);
+        });
+    }
+
+    #[test]
+    fn write_all_timeout_releases_de_pin() {
+        block_on(async {
+            let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+            uart_state.borrow_mut().pending_write = true;
+            let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+            let mut embedded =
+                new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), MAX_BAUD_RATE)
+                    .expect("valid baud rate");
+            assert!(embedded.write_timeout_micro <= 20_000);
+
+            let result = embedded.write(b"x").await;
+
+            assert!(matches!(result, Err(ImcpEmbeddedError::TxTimeout)));
+            assert_eq!(pin_state.borrow().transitions, [false, true, false]);
+        });
+    }
+
+    #[test]
+    fn cancelled_write_drops_de_guard_to_low() {
+        block_on(async {
+            let uart_state = Rc::new(RefCell::new(FakeUartState::default()));
+            uart_state.borrow_mut().pending_write = true;
+            let pin_state = Rc::new(RefCell::new(FakePinState::default()));
+            let mut embedded = new_embedded(Rc::clone(&uart_state), Rc::clone(&pin_state), 115_200)
+                .expect("valid baud rate");
+            let mut write_future = Box::pin(embedded.write(b"x"));
+
+            let first_poll = core::future::poll_fn(|context| {
+                core::task::Poll::Ready(core::future::Future::poll(write_future.as_mut(), context))
+            })
+            .await;
+            assert!(first_poll.is_pending());
+            assert_eq!(pin_state.borrow().transitions, [false, true]);
+
+            drop(write_future);
+            assert_eq!(pin_state.borrow().transitions, [false, true, false]);
+        });
+    }
+
+    #[test]
     fn de_guard_restores_receive_mode_on_drop() {
         let pin_state = Rc::new(RefCell::new(FakePinState::default()));
         let mut pin = FakePin::new(Rc::clone(&pin_state));
@@ -589,25 +729,32 @@ impl<'d> CarrierSenseUart for RpUartCarrierSense<'d> {
         sample_interval_us: u64,
         timeout_us: u64,
     ) -> Result<(), BusWaitError<Self::Error>> {
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(Duration::from_micros(timeout_us))
+            .unwrap_or(start);
         let sample_us = sample_interval_us.max(1);
         let mut quiet_us = 0u64;
-        let mut waited_us = 0u64;
 
         while quiet_us < idle_for_us {
-            if waited_us >= timeout_us {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(BusWaitError::Timeout);
             }
+            let remaining = deadline.saturating_duration_since(now);
 
             let fr = self.regs.uartfr().read();
-            let rx_buffered =
-                if ReadReady::read_ready(&mut self.uart).map_err(BusWaitError::Uart)? {
-                    let buffered: &[u8] = BufRead::fill_buf(&mut self.uart)
-                        .await
-                        .map_err(BusWaitError::Uart)?;
-                    !buffered.is_empty()
-                } else {
-                    false
-                };
+            let rx_buffered = if ReadReady::read_ready(&mut self.uart)
+                .map_err(BusWaitError::Uart)?
+            {
+                let buffered: &[u8] = with_timeout(remaining, BufRead::fill_buf(&mut self.uart))
+                    .await
+                    .map_err(|_| BusWaitError::Timeout)?
+                    .map_err(BusWaitError::Uart)?;
+                !buffered.is_empty()
+            } else {
+                false
+            };
 
             if fr.busy() || !fr.rxfe() || rx_buffered {
                 quiet_us = 0;
@@ -615,25 +762,42 @@ impl<'d> CarrierSenseUart for RpUartCarrierSense<'d> {
                 quiet_us = quiet_us.saturating_add(sample_us);
             }
 
-            Timer::after(Duration::from_micros(sample_us)).await;
-            waited_us = waited_us.saturating_add(sample_us);
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(BusWaitError::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_us = sample_us.min(remaining.as_micros().max(1));
+            Timer::after(Duration::from_micros(sleep_us)).await;
         }
 
         Ok(())
     }
 
-    async fn wait_tx_complete(&mut self) -> Result<(), BusWaitError<Self::Error>> {
-        Write::flush(&mut self.uart)
+    async fn wait_tx_complete(
+        &mut self,
+        timeout_us: u64,
+        poll_interval_us: u64,
+    ) -> Result<(), BusWaitError<Self::Error>> {
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(Duration::from_micros(timeout_us))
+            .unwrap_or(start);
+        let flush_timeout = deadline.saturating_duration_since(Instant::now());
+        with_timeout(flush_timeout, Write::flush(&mut self.uart))
             .await
+            .map_err(|_| BusWaitError::Timeout)?
             .map_err(BusWaitError::Uart)?;
 
-        let mut waited_us = 0u64;
+        let poll_us = poll_interval_us.clamp(MIN_TX_POLL_INTERVAL_US, MAX_TX_POLL_INTERVAL_US);
         while self.regs.uartfr().read().busy() {
-            if waited_us >= TX_COMPLETION_TIMEOUT_US {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(BusWaitError::Timeout);
             }
-            Timer::after(Duration::from_micros(TX_COMPLETION_POLL_INTERVAL_US)).await;
-            waited_us = waited_us.saturating_add(TX_COMPLETION_POLL_INTERVAL_US);
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_us = poll_us.min(remaining.as_micros().max(1));
+            Timer::after(Duration::from_micros(sleep_us)).await;
         }
 
         Ok(())

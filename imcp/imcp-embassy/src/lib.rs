@@ -41,10 +41,6 @@ impl<'ch, M: RawMutex, const N: usize> Receiver for EmbassyReceiver<'ch, M, N> {
     async fn receive(&mut self) -> Result<Frame, Self::Error> {
         Ok(self.receiver.receive().await)
     }
-
-    fn try_receive_urgent(&mut self) -> Result<Option<Frame>, Self::Error> {
-        Ok(self.receiver.try_receive().ok())
-    }
 }
 
 impl<'ch, M: RawMutex, const N: usize> SyncSender<TrySendError<Frame>>
@@ -261,9 +257,9 @@ mod tests {
     }
 
     #[test]
-    fn full_channel_reports_full_and_try_receive_urgent_drains_frames() {
+    fn full_channel_reports_full_and_default_try_receive_urgent_is_none() {
         block_on(async {
-            use embassy_sync::channel::TrySendError;
+            use embassy_sync::channel::{TryReceiveError, TrySendError};
             use imcp::channel::{Receiver, SyncReceiver, SyncSender};
 
             static FRAME_CHANNEL: Channel<CriticalSectionRawMutex, Frame, 1> = Channel::new();
@@ -277,19 +273,21 @@ mod tests {
                 SyncSender::send(&mut sender, second.clone()),
                 Err(TrySendError::Full(second.clone()))
             );
-            assert_eq!(
-                Receiver::try_receive_urgent(&mut receiver).unwrap(),
-                Some(first.clone())
-            );
+            // The embassy FIFO has no separate priority lane, so the default
+            // Receiver::try_receive_urgent contract reports no urgent frame.
             assert_eq!(Receiver::try_receive_urgent(&mut receiver).unwrap(), None);
-            SyncSender::send(&mut sender, second.clone()).unwrap();
-            assert_eq!(
-                Receiver::try_receive_urgent(&mut receiver).unwrap(),
-                Some(second)
-            );
+            assert_eq!(Receiver::try_receive_urgent(&mut receiver).unwrap(), None);
+            assert_eq!(SyncReceiver::receive(&mut receiver), Ok(first));
             assert_eq!(
                 SyncReceiver::receive(&mut receiver),
-                Err(embassy_sync::channel::TryReceiveError::Empty)
+                Err(TryReceiveError::Empty)
+            );
+
+            SyncSender::send(&mut sender, second.clone()).unwrap();
+            assert_eq!(SyncReceiver::receive(&mut receiver), Ok(second));
+            assert_eq!(
+                SyncReceiver::receive(&mut receiver),
+                Err(TryReceiveError::Empty)
             );
         });
     }
