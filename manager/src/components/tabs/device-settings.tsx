@@ -79,8 +79,10 @@ const DeviceSettings = ({
   const [draftEndpoints, setDraftEndpoints] = useState<DeviceEndpointConfig[]>(deviceEndpoints);
   const [newEndpoint, setNewEndpoint] = useState<EndpointDraft>(defaultDraft);
   const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
-  const lastSyncedEndpoints = useRef(JSON.stringify(deviceEndpoints));
+  const lastSyncedEndpointsRef = useRef(JSON.stringify(deviceEndpoints));
+  const draftEndpointsRef = useRef(JSON.stringify(deviceEndpoints));
   const saveRequestIdRef = useRef(0);
+  const inFlightSavesRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -93,26 +95,42 @@ const DeviceSettings = ({
   const runSaveEndpoints = useCallback(
     async (endpoints: DeviceEndpointConfig[]) => {
       const requestId = ++saveRequestIdRef.current;
-      const error = await onSaveEndpoints(endpoints);
-      if (!mountedRef.current || saveRequestIdRef.current !== requestId) {
-        return;
-      }
-      if (error) {
-        setAutoSaveError(error);
-      } else {
-        setAutoSaveError(null);
+      inFlightSavesRef.current += 1;
+      try {
+        const error = await onSaveEndpoints(endpoints);
+        if (!mountedRef.current || saveRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (error) {
+          setAutoSaveError(error);
+        } else {
+          setAutoSaveError(null);
+        }
+      } finally {
+        inFlightSavesRef.current -= 1;
       }
     },
     [onSaveEndpoints],
   );
 
   useEffect(() => {
+    draftEndpointsRef.current = JSON.stringify(draftEndpoints);
+  }, [draftEndpoints]);
+
+  useEffect(() => {
     const serialized = JSON.stringify(deviceEndpoints);
-    if (lastSyncedEndpoints.current === serialized) {
+    if (serialized === lastSyncedEndpointsRef.current) {
       return;
     }
-    lastSyncedEndpoints.current = serialized;
-    setDraftEndpoints(deviceEndpoints);
+    lastSyncedEndpointsRef.current = serialized;
+    const currentDraftSerialized = draftEndpointsRef.current;
+    if (serialized !== currentDraftSerialized) {
+      saveRequestIdRef.current += 1;
+      setAutoSaveError(null);
+      setDraftEndpoints(deviceEndpoints);
+    } else if (inFlightSavesRef.current === 0) {
+      setAutoSaveError(null);
+    }
   }, [deviceEndpoints]);
 
   useEffect(() => {
@@ -270,7 +288,8 @@ const DeviceSettings = ({
               <button
                 type="button"
                 onClick={() => void runSaveEndpoints(draftEndpoints)}
-                className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                disabled={busyAction === "save-device-endpoints"}
+                className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 再試行
               </button>
