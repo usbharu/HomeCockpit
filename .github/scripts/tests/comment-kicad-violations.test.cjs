@@ -261,6 +261,7 @@ test('privileged comment workflow executes only default-branch code from workflo
   assert.match(comment, /path: \$\{\{ runner\.temp \}\}\/kicad-metadata/);
   assert.match(comment, /run-id: \$\{\{ github\.event\.workflow_run\.id \}\}/);
   assert.match(cleanup, /pull_request:\s*\n\s*types: \[closed\]/);
+  assert.match(cleanup, /    if: github\.event\.pull_request\.head\.repo\.full_name == github\.repository\n/);
   for (const branch of ['ci-artifacts/pr-', 'ci-previews/pr-', 'ci-solidcraft-previews/pr-']) {
     assert.match(cleanup, new RegExp(branch));
   }

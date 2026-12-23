@@ -14,6 +14,7 @@ concurrency:
 jobs:
   cleanup:
     name: Delete CI preview branches
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
