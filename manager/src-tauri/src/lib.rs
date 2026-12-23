@@ -1167,13 +1167,25 @@ impl RuntimeState {
         self.stop_listener_locked(app);
     }
 
-    fn stop_listener_locked(&self, app: &AppHandle) {
+    fn take_and_join_listener_locked(&self) -> bool {
         let handle = lock_or_recover(&self.listener).take();
         if let Some(mut handle) = handle {
             handle.stop.store(true, Ordering::Relaxed);
             if let Some(join) = handle.join.take() {
                 let _ = join.join();
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_listener_silently_locked(&self) {
+        let _ = self.take_and_join_listener_locked();
+    }
+
+    fn stop_listener_locked(&self, app: &AppHandle) {
+        if self.take_and_join_listener_locked() {
             self.push_log(app, "INFO", "dcsbios", "Stopped DCS-BIOS listener.");
         }
         self.set_status(
@@ -1308,18 +1320,9 @@ impl RuntimeState {
         self.start_listener_locked(app)
     }
 
-    fn rebind_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
-        self.stop_listener_locked(&app);
-        self.start_listener_locked(app)
-    }
-
-    fn start_listener_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_listener_locked(&app);
-
-        let config = lock_or_recover(&self.config).clone();
+    fn prepare_listener_start_locked(&self, app: &AppHandle, config: &DcsBiosConnectionConfig) {
         self.set_status(
-            &app,
+            app,
             DcsBiosStatus {
                 connection_state: "connecting".to_string(),
                 last_seen_at: None,
@@ -1330,37 +1333,25 @@ impl RuntimeState {
                 error: None,
                 diagnostics: Vec::new(),
             },
-            Some(&config),
+            Some(config),
         );
         self.push_log(
-            &app,
+            app,
             "INFO",
             "dcsbios",
             format!(
                 "Starting DCS-BIOS export listener: {} for exportHost {}.",
-                export_binding_description(&config),
+                export_binding_target_description(config),
                 config.export_host
             ),
         );
+    }
 
-        let binding = bind_export_socket(&config).inspect_err(|error| {
-            self.set_status(
-                &app,
-                DcsBiosStatus {
-                    connection_state: "error".to_string(),
-                    last_seen_at: None,
-                    last_packet_at: None,
-                    packets_per_second: 0,
-                    total_packets: 0,
-                    aircraft_name: None,
-                    error: Some(error.clone()),
-                    diagnostics: Vec::new(),
-                },
-                Some(&config),
-            );
-            self.push_log(&app, "ERROR", "dcsbios", error.clone());
-        })?;
-
+    fn spawn_listener_with_binding_locked(
+        self: &Arc<Self>,
+        app: AppHandle,
+        binding: BoundExportSocket,
+    ) {
         let bind_summary = binding.description();
         let socket = binding.socket;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1493,7 +1484,31 @@ impl RuntimeState {
             stop,
             join: Some(join),
         });
+    }
 
+    fn start_listener_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_listener_locked(&app);
+
+        let config = lock_or_recover(&self.config).clone();
+        self.prepare_listener_start_locked(&app, &config);
+        let binding = bind_export_socket(&config).inspect_err(|error| {
+            self.set_status(
+                &app,
+                DcsBiosStatus {
+                    connection_state: "error".to_string(),
+                    last_seen_at: None,
+                    last_packet_at: None,
+                    packets_per_second: 0,
+                    total_packets: 0,
+                    aircraft_name: None,
+                    error: Some(error.clone()),
+                    diagnostics: Vec::new(),
+                },
+                Some(&config),
+            );
+            self.push_log(&app, "ERROR", "dcsbios", error.clone());
+        })?;
+        self.spawn_listener_with_binding_locked(app, binding);
         Ok(())
     }
 }
@@ -2744,6 +2759,34 @@ mod tests {
         let unicast_diagnostics = build_diagnostics(&unicast_config, &status);
         assert!(unicast_diagnostics[0].contains("UDP 0.0.0.0:5011 (unicast listener)"));
         assert!(unicast_diagnostics[0].contains("exportHost 127.0.0.1"));
+
+        let connecting_status = DcsBiosStatus {
+            connection_state: "connecting".to_string(),
+            ..status
+        };
+        let connecting_diagnostics = build_diagnostics(&config, &connecting_status);
+        assert!(
+            connecting_diagnostics[0].contains("joining multicast group 239.255.50.10"),
+            "{}",
+            connecting_diagnostics[0]
+        );
+        assert!(
+            !connecting_diagnostics[0].contains("joined"),
+            "{}",
+            connecting_diagnostics[0]
+        );
+    }
+
+    #[test]
+    fn validate_dcsbios_host_rejects_ipv6_and_invalid_dotted_quads() {
+        for host in ["::1", "[::1]", "999.999.999.999", "127.0.0.1.5"] {
+            let error = validate_dcsbios_host("commandHost", host)
+                .expect_err("invalid host must be rejected");
+            assert!(error.contains("commandHost"), "{host}: {error}");
+        }
+        for host in ["localhost", "127.0.0.1", "239.255.50.10", "dcs-1.local"] {
+            assert!(validate_dcsbios_host("commandHost", host).is_ok(), "{host}");
+        }
     }
 
     #[test]
@@ -2866,6 +2909,43 @@ mod tests {
             &previous,
             &export_port_changed
         ));
+    }
+
+    #[test]
+    fn prebind_failure_preserves_existing_dcsbios_config_and_listener() {
+        let blocker = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupy UDP port");
+        let occupied_port = blocker.local_addr().expect("local addr").port();
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: 5010,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_port: occupied_port,
+            ..previous.clone()
+        };
+        let state = RuntimeState::new();
+        *lock_or_recover(&state.config) = previous.clone();
+        *lock_or_recover(&state.listener) = Some(ListenerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            join: None,
+        });
+
+        let error = prepare_export_listener_rebind(&state, &next)
+            .expect_err("pre-bind on an occupied port must fail");
+        assert!(error.contains("Failed to rebind"), "{error}");
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        assert!(lock_or_recover(&state.listener).is_some());
+
+        let command_only = DcsBiosConnectionConfig {
+            command_port: 7779,
+            ..previous.clone()
+        };
+        assert!(prepare_export_listener_rebind(&state, &command_only)
+            .expect("command-only changes must not rebind")
+            .is_none());
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        drop(blocker);
     }
 
     #[test]

@@ -229,6 +229,15 @@ pub(crate) fn validate_dcsbios_host(field: &str, host: &str) -> Result<(), Strin
         return Ok(());
     }
     let hostname = host.strip_suffix('.').unwrap_or(host);
+    let all_numeric_labels = !hostname.is_empty()
+        && hostname
+            .split('.')
+            .all(|label| !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()));
+    if all_numeric_labels {
+        return Err(format!(
+            "DCS-BIOS {field} must be a valid IPv4 address or host name."
+        ));
+    }
     let valid_hostname = !hostname.is_empty()
         && hostname.split('.').all(|label| {
             !label.is_empty()
@@ -257,25 +266,47 @@ pub(crate) fn export_listener_needs_rebind(
         && (previous.export_host != next.export_host || previous.export_port != next.export_port)
 }
 
+pub(crate) fn prepare_export_listener_rebind(
+    state: &RuntimeState,
+    config: &DcsBiosConnectionConfig,
+) -> Result<Option<BoundExportSocket>, String> {
+    let listener_active = lock_or_recover(&state.listener).is_some();
+    let previous = lock_or_recover(&state.config).clone();
+    if !export_listener_needs_rebind(listener_active, &previous, config) {
+        return Ok(None);
+    }
+    bind_export_socket(config)
+        .map(Some)
+        .map_err(|error| format!("Failed to rebind DCS-BIOS export listener: {error}"))
+}
+
 pub(crate) fn update_dcsbios_config_inner(
     app: &AppHandle,
     state: &Arc<RuntimeState>,
     config: DcsBiosConnectionConfig,
 ) -> Result<(), String> {
     validate_dcsbios_config(&config)?;
-    let listener_active = lock_or_recover(&state.listener).is_some();
-    let previous = with_persistence_lock(|| {
-        let previous = lock_or_recover(&state.config).clone();
-        let mut persisted = state.persisted_state();
-        persisted.dcsbios_config = config.clone();
-        state.persist_state(app, &persisted)?;
-        *lock_or_recover(&state.config) = config.clone();
-        Ok(previous)
-    })?;
+    let rebound = {
+        let _lifecycle_guard = lock_or_recover(&state.dcsbios_lifecycle_lock);
+        let binding = prepare_export_listener_rebind(state, &config)?;
+        with_persistence_lock(|| {
+            let mut persisted = state.persisted_state();
+            persisted.dcsbios_config = config.clone();
+            state.persist_state(app, &persisted)?;
+            *lock_or_recover(&state.config) = config.clone();
+            Ok(())
+        })?;
+        if let Some(binding) = binding {
+            state.stop_listener_silently_locked();
+            state.prepare_listener_start_locked(app, &config);
+            state.spawn_listener_with_binding_locked(app.clone(), binding);
+            true
+        } else {
+            false
+        }
+    };
     state.restart_endpoint_listeners(app)?;
-    if export_listener_needs_rebind(listener_active, &previous, &config) {
-        state.rebind_listener(app.clone())?;
-    } else {
+    if !rebound {
         state.update_status(app, |_| {});
     }
     state.push_log(
@@ -317,6 +348,7 @@ pub(crate) fn send_dcsbios_command_inner(
     Ok(config.command_transport)
 }
 
+#[derive(Debug)]
 pub(crate) struct BoundExportSocket {
     pub(crate) socket: UdpSocket,
     pub(crate) bind_addr: SocketAddr,
@@ -339,14 +371,32 @@ pub(crate) fn describe_export_binding(
     }
 }
 
-pub(crate) fn export_binding_description(config: &DcsBiosConnectionConfig) -> String {
-    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
-    let multicast_group = config
+fn describe_pending_export_binding(
+    bind_addr: SocketAddr,
+    multicast_group: Option<Ipv4Addr>,
+) -> String {
+    match multicast_group {
+        Some(group) => format!("UDP {bind_addr} (joining multicast group {group})"),
+        None => format!("UDP {bind_addr} (unicast listener)"),
+    }
+}
+
+fn export_multicast_group(config: &DcsBiosConnectionConfig) -> Option<Ipv4Addr> {
+    config
         .export_host
         .parse::<Ipv4Addr>()
         .ok()
-        .filter(|address| address.is_multicast());
-    describe_export_binding(bind_addr, multicast_group)
+        .filter(|address| address.is_multicast())
+}
+
+pub(crate) fn export_binding_description(config: &DcsBiosConnectionConfig) -> String {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
+    describe_export_binding(bind_addr, export_multicast_group(config))
+}
+
+pub(crate) fn export_binding_target_description(config: &DcsBiosConnectionConfig) -> String {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
+    describe_pending_export_binding(bind_addr, export_multicast_group(config))
 }
 
 pub(crate) fn bind_export_socket(
@@ -706,7 +756,8 @@ pub(crate) fn build_diagnostics(
     match status.connection_state.as_str() {
         "stopped" => vec!["DCS-BIOS listener is stopped.".to_string()],
         "connecting" => vec![format!(
-            "Binding {binding} for exportHost {}.",
+            "Binding {} for exportHost {}.",
+            export_binding_target_description(config),
             config.export_host
         )],
         "listening" => vec![
