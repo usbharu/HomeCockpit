@@ -22,7 +22,10 @@
 | frontend の serialized model | [`src/lib/manager-types.ts`](src/lib/manager-types.ts) |
 | Tauri invoke/event と browser fallback | [`src/lib/use-manager-state.ts`](src/lib/use-manager-state.ts) |
 | device control metadata | [`src/lib/control-catalog.ts`](src/lib/control-catalog.ts) |
-| command、state、persistence、DCS-BIOS、device discovery | [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) |
+| command、state、`AppSnapshot`、Tauri commands / `run()`、結合テスト | [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) |
+| persistence schema、migration、原子書き込み、破損バックアップ | [`src-tauri/src/persistence.rs`](src-tauri/src/persistence.rs) |
+| DCS-BIOS 設定/状態/診断、メモリストア、UDP ソケット、コマンド送信、`DcsBiosAdapter` | [`src-tauri/src/dcsbios.rs`](src-tauri/src/dcsbios.rs) |
+| IMCP/HCP endpoint 探索、シリアルリスナー、`RuntimeAddressAllocator`、`ControlEvent` 重複排除、Hub 相関、endpoint 検証 | [`src-tauri/src/device_runtime.rs`](src-tauri/src/device_runtime.rs) |
 | desktop entry point | [`src-tauri/src/main.rs`](src-tauri/src/main.rs) |
 | Tauri permission | [`src-tauri/capabilities/`](src-tauri/capabilities/) |
 

@@ -6,7 +6,10 @@ Load this file only for a Manager code or UI task. DCS-BIOS protocol behavior re
 
 | Concern | File |
 | --- | --- |
-| UDP listener, status, Tauri commands, command transport | `manager/src-tauri/src/lib.rs` |
+| UDP listener, status, config, diagnostics, command transport, `DcsBiosAdapter` | `manager/src-tauri/src/dcsbios.rs` |
+| Tauri commands, runtime state, `run()`, integration tests | `manager/src-tauri/src/lib.rs` |
+| persistence schema, atomic write, corrupt backup | `manager/src-tauri/src/persistence.rs` |
+| serial endpoint discovery/listener, IMCP/HCP device runtime | `manager/src-tauri/src/device_runtime.rs` |
 | Export frame parser and memory map | `dcs-bios-rs/src/lib.rs` |
 | Import command validation/encoding | `dcs-bios-rs/src/import.rs` |
 | Manager config/status types and defaults | `manager/src/lib/manager-types.ts` |
