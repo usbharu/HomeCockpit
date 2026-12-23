@@ -397,6 +397,7 @@ pub struct RuntimeState {
     adapter_mappings: Mutex<Vec<AdapterMappingConfig>>,
     adapter_profiles: Mutex<Vec<AdapterProfileConfig>>,
     learn_session: Mutex<Option<ActiveLearnSession>>,
+    persistence_blocked_reason: Mutex<Option<String>>,
     log_counter: AtomicU64,
     dispatch_seq: AtomicU64,
     listener: Mutex<Option<ListenerHandle>>,
@@ -435,6 +436,7 @@ impl RuntimeState {
             adapter_mappings: Mutex::new(Vec::new()),
             adapter_profiles: Mutex::new(Vec::new()),
             learn_session: Mutex::new(None),
+            persistence_blocked_reason: Mutex::new(None),
             log_counter: AtomicU64::new(0),
             dispatch_seq: AtomicU64::new(0),
             listener: Mutex::new(None),
@@ -541,6 +543,20 @@ impl RuntimeState {
         }
     }
 
+    fn block_persistence(&self, reason: String) {
+        *lock_or_recover(&self.persistence_blocked_reason) = Some(reason);
+    }
+
+    fn persist_state(
+        &self,
+        app: &AppHandle,
+        persisted: &PersistedManagerState,
+    ) -> Result<(), String> {
+        persist_state_with_guard(&self.persistence_blocked_reason, || {
+            persist_manager_state(app, persisted)
+        })
+    }
+
     fn set_mcp_status(&self, app: &AppHandle, status: McpStatus) {
         *lock_or_recover(&self.mcp_status) = status.clone();
         let _ = app.emit("mcp-status-changed", status);
@@ -608,7 +624,7 @@ impl RuntimeState {
             if persist {
                 let mut persisted = self.persisted_state();
                 persisted.mcp_config = config.clone();
-                persist_manager_state(app, &persisted)?;
+                self.persist_state(app, &persisted)?;
             }
             *lock_or_recover(&self.mcp_config) = config.clone();
             Ok(())
@@ -1117,7 +1133,7 @@ impl RuntimeState {
             );
             let mut persisted = self.persisted_state();
             persisted.device_role_assignments = assignments.clone();
-            persist_manager_state(app, &persisted)?;
+            self.persist_state(app, &persisted)?;
             self.set_device_role_assignments(app, assignments);
             Ok(())
         });
@@ -1648,7 +1664,7 @@ fn save_device_endpoints_inner(
     with_persistence_lock(|| {
         let mut persisted = state.persisted_state();
         persisted.device_endpoints = device_endpoints.clone();
-        persist_manager_state(app, &persisted)?;
+        state.persist_state(app, &persisted)?;
         state.set_device_endpoints(app, device_endpoints.clone());
         Ok(())
     })?;
@@ -1747,7 +1763,7 @@ fn save_device_role_assignments_inner(
     with_persistence_lock(|| {
         let mut persisted = state.persisted_state();
         persisted.device_role_assignments = device_role_assignments.clone();
-        persist_manager_state(app, &persisted)?;
+        state.persist_state(app, &persisted)?;
         state.set_device_role_assignments(app, device_role_assignments.clone());
         Ok(())
     })?;
@@ -1775,7 +1791,7 @@ fn save_adapter_mappings_inner(
     with_persistence_lock(|| {
         let mut persisted = state.persisted_state();
         persisted.adapter_mappings = adapter_mappings.clone();
-        persist_manager_state(app, &persisted)?;
+        state.persist_state(app, &persisted)?;
         state.set_adapter_mappings(app, adapter_mappings.clone());
         Ok(())
     })?;
@@ -1856,7 +1872,7 @@ fn save_adapter_profile_inner(
         let adapter_profiles = sanitize_adapter_profiles(adapter_profiles);
         let mut persisted = state.persisted_state();
         persisted.adapter_profiles = adapter_profiles.clone();
-        persist_manager_state(app, &persisted)?;
+        state.persist_state(app, &persisted)?;
         state.set_adapter_profiles(app, adapter_profiles);
         Ok(())
     })?;
@@ -1991,6 +2007,18 @@ fn validate_learn_request(request: &LearnRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn persist_state_with_guard(
+    blocked_reason: &Mutex<Option<String>>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(reason) = lock_or_recover(blocked_reason).clone() {
+        return Err(format!(
+            "Refusing to overwrite manager state because the existing file is protected: {reason}"
+        ));
+    }
+    write()
+}
+
 fn now_iso8601() -> String {
     Utc::now().to_rfc3339()
 }
@@ -2053,7 +2081,12 @@ pub fn run() {
                         }
                     }
                 }
-                Err(error) => state.push_log(&app_handle, "ERROR", "settings", error),
+                Err(error) => {
+                    if error.preserve_existing_file {
+                        state.block_persistence(error.message.clone());
+                    }
+                    state.push_log(&app_handle, "ERROR", "settings", error.message);
+                }
             }
 
             if let Err(error) = state.start_listener(app_handle.clone()) {
@@ -2224,9 +2257,11 @@ mod tests {
             fs::write(&path, &contents).unwrap();
 
             let error = load_manager_state_from_path(&path).expect_err("must reject schema");
+            assert!(error.preserve_existing_file);
             assert!(
-                error.contains("schemaVersion"),
-                "unexpected error for {label}: {error}"
+                error.message.contains("schemaVersion"),
+                "unexpected error for {label}: {}",
+                error.message
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), contents);
             assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| entry
@@ -2235,6 +2270,14 @@ mod tests {
                 .to_string_lossy()
                 .contains(".corrupt-")));
         }
+
+        let non_object_path = dir.path().join("non-object.json");
+        let non_object = "[]";
+        fs::write(&non_object_path, non_object).unwrap();
+        let error =
+            load_manager_state_from_path(&non_object_path).expect_err("non-object must reject");
+        assert!(error.preserve_existing_file);
+        assert_eq!(fs::read_to_string(&non_object_path).unwrap(), non_object);
     }
 
     #[test]
@@ -2245,7 +2288,12 @@ mod tests {
         fs::write(&path, corrupt).unwrap();
 
         let error = load_manager_state_from_path(&path).expect_err("corrupt state must fail");
-        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!error.preserve_existing_file);
+        assert!(
+            error.message.contains(&path.display().to_string()),
+            "{}",
+            error.message
+        );
         let backups = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -2257,6 +2305,83 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn corrupt_manager_state_backups_do_not_collide_within_same_millisecond() {
+        let dir = TempTestDir::new("corrupt-backup-repeat");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        assert_ne!(
+            corrupt_state_backup_path(&path),
+            corrupt_state_backup_path(&path)
+        );
+        for round in 0..2 {
+            let corrupt = format!("{{ corrupt {round}");
+            fs::write(&path, &corrupt).unwrap();
+            let error = load_manager_state_from_path(&path).expect_err("corrupt state must fail");
+            assert!(!error.preserve_existing_file);
+        }
+        let mut backups = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                let name = entry.file_name().unwrap().to_string_lossy();
+                name.contains(".corrupt-") && name.ends_with(".bak")
+            })
+            .collect::<Vec<_>>();
+        backups.sort();
+        assert_eq!(backups.len(), 2);
+        let mut contents = backups
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, vec!["{ corrupt 0", "{ corrupt 1"]);
+    }
+
+    #[test]
+    fn future_schema_load_preserves_file_and_blocks_subsequent_saves() {
+        let dir = TempTestDir::new("future-schema-blocked");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let contents = r#"{"schemaVersion":3,"deviceEndpoints":[]}"#;
+        fs::write(&path, contents).unwrap();
+
+        let error = load_manager_state_from_path(&path).expect_err("future schema must fail");
+        assert!(error.preserve_existing_file);
+        assert!(error.message.contains("schemaVersion"), "{}", error.message);
+
+        let state = RuntimeState::new();
+        state.block_persistence(error.message.clone());
+        let save_error = persist_state_with_guard(&state.persistence_blocked_reason, || {
+            persist_manager_state_to_path(&path, &PersistedManagerState::default())
+        })
+        .expect_err("blocked state must refuse writes");
+        assert!(save_error.contains("Refusing to overwrite"), "{save_error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_failure_removes_temp_file_and_preserves_destination() {
+        let dir = TempTestDir::new("atomic-write-failure");
+        let destination = dir.path().join("occupied");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("marker"), "keep").unwrap();
+
+        let error = atomic_write_manager_state(&destination, b"{}")
+            .expect_err("renaming a file over a directory must fail");
+        assert!(error.contains("Failed to replace manager state"), "{error}");
+        assert!(destination.is_dir());
+        assert_eq!(
+            fs::read_to_string(destination.join("marker")).unwrap(),
+            "keep"
+        );
+        let entries = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["occupied".to_string()]);
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
     }
 
     #[test]

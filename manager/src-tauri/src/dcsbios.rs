@@ -268,7 +268,7 @@ pub(crate) fn update_dcsbios_config_inner(
         let previous = lock_or_recover(&state.config).clone();
         let mut persisted = state.persisted_state();
         persisted.dcsbios_config = config.clone();
-        persist_manager_state(app, &persisted)?;
+        state.persist_state(app, &persisted)?;
         *lock_or_recover(&state.config) = config.clone();
         Ok(previous)
     })?;

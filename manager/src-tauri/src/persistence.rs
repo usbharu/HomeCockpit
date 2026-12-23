@@ -95,8 +95,10 @@ pub(crate) fn atomic_write_manager_state(path: &Path, body: &[u8]) -> Result<(),
     let parent = path
         .parent()
         .ok_or_else(|| format!("Manager state path has no parent: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("Failed to create config directory: {error}"))?;
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create config directory: {error}"))?;
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -131,30 +133,12 @@ pub(crate) fn atomic_write_manager_state(path: &Path, body: &[u8]) -> Result<(),
         file.sync_all()
             .map_err(|error| format!("Failed to sync manager state: {error}"))?;
         drop(file);
-        match fs::rename(&temp_path, path) {
-            Ok(()) => Ok(()),
-            Err(rename_error) => {
-                if path.exists() {
-                    fs::remove_file(path).map_err(|remove_error| {
-                        format!(
-                            "Failed to replace manager state {}: rename failed ({rename_error}); remove failed ({remove_error})",
-                            path.display()
-                        )
-                    })?;
-                    fs::rename(&temp_path, path).map_err(|retry_error| {
-                        format!(
-                            "Failed to replace manager state {}: {retry_error}",
-                            path.display()
-                        )
-                    })
-                } else {
-                    Err(format!(
-                        "Failed to replace manager state {}: {rename_error}",
-                        path.display()
-                    ))
-                }
-            }
-        }
+        fs::rename(&temp_path, path).map_err(|error| {
+            format!(
+                "Failed to replace manager state {}: {error}",
+                path.display()
+            )
+        })
     })();
 
     if write_result.is_err() {
@@ -172,6 +156,11 @@ pub(crate) fn persist_manager_state_to_path(
     with_persistence_lock(|| atomic_write_manager_state(path, &body))
 }
 
+/// Writes manager state to the app config directory.
+///
+/// Callers must hold [`PERSISTENCE_LOCK`] (for example via
+/// [`with_persistence_lock`]) across the read-modify-write sequence and this
+/// call so concurrent saves cannot interleave.
 pub(crate) fn persist_manager_state(
     app: &AppHandle,
     manager_state: &PersistedManagerState,
@@ -188,22 +177,55 @@ pub(crate) fn corrupt_state_backup_path(path: &Path) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or(SETTINGS_FILE_NAME);
     let timestamp = Utc::now().timestamp_millis();
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut backup_name = file_name.to_string();
-    backup_name.push_str(&format!(".corrupt-{timestamp}.bak"));
+    backup_name.push_str(&format!(".corrupt-{timestamp}-{counter}.bak"));
     path.with_file_name(backup_name)
 }
 
-pub(crate) fn load_manager_state_from_path(path: &Path) -> Result<PersistedManagerState, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagerStateLoadError {
+    pub(crate) message: String,
+    pub(crate) preserve_existing_file: bool,
+}
+
+impl std::fmt::Display for ManagerStateLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ManagerStateLoadError {}
+
+impl ManagerStateLoadError {
+    fn preserve(message: String) -> Self {
+        Self {
+            message,
+            preserve_existing_file: true,
+        }
+    }
+
+    fn replaced(message: String) -> Self {
+        Self {
+            message,
+            preserve_existing_file: false,
+        }
+    }
+}
+
+pub(crate) fn load_manager_state_from_path(
+    path: &Path,
+) -> Result<PersistedManagerState, ManagerStateLoadError> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PersistedManagerState::default())
         }
         Err(error) => {
-            return Err(format!(
+            return Err(ManagerStateLoadError::preserve(format!(
                 "Failed to read manager state at {}: {error}",
                 path.display()
-            ))
+            )))
         }
     };
 
@@ -211,36 +233,43 @@ pub(crate) fn load_manager_state_from_path(path: &Path) -> Result<PersistedManag
         let backup_path = corrupt_state_backup_path(path);
         match fs::rename(path, &backup_path) {
             Ok(()) => {
-                return Err(format!(
+                return Err(ManagerStateLoadError::replaced(format!(
                     "Failed to parse manager state at {}: {parse_error}. Corrupt file moved to {}.",
                     path.display(),
                     backup_path.display()
-                ))
+                )))
             }
             Err(backup_error) => {
-                return Err(format!(
+                return Err(ManagerStateLoadError::preserve(format!(
                     "Failed to parse manager state at {}: {parse_error}. Failed to move corrupt file to {}: {backup_error}",
                     path.display(),
                     backup_path.display()
-                ))
+                )))
             }
         }
     }
 
     let (persisted, migrated) = normalize_manager_state_json(&contents).map_err(|error| {
-        format!(
+        ManagerStateLoadError::preserve(format!(
             "Failed to load manager state at {}: {error}",
             path.display()
-        )
+        ))
     })?;
     if migrated {
-        persist_manager_state_to_path(path, &persisted)?;
+        persist_manager_state_to_path(path, &persisted).map_err(|error| {
+            ManagerStateLoadError::preserve(format!(
+                "Failed to persist migrated manager state at {}: {error}",
+                path.display()
+            ))
+        })?;
     }
     Ok(persisted)
 }
 
-pub(crate) fn load_manager_state(app: &AppHandle) -> Result<PersistedManagerState, String> {
-    let file_path = manager_state_file_path(app)?;
+pub(crate) fn load_manager_state(
+    app: &AppHandle,
+) -> Result<PersistedManagerState, ManagerStateLoadError> {
+    let file_path = manager_state_file_path(app).map_err(ManagerStateLoadError::preserve)?;
     load_manager_state_from_path(&file_path)
 }
 
@@ -249,6 +278,9 @@ pub(crate) fn normalize_manager_state_json(
 ) -> Result<(PersistedManagerState, bool), String> {
     let value: serde_json::Value = serde_json::from_str(contents)
         .map_err(|error| format!("Failed to parse manager state: {error}"))?;
+    if !value.is_object() {
+        return Err("Manager state root must be a JSON object.".to_string());
+    }
     let schema_version = match value.get("schemaVersion") {
         None => 1,
         Some(version) => version.as_u64().ok_or_else(|| {
