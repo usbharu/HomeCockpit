@@ -19,3 +19,6 @@ embassy-rp = { version = "0.10.0", optional = true, default-features = false, fe
 default = []
 defmt = ["dep:defmt"]
 embassy-rp = ["dep:embassy-rp"]
+
+[lints]
+workspace = true

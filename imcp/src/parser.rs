@@ -233,3 +233,207 @@ pub struct FrameParser<'rx_buf, 'frame_buf> {
     /// ESC (0xFD) を受信した直後か
     is_escaping: bool,
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE, MAX_FRAME_SIZE};
+
+    fn encode(frame: &Frame) -> std::vec::Vec<u8> {
+        let mut buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
+        let len = frame.encode(&mut buffer).unwrap();
+        buffer[..len].to_vec()
+    }
+
+    fn raw_wire(frame_type: u8, payload: &[u8]) -> std::vec::Vec<u8> {
+        let mut logical = std::vec::Vec::new();
+        logical.extend_from_slice(&[0x02, 0x01, frame_type, 0, 0, 0, 0]);
+        let length = u16::try_from(payload.len()).unwrap();
+        logical.extend_from_slice(&length.to_le_bytes());
+        logical.extend_from_slice(payload);
+        let checksum = logical.iter().fold(0u8, |acc, &byte| acc ^ byte);
+        logical.push(checksum);
+
+        let mut wire = std::vec::Vec::new();
+        wire.push(SOF);
+        for byte in logical {
+            if matches!(byte, SOF | EOF | ESC) {
+                wire.push(ESC);
+                wire.push(byte ^ ESC_XOR);
+            } else {
+                wire.push(byte);
+            }
+        }
+        wire.push(EOF);
+        wire
+    }
+
+    fn parse_all(bytes: &[u8]) -> std::vec::Vec<Result<Frame, DecodeError>> {
+        let mut rx = [0u8; MAX_ENCODED_FRAME_SIZE * 2];
+        let mut frame_buffer = [0u8; MAX_FRAME_SIZE];
+        let mut parser = FrameParser::new(&mut rx, &mut frame_buffer);
+        parser.write_data(bytes).unwrap();
+        let mut results = std::vec::Vec::new();
+        while let Some(result) = parser.next_frame() {
+            results.push(result);
+        }
+        results
+    }
+
+    fn valid_data_frame() -> Frame {
+        Frame::with_seq(
+            Address::Unicast(0x02),
+            0x01,
+            7,
+            FramePayload::Data(heapless::Vec::from_slice(&[0x42]).unwrap()),
+        )
+    }
+
+    #[test]
+    fn unknown_frame_type_is_rejected_and_following_frame_resyncs() {
+        let valid = valid_data_frame();
+        let mut stream = raw_wire(0x7F, &[]);
+        stream.extend(encode(&valid));
+
+        assert_eq!(
+            parse_all(&stream),
+            std::vec![Err(DecodeError::UnknownFrameType(0x7F)), Ok(valid),]
+        );
+    }
+
+    #[test]
+    fn invalid_payload_length_is_rejected_and_following_frame_resyncs() {
+        let valid = valid_data_frame();
+        let mut stream = raw_wire(0, &[0x01]);
+        stream.extend(encode(&valid));
+
+        assert_eq!(
+            parse_all(&stream),
+            std::vec![Err(DecodeError::InvalidPayloadLength), Ok(valid)]
+        );
+    }
+
+    #[test]
+    fn frame_buffer_overflow_is_rejected_and_following_frame_resyncs() {
+        let ping = Frame::with_seq(Address::Unicast(0x02), 0x01, 1, FramePayload::Ping);
+        let mut rx = [0u8; 64];
+        let mut frame_buffer = [0u8; 10];
+        let mut parser = FrameParser::new(&mut rx, &mut frame_buffer);
+
+        let mut stream = raw_wire(5, &[0x41]);
+        stream.extend(encode(&ping));
+        parser.write_data(&stream).unwrap();
+
+        assert_eq!(
+            parser.next_frame(),
+            Some(Err(DecodeError::FrameBufferTooSmall))
+        );
+        assert_eq!(parser.next_frame(), Some(Ok(ping)));
+    }
+
+    #[test]
+    fn oversized_payload_is_rejected_and_following_frame_resyncs() {
+        let valid = valid_data_frame();
+        let oversized = [0x41u8; MAX_PAYLOAD_SIZE + 1];
+        let mut stream = raw_wire(5, &oversized);
+        stream.extend(encode(&valid));
+
+        assert_eq!(
+            parse_all(&stream),
+            std::vec![Err(DecodeError::FrameBufferTooSmall), Ok(valid)]
+        );
+    }
+
+    #[test]
+    fn invalid_escape_sequence_is_rejected_and_following_frame_resyncs() {
+        let valid = valid_data_frame();
+        let mut stream = std::vec![SOF, 0x02, ESC, 0x00];
+        stream.extend(encode(&valid));
+
+        assert_eq!(
+            parse_all(&stream),
+            std::vec![Err(DecodeError::InvalidEscapeSequence), Ok(valid)]
+        );
+    }
+
+    #[test]
+    fn invalid_escape_sequence_followed_by_sof_restarts_at_that_sof() {
+        let valid = valid_data_frame();
+        let mut stream = std::vec![SOF, ESC];
+        stream.extend(encode(&valid));
+
+        assert_eq!(
+            parse_all(&stream),
+            std::vec![Err(DecodeError::InvalidEscapeSequence), Ok(valid)]
+        );
+    }
+
+    #[test]
+    fn rx_buffer_overflow_retains_the_newest_bytes_for_resync() {
+        let valid = valid_data_frame();
+        let encoded = encode(&valid);
+        let mut rx = std::vec![0u8; encoded.len()];
+        let mut frame_buffer = [0u8; MAX_FRAME_SIZE];
+        let mut parser = FrameParser::new(&mut rx, &mut frame_buffer);
+
+        let mut input = std::vec![0xAA; 4];
+        input.extend_from_slice(&encoded);
+        assert_eq!(
+            parser.write_data(&input),
+            Err(DecodeError::FrameBufferTooSmall)
+        );
+        assert!(parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), Some(Ok(valid)));
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+    }
+
+    #[test]
+    fn has_complete_frame_stays_consistent_with_next_frame() {
+        let first = Frame::with_seq(Address::Unicast(0x02), 0x01, 10, FramePayload::Ping);
+        let second = valid_data_frame();
+        let first_bytes = encode(&first);
+        let second_bytes = encode(&second);
+        let mut rx = [0u8; MAX_ENCODED_FRAME_SIZE * 2];
+        let mut frame_buffer = [0u8; MAX_FRAME_SIZE];
+        let mut parser = FrameParser::new(&mut rx, &mut frame_buffer);
+
+        parser
+            .write_data(&first_bytes[..first_bytes.len() - 1])
+            .unwrap();
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+
+        parser
+            .write_data(&first_bytes[first_bytes.len() - 1..])
+            .unwrap();
+        assert!(parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), Some(Ok(first)));
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+
+        parser
+            .write_data(&second_bytes[..second_bytes.len() - 1])
+            .unwrap();
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+
+        parser
+            .write_data(&second_bytes[second_bytes.len() - 1..])
+            .unwrap();
+        assert!(parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), Some(Ok(second)));
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+
+        let mut corrupted = encode(&valid_data_frame());
+        let checksum_index = corrupted.len() - 2;
+        corrupted[checksum_index] ^= 0x01;
+        parser.write_data(&corrupted).unwrap();
+        assert!(parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), Some(Err(DecodeError::InvalidChecksum)));
+        assert!(!parser.has_complete_frame());
+        assert_eq!(parser.next_frame(), None);
+    }
+}

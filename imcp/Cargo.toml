@@ -25,7 +25,10 @@ libc = "0.2"
 proptest = "1.11.0"
 
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 unwrap_used = "forbid"
 expect_used = "warn"
 panic = "forbid"

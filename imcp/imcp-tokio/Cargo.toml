@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 tokio = { version = "1.48.0", features = ["sync"] }
 imcp = { path = "../" }
+
+[lints]
+workspace = true

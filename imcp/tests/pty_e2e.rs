@@ -101,6 +101,8 @@ impl PtyPair {
     fn new() -> io::Result<Self> {
         let mut master_fd: RawFd = -1;
         let mut slave_fd: RawFd = -1;
+        // SAFETY: both fd pointers are valid writable storage, and the
+        // optional name/termios/winsize pointers are documented as nullable.
         let result = unsafe {
             libc::openpty(
                 &mut master_fd,
@@ -115,7 +117,11 @@ impl PtyPair {
             return Err(io::Error::last_os_error());
         }
 
+        // SAFETY: openpty succeeded and master_fd is a fresh descriptor owned
+        // by this function, so wrapping it in File transfers unique ownership.
         let master = unsafe { File::from_raw_fd(master_fd) };
+        // SAFETY: openpty succeeded and slave_fd is a fresh descriptor owned
+        // by this function, so wrapping it in File transfers unique ownership.
         let slave = unsafe { File::from_raw_fd(slave_fd) };
         set_raw_mode(slave.as_raw_fd())?;
 
@@ -125,14 +131,20 @@ impl PtyPair {
 
 fn set_raw_mode(fd: RawFd) -> io::Result<()> {
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: fd is an open PTY descriptor and termios points to valid
+    // writable storage for the duration of the tcgetattr call.
     let result = unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) };
     if result == -1 {
         return Err(io::Error::last_os_error());
     }
 
+    // SAFETY: tcgetattr succeeded, so termios has been initialized.
     let mut termios = unsafe { termios.assume_init() };
+    // SAFETY: termios is an initialized termios structure owned by this scope.
     unsafe { libc::cfmakeraw(&mut termios) };
 
+    // SAFETY: fd is an open PTY descriptor and termios is a valid initialized
+    // termios structure.
     let result = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) };
     if result == -1 {
         return Err(io::Error::last_os_error());
@@ -161,6 +173,8 @@ fn read_byte_with_deadline(file: &mut File, deadline: Instant) -> io::Result<u8>
             revents: 0,
         };
 
+        // SAFETY: poll_fd is a valid pollfd for the duration of the call and
+        // nfds is 1, matching the single-element array.
         let result = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
         if result == -1 {
             let error = io::Error::last_os_error();
