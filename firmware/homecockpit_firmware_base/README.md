@@ -59,7 +59,7 @@ let hello = build_device_hello_packet(descriptor);
 let frame = encode_set_frame(0x02, &hello)?;
 
 let mut state = DeviceRuntimeState::new();
-state.assign_address(0x02);
+state.assign_address(0x02)?;
 let event = build_button_control_event(&mut state, 3, true)?;
 let frame = encode_set_frame(0x02, &event)?;
 ```

@@ -17,6 +17,7 @@ pub const FEATURE_CONTROL_EVENTS: u32 = 1 << 0;
 pub enum FirmwareBaseError {
     Packet(AppPacketError),
     DeviceAddressUnassigned,
+    InvalidAddress(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +41,14 @@ impl DeviceRuntimeState {
         self.address
     }
 
-    pub fn assign_address(&mut self, address: u8) {
+    pub fn assign_address(&mut self, address: u8) -> Result<(), FirmwareBaseError> {
+        if !is_client_address(address) {
+            return Err(FirmwareBaseError::InvalidAddress(address));
+        }
         self.address = Some(address);
         self.next_control_seq = 0;
         self.last_display_seq = None;
+        Ok(())
     }
 
     pub fn release_address(&mut self) -> Option<u8> {
@@ -97,14 +102,33 @@ impl DeviceDescriptor {
     }
 }
 
-pub fn control_id_from_matrix_position(row: u8, column: u8, columns: u8) -> u16 {
-    u16::from(row) * u16::from(columns) + u16::from(column)
+const IMCP_UNASSIGNED_ADDRESS: u8 = 0x00;
+const IMCP_CLIENT_ADDRESS_START: u8 = 0x02;
+const IMCP_CLIENT_ADDRESS_END: u8 = 0xFE;
+
+fn is_client_address(address: u8) -> bool {
+    (IMCP_CLIENT_ADDRESS_START..=IMCP_CLIENT_ADDRESS_END).contains(&address)
+}
+
+pub fn control_id_from_matrix_position(row: u8, column: u8, columns: u8) -> Option<u16> {
+    if column >= columns {
+        return None;
+    }
+    u16::from(row)
+        .checked_mul(u16::from(columns))?
+        .checked_add(u16::from(column))
 }
 
 pub fn try_assign_address_from_frame(state: &mut DeviceRuntimeState, frame: &Frame) -> Option<u8> {
+    if frame.from_address() != IMCP_MASTER_ADDRESS {
+        return None;
+    }
+    if frame.to_address() != Address::Unicast(IMCP_UNASSIGNED_ADDRESS) {
+        return None;
+    }
     match frame.payload() {
         FramePayload::SetAddress { address, .. } => {
-            state.assign_address(*address);
+            state.assign_address(*address).ok()?;
             Some(*address)
         }
         _ => None,
@@ -115,10 +139,12 @@ pub fn try_release_address_from_frame(state: &mut DeviceRuntimeState, frame: &Fr
     if frame.from_address() != IMCP_MASTER_ADDRESS {
         return None;
     }
+    let current = state.address()?;
+    if frame.to_address() != Address::Unicast(current) {
+        return None;
+    }
     match frame.payload() {
-        FramePayload::ReleaseAddress(address) if state.address() == Some(*address) => {
-            state.release_address()
-        }
+        FramePayload::ReleaseAddress(address) if *address == current => state.release_address(),
         _ => None,
     }
 }
@@ -207,6 +233,7 @@ pub fn apply_master_application_frame(
     }
 
     if let FramePayload::Data(payload) = frame.payload()
+        && state.address().is_some()
         && let Ok(data) = decode_data_packet(payload.as_slice())
     {
         let accepted = state.accept_display_data(&data);
@@ -224,11 +251,11 @@ mod tests {
     #[test]
     fn device_runtime_state_resets_sequence_on_address_assignment() {
         let mut state = DeviceRuntimeState::new();
-        state.assign_address(0x20);
+        state.assign_address(0x20).unwrap();
         assert_eq!(state.take_next_control_seq().unwrap(), 0);
         assert_eq!(state.take_next_control_seq().unwrap(), 1);
 
-        state.assign_address(0x21);
+        state.assign_address(0x21).unwrap();
         assert_eq!(state.address(), Some(0x21));
         assert_eq!(state.take_next_control_seq().unwrap(), 0);
     }
@@ -236,7 +263,7 @@ mod tests {
     #[test]
     fn release_address_clears_the_runtime_address_and_sequences() {
         let mut state = DeviceRuntimeState::new();
-        state.assign_address(0x22);
+        state.assign_address(0x22).unwrap();
         assert_eq!(state.take_next_control_seq().unwrap(), 0);
 
         let release = Frame::new(
@@ -268,7 +295,7 @@ mod tests {
     #[test]
     fn button_control_event_uses_runtime_sequence() {
         let mut state = DeviceRuntimeState::new();
-        state.assign_address(0x02);
+        state.assign_address(0x02).unwrap();
 
         let packet = build_button_control_event(&mut state, 7, true).unwrap();
         assert_eq!(
@@ -353,7 +380,7 @@ mod tests {
     #[test]
     fn non_master_frames_do_not_update_display_or_queue_hello() {
         let mut state = DeviceRuntimeState::new();
-        state.assign_address(0x22);
+        state.assign_address(0x22).unwrap();
         let assigned = Address::Unicast(0x22);
 
         assert_eq!(
@@ -427,6 +454,188 @@ mod tests {
         );
         assert_eq!(effect, MasterApplicationEffect::none());
     }
+
+    #[test]
+    fn assign_address_rejects_reserved_addresses() {
+        let mut state = DeviceRuntimeState::new();
+        for invalid in [0x00, 0x01, 0xFF] {
+            assert_eq!(
+                state.assign_address(invalid),
+                Err(FirmwareBaseError::InvalidAddress(invalid))
+            );
+            assert_eq!(state.address(), None);
+        }
+
+        state.assign_address(0x02).unwrap();
+        assert_eq!(
+            state.assign_address(0x00),
+            Err(FirmwareBaseError::InvalidAddress(0x00))
+        );
+        assert_eq!(
+            state.assign_address(0x01),
+            Err(FirmwareBaseError::InvalidAddress(0x01))
+        );
+        assert_eq!(
+            state.assign_address(0xFF),
+            Err(FirmwareBaseError::InvalidAddress(0xFF))
+        );
+        assert_eq!(state.address(), Some(0x02));
+
+        assert_eq!(state.assign_address(0xFE), Ok(()));
+        assert_eq!(state.address(), Some(0xFE));
+    }
+
+    #[test]
+    fn try_assign_address_from_frame_rejects_invalid_sources_targets_and_addresses() {
+        let mut state = DeviceRuntimeState::new();
+        let wrong_source = Frame::new(
+            Address::Unicast(0x00),
+            0x02,
+            FramePayload::SetAddress {
+                address: 0x05,
+                id: 1,
+            },
+        );
+        assert_eq!(
+            try_assign_address_from_frame(&mut state, &wrong_source),
+            None
+        );
+        assert_eq!(state.address(), None);
+
+        for to in [Address::Unicast(0x05), Address::Broadcast] {
+            let wrong_target = Frame::new(
+                to,
+                IMCP_MASTER_ADDRESS,
+                FramePayload::SetAddress {
+                    address: 0x05,
+                    id: 2,
+                },
+            );
+            assert_eq!(
+                try_assign_address_from_frame(&mut state, &wrong_target),
+                None
+            );
+            assert_eq!(state.address(), None);
+        }
+
+        for invalid in [0x00u8, 0x01, 0xFF] {
+            let reserved = Frame::new(
+                Address::Unicast(0x00),
+                IMCP_MASTER_ADDRESS,
+                FramePayload::SetAddress {
+                    address: invalid,
+                    id: 3,
+                },
+            );
+            assert_eq!(try_assign_address_from_frame(&mut state, &reserved), None);
+            assert_eq!(state.address(), None);
+        }
+
+        let valid = Frame::new(
+            Address::Unicast(0x00),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::SetAddress {
+                address: 0xFE,
+                id: 4,
+            },
+        );
+        assert_eq!(
+            try_assign_address_from_frame(&mut state, &valid),
+            Some(0xFE)
+        );
+        assert_eq!(state.address(), Some(0xFE));
+    }
+
+    #[test]
+    fn release_address_requires_matching_unicast_destination() {
+        let mut state = DeviceRuntimeState::new();
+        state.assign_address(0x22).unwrap();
+
+        let broadcast = Frame::new(
+            Address::Broadcast,
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        let wrong_destination = Frame::new(
+            Address::Unicast(0x23),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        let wrong_source = Frame::new(
+            Address::Unicast(0x22),
+            0x02,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        for frame in [&broadcast, &wrong_destination, &wrong_source] {
+            assert_eq!(try_release_address_from_frame(&mut state, frame), None);
+            assert_eq!(state.address(), Some(0x22));
+        }
+
+        let release = Frame::new(
+            Address::Unicast(0x22),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        assert_eq!(
+            try_release_address_from_frame(&mut state, &release),
+            Some(0x22)
+        );
+        assert_eq!(state.address(), None);
+    }
+
+    #[test]
+    fn display_data_requires_an_assigned_address() {
+        let mut state = DeviceRuntimeState::new();
+        assert_eq!(
+            apply_master_application_frame(
+                &mut state,
+                &display_frame(Address::Unicast(0x22), 0x01, 4)
+            ),
+            MasterApplicationEffect::none()
+        );
+        assert_eq!(state.last_display_seq, None);
+
+        state.assign_address(0x22).unwrap();
+        let accepted = apply_master_application_frame(
+            &mut state,
+            &display_frame(Address::Unicast(0x22), 0x01, 4),
+        );
+        assert_eq!(
+            accepted.display.as_ref().map(|display| display.accepted),
+            Some(true)
+        );
+        assert_eq!(state.last_display_seq, Some(4));
+
+        let release = Frame::new(
+            Address::Unicast(0x22),
+            IMCP_MASTER_ADDRESS,
+            FramePayload::ReleaseAddress(0x22),
+        );
+        assert_eq!(
+            try_release_address_from_frame(&mut state, &release),
+            Some(0x22)
+        );
+        assert_eq!(
+            apply_master_application_frame(
+                &mut state,
+                &display_frame(Address::Unicast(0x22), 0x01, 5)
+            ),
+            MasterApplicationEffect::none()
+        );
+        assert_eq!(state.last_display_seq, None);
+    }
+
+    #[test]
+    fn control_id_matrix_position_validates_column_bounds() {
+        assert_eq!(control_id_from_matrix_position(0, 4, 5), Some(4));
+        assert_eq!(control_id_from_matrix_position(1, 2, 5), Some(7));
+        assert_eq!(control_id_from_matrix_position(7, 4, 5), Some(39));
+        assert_eq!(control_id_from_matrix_position(0, 5, 5), None);
+        assert_eq!(control_id_from_matrix_position(1, 6, 5), None);
+        assert_eq!(control_id_from_matrix_position(0, 1, 1), None);
+        assert_eq!(control_id_from_matrix_position(0, 0, 0), None);
+        assert_eq!(control_id_from_matrix_position(255, 254, 255), Some(65_279));
+    }
 }
 
 #[cfg(test)]
@@ -457,13 +666,13 @@ mod properties {
             let mut state = DeviceRuntimeState::new();
             prop_assert!(state.take_next_control_seq().is_err());
 
-            state.assign_address(first_address);
+            state.assign_address(first_address).unwrap();
             prop_assert_eq!(state.address(), Some(first_address));
             for expected in 0..first_steps {
                 prop_assert_eq!(state.take_next_control_seq().unwrap(), expected);
             }
 
-            state.assign_address(second_address);
+            state.assign_address(second_address).unwrap();
             prop_assert_eq!(state.address(), Some(second_address));
             for expected in 0..second_steps {
                 prop_assert_eq!(state.take_next_control_seq().unwrap(), expected);
@@ -497,7 +706,7 @@ mod properties {
             let expected = u32::from(row) * u32::from(columns) + u32::from(column);
             prop_assume!(expected <= u32::from(u16::MAX));
             prop_assert_eq!(
-                u32::from(control_id_from_matrix_position(row, column, columns)),
+                u32::from(control_id_from_matrix_position(row, column, columns).unwrap()),
                 expected
             );
         }
@@ -534,7 +743,7 @@ mod properties {
     #[test]
     fn control_sequence_wraps_to_zero() {
         let mut state = DeviceRuntimeState::new();
-        state.assign_address(0x02);
+        state.assign_address(0x02).unwrap();
         for expected in 0..=u16::MAX {
             assert_eq!(state.take_next_control_seq().unwrap(), expected);
         }

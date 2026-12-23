@@ -82,7 +82,7 @@ Button / switch
 
 `Manager = 条件` の import command test は、Manager 統合を調べる場合だけ必要です。DCS-BIOS 単体の command path は別の送信手段でも確認できます。`firmware次第` は、対象 Pico に調査対象の build が既に入っていると証明できれば再書き込み不要、証明できなければ書き込みが必要という意味です。probe の列挙や `probe-rs info` だけなら firmware を上書きする必要はありません。`probe-rs run` は書き込みを伴うため、read-only の接続確認とは区別してください。
 
-現状のリポジトリには HCP の `DeviceKind::ImcpHub` と Manager の Hub/child 列挙処理はありますが、専用の IMCP Hub firmware crate はありません。Hub 経路の実機検証を計画するときは、使用する Hub hardware、firmware の所在・version、接続 topology をユーザーに確認してください。
+現状のリポジトリには HCP の `DeviceKind::ImcpHub`（wire ID `0x0002`、experimental）と Manager の Hub/child 列挙処理はありますが、専用の IMCP Hub firmware crate はありません。Hub は Manager から 1 つの IMCP root endpoint として見え、child の IMCP/HCP フレームを中継します。Manager は Hub の root address へ master `0x01` から `RequestDeviceHello`（`ControlEvent`、control_id `0xFF00`）をユニキャスト送信し、child の `DeviceHello` 応答を ACK して gateway と相関します。Hub 自身と child は IMCP client address `0x02..=0xFE` を共有し、`0x00` / `0x01` / `0xFF` は予約値です。詳細は [`../firmware/hcp/README.md`](../firmware/hcp/README.md) を参照してください。Hub 経路の実機検証を計画するときは、使用する Hub hardware、firmware の所在・version、接続 topology をユーザーに確認してください。
 
 ## 症状から最初の観測点を選ぶ
 

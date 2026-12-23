@@ -458,7 +458,14 @@ fn enqueue_control_event(sender: &FrameSender, row: u8, column: u8, pressed: boo
         let Some(address) = state.address() else {
             return;
         };
-        let control_id = control_id_from_matrix_position(row, column, CONTROL_MATRIX_COLUMNS);
+        let Some(control_id) = control_id_from_matrix_position(row, column, CONTROL_MATRIX_COLUMNS)
+        else {
+            warn!(
+                "matrix position out of range row={} column={} columns={}",
+                row, column, CONTROL_MATRIX_COLUMNS
+            );
+            return;
+        };
         match build_button_control_event(&mut state, control_id, pressed)
             .and_then(|packet| encode_set_frame(address, &packet))
         {

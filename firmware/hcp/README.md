@@ -276,6 +276,35 @@ let request_hello = AppPacketKind::ControlEvent(ControlEvent {
 let bytes = encode_set_packet(&request_hello)?;
 ```
 
+## DeviceKind::ImcpHub のワイヤ契約（現状）
+
+`DeviceKind::ImcpHub` は wire ID `0x0002` で、`DeviceHello.device_kind` に載せて通知します。
+現状は **experimental** であり、このリポジトリに専用の IMCP Hub firmware crate はありません。
+Manager 側には Hub を root とする child 列挙・gateway 相関処理がありますが、実機 Hub の
+firmware 実装は別途用意する前提です。
+
+想定するワイヤ上の振る舞い:
+
+- Hub は Manager から見ると 1 つの IMCP endpoint（root）として接続し、自身の `DeviceHello`
+  （`device_kind = ImcpHub`）を返します。`device_id` は Hub 固有の安定 ID です。
+- Hub は配下の child device の IMCP/HCP フレームを中継します。Manager は Hub の root
+  address に対して、master `0x01` から `Set` で
+  `ControlEvent { control_id: CONTROL_ID_REQUEST_DEVICE_HELLO, event: RequestDeviceHello }`
+  をユニキャスト送信し、child の `DeviceHello` 応答を同じ接続上で受け取ります。
+  Manager は child の応答フレームに ACK を返します。
+- child の `Join` / `SetAddress` / `Data` / `Set` も Hub 経由で中継されます。Manager は
+  child の `Join` を観測してアドレスを割り当て、その `SetAddress` を返します。child の
+  `assigned_address` と `DeviceHello.device_id` の組み合わせから gateway を相関します。
+- アドレス空間は Hub 自身と child で IMCP の client アドレス `0x02..=0xFE` を共有します。
+  `0x00`（未割り当て）、`0x01`（master）、`0xFF`（broadcast）は予約値です。Hub は
+  自身と child が同じアドレスを使わないよう、Manager の割り当てを尊重する必要があります。
+- Hub の `Capabilities`（displays / controls / features）は Hub 自体の能力を表し、child の
+  能力は child の `DeviceHello` 側で通知します。
+- `protocol_version` は他の HCP デバイスと同じく `APP_PROTOCOL_VERSION`（v2）と一致必須です。
+- 専用 Hub firmware crate が未実装の間、Hub 経路の実機検証は Hub hardware / firmware の
+  所在と version を確認してから計画してください。Manager の Hub 列挙ロジックは
+  `DeviceKind::ImcpHub` を返す互換デバイスに対してのみ有効です。
+
 ## Compatibility Notes
 
 - HCP v2 は HCP v1（`postcard` 自動 derive）と wire 非互換です。v1 の packet を v2 として
