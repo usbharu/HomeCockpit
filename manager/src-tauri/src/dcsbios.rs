@@ -272,12 +272,54 @@ pub(crate) fn prepare_export_listener_rebind(
 ) -> Result<Option<BoundExportSocket>, String> {
     let listener_active = lock_or_recover(&state.listener).is_some();
     let previous = lock_or_recover(&state.config).clone();
-    if !export_listener_needs_rebind(listener_active, &previous, config) {
+    if !export_listener_needs_rebind(listener_active, &previous, config)
+        || previous.export_port == config.export_port
+    {
         return Ok(None);
     }
     bind_export_socket(config)
         .map(Some)
         .map_err(|error| format!("Failed to rebind DCS-BIOS export listener: {error}"))
+}
+
+fn restore_after_failed_rebind<T>(
+    previous: &DcsBiosConnectionConfig,
+    original_error: String,
+    restore_previous: impl FnOnce(&DcsBiosConnectionConfig) -> Result<(), String>,
+) -> Result<T, String> {
+    match restore_previous(previous) {
+        Ok(()) => Err(original_error),
+        Err(restore_error) => Err(format!(
+            "{original_error} Failed to restore previous DCS-BIOS export listener: {restore_error}"
+        )),
+    }
+}
+
+pub(crate) fn rebind_export_socket_same_port<T>(
+    previous: &DcsBiosConnectionConfig,
+    next: &DcsBiosConnectionConfig,
+    stop_existing: impl FnOnce(),
+    persist_and_commit: impl FnOnce() -> Result<T, String>,
+    restore_previous: impl FnOnce(&DcsBiosConnectionConfig) -> Result<(), String>,
+) -> Result<(BoundExportSocket, T), String> {
+    stop_existing();
+    let binding = match bind_export_socket(next) {
+        Ok(binding) => binding,
+        Err(error) => {
+            return restore_after_failed_rebind(
+                previous,
+                format!("Failed to rebind DCS-BIOS export listener: {error}"),
+                restore_previous,
+            );
+        }
+    };
+    match persist_and_commit() {
+        Ok(value) => Ok((binding, value)),
+        Err(error) => {
+            drop(binding);
+            restore_after_failed_rebind(previous, error, restore_previous)
+        }
+    }
 }
 
 pub(crate) fn update_dcsbios_config_inner(
@@ -288,21 +330,46 @@ pub(crate) fn update_dcsbios_config_inner(
     validate_dcsbios_config(&config)?;
     let rebound = {
         let _lifecycle_guard = lock_or_recover(&state.dcsbios_lifecycle_lock);
-        let binding = prepare_export_listener_rebind(state, &config)?;
-        with_persistence_lock(|| {
-            let mut persisted = state.persisted_state();
-            persisted.dcsbios_config = config.clone();
-            state.persist_state(app, &persisted)?;
-            *lock_or_recover(&state.config) = config.clone();
-            Ok(())
-        })?;
-        if let Some(binding) = binding {
-            state.stop_listener_silently_locked();
+        let listener_active = lock_or_recover(&state.listener).is_some();
+        let previous = lock_or_recover(&state.config).clone();
+        let needs_rebind = export_listener_needs_rebind(listener_active, &previous, &config);
+        if needs_rebind && previous.export_port == config.export_port {
+            state.ensure_persistence_allowed()?;
+            let (binding, ()) = rebind_export_socket_same_port(
+                &previous,
+                &config,
+                || state.stop_listener_silently_locked(),
+                || {
+                    with_persistence_lock(|| {
+                        let mut persisted = state.persisted_state();
+                        persisted.dcsbios_config = config.clone();
+                        state.persist_state(app, &persisted)?;
+                        *lock_or_recover(&state.config) = config.clone();
+                        Ok(())
+                    })
+                },
+                |previous| state.restore_previous_export_listener_locked(app, previous),
+            )?;
             state.prepare_listener_start_locked(app, &config);
             state.spawn_listener_with_binding_locked(app.clone(), binding);
             true
         } else {
-            false
+            let binding = prepare_export_listener_rebind(state, &config)?;
+            with_persistence_lock(|| {
+                let mut persisted = state.persisted_state();
+                persisted.dcsbios_config = config.clone();
+                state.persist_state(app, &persisted)?;
+                *lock_or_recover(&state.config) = config.clone();
+                Ok(())
+            })?;
+            if let Some(binding) = binding {
+                state.stop_listener_silently_locked();
+                state.prepare_listener_start_locked(app, &config);
+                state.spawn_listener_with_binding_locked(app.clone(), binding);
+                true
+            } else {
+                false
+            }
         }
     };
     state.restart_endpoint_listeners(app)?;

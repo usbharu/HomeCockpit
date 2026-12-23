@@ -549,6 +549,10 @@ impl RuntimeState {
         *lock_or_recover(&self.persistence_blocked_reason) = Some(reason);
     }
 
+    fn ensure_persistence_allowed(&self) -> Result<(), String> {
+        check_persistence_not_blocked(&self.persistence_blocked_reason)
+    }
+
     fn persist_state(
         &self,
         app: &AppHandle,
@@ -1489,6 +1493,42 @@ impl RuntimeState {
         });
     }
 
+    fn restore_previous_export_listener_locked(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        previous: &DcsBiosConnectionConfig,
+    ) -> Result<(), String> {
+        match bind_export_socket(previous) {
+            Ok(binding) => {
+                self.prepare_listener_start_locked(app, previous);
+                self.spawn_listener_with_binding_locked(app.clone(), binding);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "Failed to restore DCS-BIOS export listener for {}:{}: {error}",
+                    previous.export_host, previous.export_port
+                );
+                self.set_status(
+                    app,
+                    DcsBiosStatus {
+                        connection_state: "error".to_string(),
+                        last_seen_at: None,
+                        last_packet_at: None,
+                        packets_per_second: 0,
+                        total_packets: 0,
+                        aircraft_name: None,
+                        error: Some(message.clone()),
+                        diagnostics: Vec::new(),
+                    },
+                    Some(previous),
+                );
+                self.push_log(app, "ERROR", "dcsbios", message.clone());
+                Err(message)
+            }
+        }
+    }
+
     fn start_listener_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
         self.stop_listener_locked(&app);
 
@@ -2041,15 +2081,20 @@ fn validate_learn_request(request: &LearnRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn persist_state_with_guard(
-    blocked_reason: &Mutex<Option<String>>,
-    write: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+fn check_persistence_not_blocked(blocked_reason: &Mutex<Option<String>>) -> Result<(), String> {
     if let Some(reason) = lock_or_recover(blocked_reason).clone() {
         return Err(format!(
             "Refusing to overwrite manager state because the existing file is protected: {reason}"
         ));
     }
+    Ok(())
+}
+
+fn persist_state_with_guard(
+    blocked_reason: &Mutex<Option<String>>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    check_persistence_not_blocked(blocked_reason)?;
     write()
 }
 
@@ -2965,6 +3010,159 @@ mod tests {
             .is_none());
         assert_eq!(*lock_or_recover(&state.config), previous);
         drop(blocker);
+    }
+
+    #[test]
+    fn same_port_export_host_rebind_succeeds_after_closing_previous_socket() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let multicast = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let restore_called = Arc::new(AtomicBool::new(false));
+        let restore_called_for_closure = restore_called.clone();
+        let (binding, ()) = rebind_export_socket_same_port(
+            &previous,
+            &multicast,
+            move || drop(active),
+            || Ok(()),
+            move |_| {
+                restore_called_for_closure.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("same-port unicast to multicast switch must succeed");
+        assert!(!restore_called.load(Ordering::Relaxed));
+        assert_eq!(binding.bind_addr.port(), port);
+        assert_eq!(
+            binding.multicast_group,
+            Some("239.255.50.10".parse::<Ipv4Addr>().unwrap())
+        );
+
+        let second_multicast = DcsBiosConnectionConfig {
+            export_host: "239.255.50.11".to_string(),
+            ..multicast.clone()
+        };
+        let (binding, ()) = rebind_export_socket_same_port(
+            &multicast,
+            &second_multicast,
+            move || drop(binding),
+            || Ok(()),
+            |_| Err("previous listener must not be restored on success".to_string()),
+        )
+        .expect("same-port multicast group switch must succeed");
+        assert_eq!(
+            binding.multicast_group,
+            Some("239.255.50.11".parse::<Ipv4Addr>().unwrap())
+        );
+        assert_eq!(binding.bind_addr.port(), port);
+    }
+
+    #[test]
+    fn same_port_rebind_bind_failure_restores_previous_config_and_listener() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let state = Arc::new(RuntimeState::new());
+        *lock_or_recover(&state.config) = previous.clone();
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let blocker_slot = Arc::new(Mutex::new(None));
+        let restore_slot = Arc::new(Mutex::new(None));
+        let blocker_for_stop = blocker_slot.clone();
+        let blocker_for_restore = blocker_slot.clone();
+        let restore_slot_for_closure = restore_slot.clone();
+        let persist_called = Arc::new(AtomicBool::new(false));
+        let persist_called_for_closure = persist_called.clone();
+        let state_for_persist = state.clone();
+        let next_for_persist = next.clone();
+
+        let result: Result<(BoundExportSocket, ()), String> = rebind_export_socket_same_port(
+            &previous,
+            &next,
+            move || {
+                drop(active);
+                *lock_or_recover(&blocker_for_stop) =
+                    Some(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("block port"));
+            },
+            move || {
+                persist_called_for_closure.store(true, Ordering::Relaxed);
+                *lock_or_recover(&state_for_persist.config) = next_for_persist.clone();
+                Ok(())
+            },
+            move |previous_config| {
+                *lock_or_recover(&blocker_for_restore) = None;
+                let restored = bind_export_socket(previous_config)?;
+                *lock_or_recover(&restore_slot_for_closure) = Some(restored);
+                Ok(())
+            },
+        );
+        let error = result.expect_err("new bind failure must restore old config");
+        assert!(error.contains("Failed to rebind"), "{error}");
+        assert!(!persist_called.load(Ordering::Relaxed));
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        let restored = lock_or_recover(&restore_slot);
+        assert_eq!(
+            restored.as_ref().map(|binding| binding.bind_addr.port()),
+            Some(port)
+        );
+    }
+
+    #[test]
+    fn same_port_rebind_persistence_failure_restores_previous_config_and_listener() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let state = RuntimeState::new();
+        *lock_or_recover(&state.config) = previous.clone();
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let restore_slot = Arc::new(Mutex::new(None));
+        let restore_slot_for_closure = restore_slot.clone();
+
+        let result: Result<(BoundExportSocket, ()), String> = rebind_export_socket_same_port(
+            &previous,
+            &next,
+            move || drop(active),
+            || Err("disk full".to_string()),
+            move |previous_config| {
+                let restored = bind_export_socket(previous_config)?;
+                *lock_or_recover(&restore_slot_for_closure) = Some(restored);
+                Ok(())
+            },
+        );
+        let error = result.expect_err("persistence failure must roll back");
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        let restored = lock_or_recover(&restore_slot);
+        assert_eq!(
+            restored.as_ref().map(|binding| binding.bind_addr.port()),
+            Some(port)
+        );
     }
 
     #[test]
