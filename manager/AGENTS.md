@@ -56,7 +56,7 @@
 - UI 変更では keyboard focus、label、disabled/busy、empty/error/browser-only state を確認してください。
 - Tauri command は薄く保ち、validation・変換・protocol 処理を unit test 可能な helper に分けます。
 - backend test は [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) の既存 test module を基準に追加し、real DCS、serial device、固定 port、個人の home directory、race-dependent sleep に依存させないでください。
-- frontend test runner は現在ありません。UI は production build と対象画面の manual smoke test、native behavior は Tauri runtime で確認します。
+- frontend の typecheck は `pnpm run typecheck`、unit test は Node 標準 test runner と [`scripts/ts-loader.mjs`](scripts/ts-loader.mjs) で `src/lib/*.test.ts` を実行する `pnpm run test`、production build は `pnpm run build` です。UI と native behavior は Tauri runtime で manual smoke test します。
 - 最終検証は [CI workflow の Manager frontend/backend jobs](../.github/workflows/ci.yml) と同じコマンドを各 working directory で実行します。Linux では Tauri/serialport の native package が必要です。
 - UI の PR には screenshot または screen recording を添えます。network/serial/hardware の検証は環境と観測結果を記載し、実機未確認なら明記してください。
 

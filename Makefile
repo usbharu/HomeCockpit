@@ -19,7 +19,7 @@ help:
 		'  check-all             Run Rust, CI script, and Manager frontend checks' \
 		'  check-rust            Run all Cargo project checks' \
 		'  check-scripts         Run .github/scripts unit tests (Python and Node)' \
-		'  check-manager         Install and build the Manager frontend' \
+		'  check-manager         Install, typecheck, test, and build the Manager frontend' \
 		'  check-imcp            imcp workspace checks' \
 		'  check-dcs-bios        dcs-bios-rs checks' \
 		'  check-utils           utils workspace checks' \
@@ -73,4 +73,6 @@ check-scripts:
 
 check-manager:
 	cd manager && $(PNPM) install --frozen-lockfile
+	cd manager && $(PNPM) run typecheck
+	cd manager && $(PNPM) run test
 	cd manager && $(PNPM) run build

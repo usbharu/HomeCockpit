@@ -57,4 +57,4 @@ Trace tools return arrays in observation order. `id` is a process-local cursor: 
 
 ## Development checks
 
-Run `pnpm run build` in `manager/`. Run `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --locked --lib --bins -- -D warnings` in `manager/src-tauri/`.
+Run `pnpm run typecheck`, `pnpm run test`, and `pnpm run build` in `manager/`. Run `cargo test --locked`, `cargo fmt --all -- --check`, and `cargo clippy --locked --lib --bins -- -D warnings` in `manager/src-tauri/`.

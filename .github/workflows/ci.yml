@@ -547,6 +547,12 @@ jobs:
       - name: Install frontend dependencies
         working-directory: manager
         run: pnpm install --frozen-lockfile
+      - name: Typecheck frontend
+        working-directory: manager
+        run: pnpm run typecheck
+      - name: Test frontend
+        working-directory: manager
+        run: pnpm run test
       - name: Build frontend
         working-directory: manager
         run: pnpm run build
