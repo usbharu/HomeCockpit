@@ -396,6 +396,262 @@ fn client_pongs_a_broadcast_ping_with_the_ping_sequence() {
 }
 
 #[test]
+fn ready_client_ignores_another_clients_set_address_on_the_shared_bus() {
+    block_on(async {
+        let mut master = new_master();
+        let (mut first, mut first_injector) = new_client();
+        let (mut second, _second_injector) = new_client();
+        let first_id = 0x1111_1111;
+        let second_id = 0x2222_2222;
+        assert_eq!(join(&mut master.master, &mut first, first_id).await, 0x02);
+        assert_eq!(join(&mut master.master, &mut second, second_id).await, 0x03);
+
+        let other_assignment = Frame::with_seq(
+            Address::Unicast(0x00),
+            0x01,
+            900,
+            FramePayload::SetAddress {
+                address: 0x03,
+                id: second_id,
+            },
+        );
+        assert_eq!(
+            first
+                .read_tick(&encode_frame(&other_assignment))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(first.address(), 0x02);
+        assert!(matches!(
+            first.node_type(),
+            NodeType::Client(ClientState::Ready(id)) if *id == first_id
+        ));
+        assert_eq!(first.pending_response_count(), 0);
+
+        // No ACK was queued for the other client's SetAddress.
+        first_injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x02,
+                FramePayload::Data(heapless::Vec::new()),
+            ))
+            .await
+            .unwrap();
+        let sent = decode_frame(&first.write_tick().await.unwrap());
+        assert_eq!(sent.payload(), &FramePayload::Data(heapless::Vec::new()));
+
+        // The client's own duplicate SetAddress is still acknowledged.
+        let own_assignment = Frame::with_seq(
+            Address::Unicast(0x00),
+            0x01,
+            901,
+            FramePayload::SetAddress {
+                address: 0x02,
+                id: first_id,
+            },
+        );
+        assert_eq!(
+            first
+                .read_tick(&encode_frame(&own_assignment))
+                .await
+                .unwrap(),
+            None
+        );
+        let ack = decode_frame(&first.write_tick().await.unwrap());
+        assert_eq!(ack.payload(), &FramePayload::Ack(901));
+    });
+}
+
+#[test]
+fn broadcast_set_address_is_ignored_in_joining_and_ready() {
+    block_on(async {
+        let (mut client, _injector) = new_client();
+        let id = 0x3333_3333;
+        client.send_join(id).await.unwrap();
+        let join_bytes = client.write_tick().await.unwrap();
+        let join = decode_frame(&join_bytes);
+        assert_eq!(join.payload(), &FramePayload::Join(id));
+
+        let broadcast_assignment = Frame::with_seq(
+            Address::Broadcast,
+            0x01,
+            910,
+            FramePayload::SetAddress { address: 0x02, id },
+        );
+        assert_eq!(
+            client
+                .read_tick(&encode_frame(&broadcast_assignment))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(client.address(), 0x00);
+        assert!(matches!(
+            client.node_type(),
+            NodeType::Client(ClientState::Joining(own_id)) if *own_id == id
+        ));
+
+        let assignment = Frame::with_seq(
+            Address::Unicast(0x00),
+            0x01,
+            911,
+            FramePayload::SetAddress { address: 0x02, id },
+        );
+        let accepted = client
+            .read_tick(&encode_frame(&assignment))
+            .await
+            .unwrap()
+            .expect("joining client should accept its SetAddress");
+        assert_eq!(accepted.payload(), assignment.payload());
+        assert_eq!(client.address(), 0x02);
+        let ack = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(ack.payload(), &FramePayload::Ack(911));
+
+        let broadcast_duplicate = Frame::with_seq(
+            Address::Broadcast,
+            0x01,
+            912,
+            FramePayload::SetAddress { address: 0x02, id },
+        );
+        assert_eq!(
+            client
+                .read_tick(&encode_frame(&broadcast_duplicate))
+                .await
+                .unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+fn unassigned_client_ignores_frames_to_zero_and_broadcast() {
+    block_on(async {
+        let (mut client, mut injector) = new_client();
+        let payloads = [
+            FramePayload::Set(heapless::Vec::from_slice(&[0x10]).unwrap()),
+            FramePayload::Ping,
+            FramePayload::Data(heapless::Vec::from_slice(&[0x20]).unwrap()),
+            FramePayload::Ack(7),
+            FramePayload::Pong(8),
+        ];
+        for payload in payloads {
+            let to_zero = Frame::with_seq(Address::Unicast(0x00), 0x01, 950, payload.clone());
+            let broadcast = Frame::with_seq(Address::Broadcast, 0x01, 951, payload);
+            assert_eq!(
+                client.read_tick(&encode_frame(&to_zero)).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                client.read_tick(&encode_frame(&broadcast)).await.unwrap(),
+                None
+            );
+        }
+        assert_eq!(client.address(), 0x00);
+        assert!(matches!(
+            client.node_type(),
+            NodeType::Client(ClientState::NotReady)
+        ));
+        assert_eq!(client.pending_response_count(), 0);
+
+        // No ACK or Pong was queued from address 0x00.
+        injector
+            .send(Frame::new(
+                Address::Unicast(0x01),
+                0x01,
+                FramePayload::Data(heapless::Vec::new()),
+            ))
+            .await
+            .unwrap();
+        let sent = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(sent.payload(), &FramePayload::Data(heapless::Vec::new()));
+    });
+}
+
+#[test]
+fn joining_client_ignores_unassigned_and_broadcast_non_set_address_frames() {
+    block_on(async {
+        let (mut client, _injector) = new_client();
+        let id = 0x6666_6666;
+        client.send_join(id).await.unwrap();
+        client.write_tick().await.unwrap();
+
+        let ping = Frame::with_seq(Address::Unicast(0x00), 0x01, 960, FramePayload::Ping);
+        let broadcast_ping = Frame::with_seq(Address::Broadcast, 0x01, 961, FramePayload::Ping);
+        let broadcast_set = Frame::with_seq(
+            Address::Broadcast,
+            0x01,
+            962,
+            FramePayload::Set(heapless::Vec::from_slice(&[0xAA]).unwrap()),
+        );
+        for frame in [&ping, &broadcast_ping, &broadcast_set] {
+            assert_eq!(client.read_tick(&encode_frame(frame)).await.unwrap(), None);
+        }
+
+        let assignment = Frame::with_seq(
+            Address::Unicast(0x00),
+            0x01,
+            963,
+            FramePayload::SetAddress { address: 0x02, id },
+        );
+        let accepted = client
+            .read_tick(&encode_frame(&assignment))
+            .await
+            .unwrap()
+            .expect("joining client should accept its SetAddress");
+        assert_eq!(accepted.payload(), assignment.payload());
+        let ack = decode_frame(&client.write_tick().await.unwrap());
+        assert_eq!(ack.payload(), &FramePayload::Ack(963));
+    });
+}
+
+#[test]
+fn master_ignores_join_not_addressed_to_or_from_the_expected_node() {
+    block_on(async {
+        let mut master = new_master();
+        let broadcast_join = Frame::with_seq(
+            Address::Broadcast,
+            0x00,
+            20,
+            FramePayload::Join(0x4444_4444),
+        );
+        assert_eq!(
+            master
+                .master
+                .read_tick(&encode_frame(&broadcast_join))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(master.master.pending_response_count(), 0);
+        assert!(!master.master.master_address_in_use(0x02));
+
+        let wrong_source = Frame::with_seq(
+            Address::Unicast(0x01),
+            0x03,
+            21,
+            FramePayload::Join(0x4444_4444),
+        );
+        assert_eq!(
+            master
+                .master
+                .read_tick(&encode_frame(&wrong_source))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(master.master.pending_response_count(), 0);
+        assert!(!master.master.master_address_in_use(0x02));
+
+        let (mut client, _injector) = new_client();
+        assert_eq!(
+            join(&mut master.master, &mut client, 0x5555_5555).await,
+            0x02
+        );
+    });
+}
+
+#[test]
 fn address_pool_exhausts_after_all_client_addresses() {
     block_on(async {
         let mut master = new_master();

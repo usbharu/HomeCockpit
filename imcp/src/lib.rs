@@ -587,23 +587,47 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
             None => return Ok(None),
         };
 
-        let addressed_to_self = match frame.to_address() {
-            Address::Broadcast => true,
-            Address::Unicast(a) if a == self.address => true,
-            // A SetAddress frame is deliberately sent to the unassigned address.
-            // Accept it after the first assignment as well so a lost ACK can be
-            // recovered by retransmitting the same frame.
-            Address::Unicast(a)
-                if a == UNASSIGNED_ADDRESS
-                    && matches!(frame.payload(), FramePayload::SetAddress { .. })
-                    && matches!(
-                        &self.node_type,
-                        NodeType::Client(ClientState::Joining(_) | ClientState::Ready(_))
-                    ) =>
-            {
-                true
-            }
-            Address::Unicast(_) => false,
+        let addressed_to_self = match &self.node_type {
+            NodeType::Master(_) => match frame.to_address() {
+                Address::Broadcast => true,
+                Address::Unicast(address) => address == self.address,
+            },
+            NodeType::Client(state) => match state {
+                // A NotReady client is always unassigned (0x00) and only
+                // participates in SetAddress reception. Other frames to 0x00
+                // and broadcast traffic must not be answered from 0x00.
+                ClientState::NotReady => {
+                    self.address == UNASSIGNED_ADDRESS
+                        && matches!(frame.to_address(), Address::Unicast(UNASSIGNED_ADDRESS))
+                        && matches!(frame.payload(), FramePayload::SetAddress { .. })
+                }
+                ClientState::Joining(_) => match frame.to_address() {
+                    // A client that rejoined without releasing its old address
+                    // still accepts its new assignment sent to 0x00.
+                    Address::Unicast(UNASSIGNED_ADDRESS) => {
+                        matches!(frame.payload(), FramePayload::SetAddress { .. })
+                    }
+                    // An unassigned (0x00) client must not answer broadcast or
+                    // any other traffic from 0x00. A client with a stale old
+                    // address keeps its previous addressing behavior until the
+                    // new assignment arrives.
+                    Address::Broadcast => self.address != UNASSIGNED_ADDRESS,
+                    Address::Unicast(address) => {
+                        self.address != UNASSIGNED_ADDRESS && address == self.address
+                    }
+                },
+                ClientState::Ready(_) => match frame.to_address() {
+                    Address::Broadcast => true,
+                    // A SetAddress frame is deliberately sent to the
+                    // unassigned address. Accept it after the first assignment
+                    // as well so a lost ACK can be recovered by retransmitting
+                    // the same frame. Ready clients ignore mismatched copies.
+                    Address::Unicast(UNASSIGNED_ADDRESS) => {
+                        matches!(frame.payload(), FramePayload::SetAddress { .. })
+                    }
+                    Address::Unicast(address) => address == self.address,
+                },
+            },
         };
         if !addressed_to_self {
             return Ok(None);
@@ -664,6 +688,10 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                     return Ok(None);
                 }
 
+                if to_address != Address::Unicast(UNASSIGNED_ADDRESS) {
+                    return Ok(None);
+                }
+
                 if AddressBitmap::index(*address).is_none() {
                     return Err(ImcpError::ProtocolError(ProtocolError::InvalidAddress(
                         *address,
@@ -692,9 +720,10 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                         }
                         ClientState::Ready(own_id) => {
                             if self.address != *address || own_id != id {
-                                return Err(ImcpError::ProtocolError(
-                                    ProtocolError::InvalidFrameType(FrameType::SetAddress),
-                                ));
+                                // Another client's assignment shares the bus and
+                                // the unassigned destination. It is not an error
+                                // for this Ready client.
+                                return Ok(None);
                             }
                             self.tx_sender
                                 .send(Frame::new(
@@ -751,7 +780,9 @@ impl<'rx_buf, 'parser_frame_buffer, R: Receiver, S: Sender>
                         FrameType::Join,
                     )));
                 }
-                if from_address != UNASSIGNED_ADDRESS {
+                if from_address != UNASSIGNED_ADDRESS
+                    || to_address != Address::Unicast(MASTER_ADDRESS)
+                {
                     return Ok(None);
                 }
                 let NodeType::Master(state) = &mut self.node_type else {
@@ -1609,11 +1640,11 @@ mod tests {
                 702,
                 FramePayload::Join(0x1111_2222),
             );
+            // An unassigned client ignores non-SetAddress frames to 0x00
+            // rather than responding from address 0x00.
             assert_eq!(
                 harness.client.read_tick(&encode_frame(&join)).await,
-                Err(ImcpError::ProtocolError(ProtocolError::InvalidFrameType(
-                    FrameType::Join
-                )))
+                Ok(None)
             );
         });
     }
