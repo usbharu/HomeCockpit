@@ -6,6 +6,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'upper_panel_ddi/pcb/**'
+      - 'imcp_hub/pcb/**'
       - 'firmware/upper_panel_ddi/**'
       - 'HomeCockpit.kicad_sym'
       - 'Library.pretty/**'

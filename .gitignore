@@ -6,6 +6,8 @@
 !upper_panel_ddi/pcb/button_panel/fp-lib-table
 !upper_panel_ddi/pcb/main_board/fp-lib-table
 !upper_panel_ddi/pcb/main_board/sym-lib-table
+!imcp_hub/pcb/main_board/fp-lib-table
+!imcp_hub/pcb/main_board/sym-lib-table
 **/*-backups/*.zip
 
 .pnpm-store
