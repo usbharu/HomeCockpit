@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Cable, Cpu, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 
 import { ManagerHelpTip, LabelWithHelp } from "@/components/help-tip";
@@ -80,6 +80,31 @@ const DeviceSettings = ({
   const [newEndpoint, setNewEndpoint] = useState<EndpointDraft>(defaultDraft);
   const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
   const lastSyncedEndpoints = useRef(JSON.stringify(deviceEndpoints));
+  const saveRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runSaveEndpoints = useCallback(
+    async (endpoints: DeviceEndpointConfig[]) => {
+      const requestId = ++saveRequestIdRef.current;
+      const error = await onSaveEndpoints(endpoints);
+      if (!mountedRef.current || saveRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (error) {
+        setAutoSaveError(error);
+      } else {
+        setAutoSaveError(null);
+      }
+    },
+    [onSaveEndpoints],
+  );
 
   useEffect(() => {
     const serialized = JSON.stringify(deviceEndpoints);
@@ -113,26 +138,25 @@ const DeviceSettings = ({
       return;
     }
 
+    let cancelled = false;
     const timeoutId = window.setTimeout(() => {
-      void (async () => {
-        const error = await onSaveEndpoints(draftEndpoints);
-        if (error) {
-          setAutoSaveError(error);
-        } else {
-          setAutoSaveError(null);
-        }
-      })();
+      if (cancelled) {
+        return;
+      }
+      void runSaveEndpoints(draftEndpoints);
     }, 400);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [autoSaveError, draftEndpoints, hasUnsavedChanges, onSaveEndpoints]);
+  }, [autoSaveError, draftEndpoints, hasUnsavedChanges, runSaveEndpoints]);
 
   const updateEndpoint = (
     endpointId: string,
     updater: (endpoint: DeviceEndpointConfig) => DeviceEndpointConfig,
   ) => {
+    saveRequestIdRef.current += 1;
     setAutoSaveError(null);
     setDraftEndpoints((current) =>
       current.map((endpoint) => (endpoint.id === endpointId ? updater(endpoint) : endpoint)),
@@ -140,6 +164,7 @@ const DeviceSettings = ({
   };
 
   const removeEndpoint = (endpointId: string) => {
+    saveRequestIdRef.current += 1;
     setAutoSaveError(null);
     setDraftEndpoints((current) => current.filter((endpoint) => endpoint.id !== endpointId));
   };
@@ -172,6 +197,7 @@ const DeviceSettings = ({
       return;
     }
 
+    saveRequestIdRef.current += 1;
     setAutoSaveError(null);
     setDraftEndpoints((current) => [
       ...current,
@@ -243,7 +269,7 @@ const DeviceSettings = ({
               <span>自動保存に失敗しました: {autoSaveError}</span>
               <button
                 type="button"
-                onClick={() => setAutoSaveError(null)}
+                onClick={() => void runSaveEndpoints(draftEndpoints)}
                 className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 再試行

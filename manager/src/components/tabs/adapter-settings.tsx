@@ -169,6 +169,7 @@ export function AdapterSettings({
   const updateForm = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
     setForm((current) => ({ ...current, [key]: value }));
     setPreviewProfile(null);
+    setNotice(null);
   };
 
   const beginProfileEditor = () => {
