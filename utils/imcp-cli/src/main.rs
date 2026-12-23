@@ -213,6 +213,19 @@ impl Receiver for FrameQueueReceiver {
     async fn receive(&mut self) -> Result<Frame, Self::Error> {
         self.0.borrow_mut().pop_front().ok_or(FrameQueueEmpty)
     }
+
+    fn try_receive_urgent(&mut self) -> Result<Option<Frame>, Self::Error> {
+        let mut frames = self.0.borrow_mut();
+        let Some(index) = frames.iter().position(|frame| {
+            matches!(
+                frame.payload(),
+                FramePayload::Ack(_) | FramePayload::Pong(_)
+            )
+        }) else {
+            return Ok(None);
+        };
+        Ok(frames.remove(index))
+    }
 }
 
 fn main() {
@@ -348,6 +361,23 @@ fn handle_line(
     }
 }
 
+fn serial_open_baud_rate(port_name: &str, baud: u32) -> u32 {
+    #[cfg(target_os = "macos")]
+    if is_macos_pty_path(port_name) {
+        // serialport uses IOSSIOSPEED for non-zero baud rates on macOS, which
+        // PTYs reject with ENOTTY. Zero leaves the PTY speed unchanged.
+        return 0;
+    }
+    baud
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_pty_path(path: &str) -> bool {
+    path.strip_prefix("/dev/ttys").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn watch(watch_args: WatchArgs) -> Result<(), String> {
     if watch_args.list {
         let ports = serialport::available_ports()
@@ -371,11 +401,14 @@ fn watch(watch_args: WatchArgs) -> Result<(), String> {
     let port_name = watch_args
         .port
         .ok_or_else(|| "--port is required unless --list is used".to_string())?;
-    let mut port = serialport::new(&port_name, watch_args.baud)
-        .timeout(Duration::from_secs(1))
-        .dtr_on_open(true)
-        .open()
-        .map_err(|error| format!("failed to open port {port_name}: {error}"))?;
+    let mut port = serialport::new(
+        &port_name,
+        serial_open_baud_rate(&port_name, watch_args.baud),
+    )
+    .timeout(Duration::from_secs(1))
+    .dtr_on_open(true)
+    .open()
+    .map_err(|error| format!("failed to open port {port_name}: {error}"))?;
 
     let mut rx_buffer = vec![0; 1024];
     let mut frame_buffer = vec![0; 1024];
@@ -415,6 +448,7 @@ fn unpack(unpack_args: UnpackArgs) -> Result<(), String> {
     let mut rx_buffer = vec![0; 1024];
     let mut frame_buffer = vec![0; 1024];
     let mut frame_parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
+    let mut tracker = FrameBoundaryTracker::default();
 
     for line in reader {
         let line = line.map_err(|error| format!("stdin read error: {error}"))?;
@@ -424,11 +458,17 @@ fn unpack(unpack_args: UnpackArgs) -> Result<(), String> {
         }
 
         match hex::decode(trimmed_line) {
-            Ok(bytes) => handle_line(&bytes, &mut frame_parser, unpack_args.format, "rx"),
+            Ok(bytes) => {
+                tracker.feed(&bytes);
+                handle_line(&bytes, &mut frame_parser, unpack_args.format, "rx");
+            }
             Err(error) => print_error(unpack_args.format, "input", &error),
         }
     }
 
+    if tracker.has_incomplete_frame() {
+        return Err("incomplete IMCP frame at end of input".to_string());
+    }
     Ok(())
 }
 
@@ -509,21 +549,78 @@ fn parse_payload(
 }
 
 fn decode_single_wire_bytes(bytes: &[u8]) -> Result<Frame, String> {
+    if bytes.first() != Some(&imcp::SOF) {
+        return Err(format!(
+            "single IMCP frame must start with SOF 0x{:02X}",
+            imcp::SOF
+        ));
+    }
+
     let mut rx_buffer = vec![0; MAX_ENCODED_FRAME_SIZE * 2];
     let mut frame_buffer = vec![0; MAX_ENCODED_FRAME_SIZE * 2];
     let mut parser = FrameParser::new(&mut rx_buffer, &mut frame_buffer);
     parser
         .write_data(bytes)
-        .map_err(|error| format!("invalid frame for --send: {error:?}"))?;
+        .map_err(|error| format!("invalid single IMCP frame: {error:?}"))?;
     let frame = match parser.next_frame() {
         Some(Ok(frame)) => frame,
-        Some(Err(error)) => return Err(format!("invalid frame for --send: {error:?}")),
-        None => return Err("--send must contain one complete IMCP frame".to_string()),
+        Some(Err(error)) => return Err(format!("invalid single IMCP frame: {error:?}")),
+        None => return Err("single IMCP frame is incomplete".to_string()),
     };
     if parser.next_frame().is_some() {
-        return Err("--send must contain exactly one IMCP frame".to_string());
+        return Err("input must contain exactly one IMCP frame".to_string());
+    }
+
+    let mut encoded = [0u8; MAX_ENCODED_FRAME_SIZE];
+    let encoded_len = frame
+        .encode(&mut encoded)
+        .map_err(|error| format!("failed to re-encode frame: {error:?}"))?;
+    if encoded[..encoded_len] != *bytes {
+        return Err("input must consume exactly one complete IMCP frame".to_string());
     }
     Ok(frame)
+}
+
+#[derive(Default)]
+struct FrameBoundaryTracker {
+    receiving: bool,
+    is_escaping: bool,
+}
+
+impl FrameBoundaryTracker {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if !self.receiving {
+                if byte == imcp::SOF {
+                    self.receiving = true;
+                    self.is_escaping = false;
+                }
+                continue;
+            }
+
+            if self.is_escaping {
+                self.is_escaping = false;
+                let valid_escape = byte == (imcp::SOF ^ imcp::ESC_XOR)
+                    || byte == (imcp::EOF ^ imcp::ESC_XOR)
+                    || byte == (imcp::ESC ^ imcp::ESC_XOR);
+                if !valid_escape {
+                    self.receiving = byte == imcp::SOF;
+                }
+                continue;
+            }
+
+            match byte {
+                imcp::SOF => {}
+                imcp::EOF => self.receiving = false,
+                imcp::ESC => self.is_escaping = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn has_incomplete_frame(&self) -> bool {
+        self.receiving
+    }
 }
 
 fn decode_single_wire_frame(hex_data: &str) -> Result<Frame, String> {
@@ -546,9 +643,6 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
         &mut imcp_frame_buffer,
     );
 
-    let mut wire_rx_buffer = vec![0; 1024];
-    let mut wire_frame_buffer = vec![0; 1024];
-    let mut wire_parser = FrameParser::new(&mut wire_rx_buffer, &mut wire_frame_buffer);
     let format = master_args.format;
     let mut retry_state = MasterRetryState::default();
     let send_frames = master_args
@@ -558,23 +652,19 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
 
     if master_args.stdin {
-        run_master_stdin(
-            &mut imcp,
-            &mut wire_parser,
-            &queue,
-            format,
-            &send_frames,
-            &mut retry_state,
-        )
+        run_master_stdin(&mut imcp, &queue, format, &send_frames, &mut retry_state)
     } else {
         let port_name = master_args
             .port
             .ok_or_else(|| "--port is required unless --stdin is used".to_string())?;
-        let mut port = serialport::new(&port_name, master_args.baud)
-            .timeout(Duration::from_millis(100))
-            .dtr_on_open(true)
-            .open()
-            .map_err(|error| format!("failed to open port {port_name}: {error}"))?;
+        let mut port = serialport::new(
+            &port_name,
+            serial_open_baud_rate(&port_name, master_args.baud),
+        )
+        .timeout(Duration::from_millis(100))
+        .dtr_on_open(true)
+        .open()
+        .map_err(|error| format!("failed to open port {port_name}: {error}"))?;
 
         log::info!(
             "Running as IMCP master on {} at {} baud...",
@@ -647,7 +737,6 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
                     let mut transmit = |bytes: &[u8]| transmit_serial(&mut *port, format, bytes);
                     process_master_bytes(
                         &mut imcp,
-                        &mut wire_parser,
                         &queue,
                         &serial_buf[..bytes_read],
                         format,
@@ -677,7 +766,6 @@ fn master(master_args: MasterArgs) -> Result<(), String> {
 
 fn run_master_stdin(
     imcp: &mut Imcp<'_, '_, FrameQueueReceiver, FrameQueueSender>,
-    wire_parser: &mut FrameParser<'_, '_>,
     queue: &FrameQueue,
     format: OutputFormat,
     send_frames: &[Frame],
@@ -699,26 +787,12 @@ fn run_master_stdin(
     let mut pending_event = None;
     loop {
         if let Some(event) = pending_event.take() {
-            input_closed |= process_master_stdin_event(
-                event,
-                imcp,
-                wire_parser,
-                queue,
-                format,
-                retry_state,
-                &mut transmit,
-            )?;
+            input_closed |=
+                process_master_stdin_event(event, imcp, queue, format, retry_state, &mut transmit)?;
         }
         for event in receiver.try_iter() {
-            input_closed |= process_master_stdin_event(
-                event,
-                imcp,
-                wire_parser,
-                queue,
-                format,
-                retry_state,
-                &mut transmit,
-            )?;
+            input_closed |=
+                process_master_stdin_event(event, imcp, queue, format, retry_state, &mut transmit)?;
         }
 
         if retry_state.is_due(Instant::now()) {
@@ -761,7 +835,6 @@ fn run_master_stdin(
 fn process_master_stdin_event(
     event: StdinEvent,
     imcp: &mut Imcp<'_, '_, FrameQueueReceiver, FrameQueueSender>,
-    wire_parser: &mut FrameParser<'_, '_>,
     queue: &FrameQueue,
     format: OutputFormat,
     retry_state: &mut MasterRetryState,
@@ -781,15 +854,7 @@ fn process_master_stdin_event(
                     return Ok(false);
                 }
             };
-            process_master_bytes(
-                imcp,
-                wire_parser,
-                queue,
-                &bytes,
-                format,
-                retry_state,
-                transmit,
-            )?;
+            process_master_bytes(imcp, queue, &bytes, format, retry_state, transmit)?;
             Ok(false)
         }
         StdinEvent::Eof => Ok(true),
@@ -802,44 +867,27 @@ fn process_master_stdin_event(
 
 fn process_master_bytes(
     imcp: &mut Imcp<'_, '_, FrameQueueReceiver, FrameQueueSender>,
-    wire_parser: &mut FrameParser<'_, '_>,
     queue: &FrameQueue,
     bytes: &[u8],
     format: OutputFormat,
     retry_state: &mut MasterRetryState,
     transmit: &mut impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    if let Err(error) = wire_parser.write_data(bytes) {
-        print_error(format, "rx", &error);
-        return Ok(());
-    }
-
-    while let Some(parsed_frame) = wire_parser.next_frame() {
-        let frame = match parsed_frame {
-            Ok(frame) => frame,
-            Err(error) => {
-                print_error(format, "rx", &error);
-                continue;
-            }
-        };
-
-        print_frame(format, "rx", &frame);
-
-        // The CLI has already validated the wire frame with its diagnostic parser.
-        // Re-encoding it lets the protocol state machine process exactly one frame,
-        // even when a serial read contains several frames or an unrelated frame.
-        let mut encoded = [0u8; MAX_ENCODED_FRAME_SIZE];
-        let encoded_len = frame
-            .encode(&mut encoded)
-            .map_err(|error| format!("failed to re-encode received frame: {error:?}"))?;
-        match block_on(imcp.read_tick(&encoded[..encoded_len])) {
-            Ok(_) => {}
+    let mut new_data = bytes;
+    loop {
+        let result = block_on(imcp.read_tick(new_data));
+        new_data = &[];
+        match result {
+            Ok(Some(frame)) => print_frame(format, "rx", &frame),
+            Ok(None) => {}
             Err(error) => print_error(format, "protocol", &error),
         }
 
         flush_master_tx(imcp, queue, retry_state, Instant::now(), transmit)?;
+        if !imcp.has_complete_frame() {
+            break;
+        }
     }
-
     Ok(())
 }
 
@@ -888,30 +936,9 @@ fn flush_master_tx(
     now: Instant,
     transmit: &mut impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    // ACK and Pong are responses to received frames. They must not wait for
-    // an unrelated reliable transmission to complete.
-    loop {
-        let response = {
-            let mut frames = queue.borrow_mut();
-            frames
-                .iter()
-                .position(|frame| {
-                    matches!(
-                        frame.payload(),
-                        FramePayload::Ack(_) | FramePayload::Pong(_)
-                    )
-                })
-                .and_then(|index| frames.remove(index))
-        };
-        let Some(mut response) = response else { break };
-        imcp.assign_frame_sequence(&mut response);
-        let mut bytes = [0u8; MAX_ENCODED_FRAME_SIZE];
-        let len = response
-            .encode(&mut bytes)
-            .map_err(|error| format!("failed to encode master response: {error:?}"))?;
-        transmit(&bytes[..len])?;
-    }
-
+    // Protocol responses (ACK/Pong) live in the same queue as application
+    // frames but are selected first through the core's try_receive_urgent.
+    // The core also assigns every header sequence, including responses.
     while queue_has_frames(queue) {
         let encoded = block_on(imcp.write_tick())
             .map_err(|error| format!("failed to encode master response: {error:?}"))?;
@@ -944,8 +971,9 @@ fn queue_has_frames(queue: &FrameQueue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Commands, GlobalOptions, MasterArgs, MasterRetryState, OutputFormat, PackArgs, PacketType,
-        flush_master_tx, process_master_bytes, retry_master_frame,
+        Commands, FrameBoundaryTracker, GlobalOptions, MasterArgs, MasterRetryState, OutputFormat,
+        PackArgs, PacketType, decode_single_wire_bytes, flush_master_tx, process_master_bytes,
+        retry_master_frame,
     };
     use clap::Parser;
     use imcp::{
@@ -972,7 +1000,6 @@ mod tests {
     struct MasterFixture {
         imcp: Imcp<'static, 'static, super::FrameQueueReceiver, super::FrameQueueSender>,
         queue: Rc<RefCell<VecDeque<Frame>>>,
-        wire_parser: FrameParser<'static, 'static>,
         retry_state: MasterRetryState,
         transmitted: RefCell<Vec<Vec<u8>>>,
     }
@@ -990,10 +1017,6 @@ mod tests {
                     Box::leak(Box::new([0u8; 256])),
                 ),
                 queue,
-                wire_parser: FrameParser::new(
-                    Box::leak(Box::new([0u8; 256])),
-                    Box::leak(Box::new([0u8; 256])),
-                ),
                 retry_state: MasterRetryState::default(),
                 transmitted: RefCell::new(Vec::new()),
             }
@@ -1020,7 +1043,6 @@ mod tests {
             };
             process_master_bytes(
                 &mut self.imcp,
-                &mut self.wire_parser,
                 &self.queue,
                 wire,
                 OutputFormat::Debug,
@@ -1218,5 +1240,72 @@ mod tests {
         ));
         fixture.process(&reply_ack).expect("matching ACK");
         assert_eq!(fixture.imcp.pending_response_count(), 0);
+    }
+
+    #[test]
+    fn master_prioritizes_protocol_responses_over_queued_application_frames() {
+        let mut fixture = MasterFixture::new([
+            Frame::with_seq(
+                Address::Unicast(0x02),
+                0x01,
+                5,
+                FramePayload::Data([0x01].into()),
+            ),
+            Frame::with_seq(Address::Unicast(0x02), 0x01, 6, FramePayload::Ack(42)),
+        ]);
+        fixture.flush(Instant::now()).expect("frames should flush");
+
+        let sent = fixture.transmitted.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(decode(&sent[0]).payload(), &FramePayload::Ack(42));
+        assert_eq!(
+            decode(&sent[1]).payload(),
+            &FramePayload::Data([0x01].into())
+        );
+        // The core assigns header sequences to urgent responses too.
+        assert_eq!(decode(&sent[0]).sequence(), 0);
+        assert_eq!(decode(&sent[1]).sequence(), 1);
+    }
+
+    #[test]
+    fn single_wire_decoder_requires_sof_and_consumes_every_byte() {
+        let ping = Frame::with_seq(Address::Unicast(0x02), 0x01, 7, FramePayload::Ping);
+        let wire = encode(&ping);
+        assert_eq!(decode_single_wire_bytes(&wire).unwrap(), ping);
+
+        let mut leading_garbage = vec![0x00];
+        leading_garbage.extend_from_slice(&wire);
+        assert!(decode_single_wire_bytes(&leading_garbage).is_err());
+
+        let mut trailing_byte = wire.clone();
+        trailing_byte.push(0x00);
+        assert!(decode_single_wire_bytes(&trailing_byte).is_err());
+
+        assert!(decode_single_wire_bytes(&wire[..wire.len() - 1]).is_err());
+        assert!(decode_single_wire_bytes(&[]).is_err());
+
+        let other = Frame::with_seq(Address::Unicast(0x02), 0x01, 8, FramePayload::Ping);
+        let mut two_frames = wire.clone();
+        two_frames.extend_from_slice(&encode(&other));
+        assert!(decode_single_wire_bytes(&two_frames).is_err());
+    }
+
+    #[test]
+    fn frame_boundary_tracker_detects_incomplete_frames_across_chunks() {
+        let ping = Frame::with_seq(Address::Unicast(0x02), 0x01, 9, FramePayload::Ping);
+        let wire = encode(&ping);
+        let mut tracker = FrameBoundaryTracker::default();
+        tracker.feed(&wire);
+        assert!(!tracker.has_incomplete_frame());
+
+        tracker.feed(&wire[..wire.len() / 2]);
+        assert!(tracker.has_incomplete_frame());
+        tracker.feed(&wire[wire.len() / 2..]);
+        assert!(!tracker.has_incomplete_frame());
+
+        tracker.feed(&[imcp::SOF, 0x01, 0x02]);
+        assert!(tracker.has_incomplete_frame());
+        tracker.feed(&[imcp::EOF]);
+        assert!(!tracker.has_incomplete_frame());
     }
 }
