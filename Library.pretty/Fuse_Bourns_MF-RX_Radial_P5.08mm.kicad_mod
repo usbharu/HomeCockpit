@@ -1,0 +1,82 @@
+(footprint "Fuse_Bourns_MF-RX_Radial_P5.08mm"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(descr "Bourns MF-RX series radial PTC resettable fuse, 13.94x3.1mm body, 5.08mm lead spacing (approx.)")
+	(tags "PTC resettable fuse polyfuse THT radial")
+	(property "Reference" "REF**"
+		(at 2.54 -3 0)
+		(layer "F.SilkS")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "Fuse_Bourns_MF-RX_Radial_P5.08mm"
+		(at 2.54 4 0)
+		(layer "F.Fab")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Datasheet" "" (at 0 0 0) (layer "F.Fab") hide)
+	(property "Description" "" (at 0 0 0) (layer "F.Fab") hide)
+	(attr through_hole)
+	(fp_line
+		(start -2.54 -1.55)
+		(end 7.62 -1.55)
+		(stroke (width 0.12) (type solid))
+		(layer "F.SilkS")
+	)
+	(fp_line
+		(start -2.54 1.55)
+		(end 7.62 1.55)
+		(stroke (width 0.12) (type solid))
+		(layer "F.SilkS")
+	)
+	(fp_line
+		(start -4.5 -2)
+		(end 9.6 -2)
+		(stroke (width 0.05) (type solid))
+		(layer "F.CrtYd")
+	)
+	(fp_line
+		(start -4.5 2)
+		(end 9.6 2)
+		(stroke (width 0.05) (type solid))
+		(layer "F.CrtYd")
+	)
+	(fp_line
+		(start -4.5 -2)
+		(end -4.5 2)
+		(stroke (width 0.05) (type solid))
+		(layer "F.CrtYd")
+	)
+	(fp_line
+		(start 9.6 -2)
+		(end 9.6 2)
+		(stroke (width 0.05) (type solid))
+		(layer "F.CrtYd")
+	)
+	(pad "1" thru_hole circle
+		(at 0 0)
+		(size 2.0 2.0)
+		(drill 1.0)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+	)
+	(pad "2" thru_hole circle
+		(at 5.08 0)
+		(size 2.0 2.0)
+		(drill 1.0)
+		(layers "*.Cu" "*.Mask")
+		(remove_unused_layers no)
+	)
+	(embedded_fonts no)
+)

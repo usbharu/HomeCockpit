@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Save, Trash2 } from "lucide-react";
 
 import { ManagerHelpTip } from "@/components/help-tip";
-import { findAdapterProfileForAircraft, normalizeAircraftName } from "@/lib/control-catalog";
+import { findAdapterProfileForAdapterAircraft, normalizeAircraftName } from "@/lib/control-catalog";
 import type {
   AdapterCatalog,
   AdapterControlDefinition,
@@ -13,6 +13,7 @@ import type {
   AdapterMappingConfig,
   AdapterOutputDefinition,
   AdapterOutputMapping,
+  AdapterProfile,
   EventKind,
   RoleControlDefinition,
 } from "@/lib/manager-types";
@@ -20,6 +21,7 @@ import type {
 type RoleIoMappingProps = {
   roleId: string;
   roleControls: RoleControlDefinition[];
+  adapterId: string;
   aircraftName: string | null;
   adapterCatalog: AdapterCatalog;
   adapterMappings: AdapterMappingConfig[];
@@ -31,6 +33,7 @@ type RoleIoRowProps = {
   roleId: string;
   logicalControl: RoleControlDefinition;
   adapterId: string;
+  adapterLabel: string;
   profileId: string;
   controls: AdapterControlDefinition[];
   suggestedControl: AdapterControlDefinition | null;
@@ -156,7 +159,7 @@ function buildInputParameters(
 
 function buildDefaultConfig(
   adapterId: string,
-  profile: NonNullable<ReturnType<typeof findAdapterProfileForAircraft>>["profile"],
+  profile: AdapterProfile,
   aircraftName: string,
 ): AdapterMappingConfig {
   const mappings = profile.roleBindings.flatMap((binding) =>
@@ -196,6 +199,7 @@ function RoleIoRow({
   roleId,
   logicalControl,
   adapterId,
+  adapterLabel,
   profileId,
   controls,
   suggestedControl,
@@ -335,7 +339,7 @@ function RoleIoRow({
       <div className="grid gap-4 xl:grid-cols-2">
         <section className="rounded-md border border-blue-100 bg-blue-50/40 p-3">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <h4 className="text-sm font-semibold text-blue-950">Role Input → DCS-BIOS</h4>
+            <h4 className="text-sm font-semibold text-blue-950">Role Input → {adapterLabel}</h4>
             <span className="text-xs text-blue-700">{inputPersisted ? "保存済み" : "自動"}</span>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -433,7 +437,7 @@ function RoleIoRow({
 
         <section className="rounded-md border border-emerald-100 bg-emerald-50/40 p-3">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <h4 className="text-sm font-semibold text-emerald-950">DCS-BIOS → Role Output</h4>
+            <h4 className="text-sm font-semibold text-emerald-950">{adapterLabel} → Role Output</h4>
             <span className="text-xs text-emerald-700">{outputMapping ? "保存済み" : "未設定"}</span>
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -498,6 +502,7 @@ function RoleIoRow({
 export function RoleIoMapping({
   roleId,
   roleControls,
+  adapterId,
   aircraftName,
   adapterCatalog,
   adapterMappings,
@@ -505,8 +510,8 @@ export function RoleIoMapping({
   onSaveAdapterMappings,
 }: RoleIoMappingProps) {
   const match = useMemo(
-    () => findAdapterProfileForAircraft(adapterCatalog, aircraftName),
-    [adapterCatalog, aircraftName],
+    () => findAdapterProfileForAdapterAircraft(adapterCatalog, adapterId, aircraftName),
+    [adapterCatalog, adapterId, aircraftName],
   );
   const roleBinding = match?.profile.roleBindings.find((binding) => binding.roleId === roleId) ?? null;
   const controls = useMemo(
@@ -596,6 +601,7 @@ export function RoleIoMapping({
               roleId={roleId}
               logicalControl={logicalControl}
               adapterId={match.adapter.adapterId}
+              adapterLabel={match.adapter.label}
               profileId={match.profile.profileId}
               controls={controls}
               suggestedControl={controls[index] ?? null}

@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | Upper Panel メイン基板 | `upper_panel_ddi/pcb/main_board/` | 回路図 ERC のみ（`.kicad_pcb` なし） |
 | Upper Panel ボタン基板 | `upper_panel_ddi/pcb/button_panel/` | ERC + DRC + SVG |
+| IMCP Hub メイン基板 | `imcp_hub/pcb/main_board/` | ERC + DRC + SVG（95×72mm ユニバーサル基板 BタイプのTHTレイアウト）。物理層は [`imcp-physical-layer.md`](imcp-physical-layer.md) を参照 |
 
 ## KiCad 9 からの移行
 
@@ -40,9 +41,9 @@ Pico・コネクタ・電源記号はKiCad標準ライブラリのシンボル�
 
 ## CI と製造データの確認
 
-PRで `upper_panel_ddi/pcb/**` など KiCad 関連ファイルを変更すると、`KiCad previews` が対象設計を自動検出し、変更前後の画像を「KiCad 変更プレビュー」コメントに表示します。回路図のみの新規プロジェクト（例: `upper_panel_ddi/pcb/main_board/`）も検出対象です。基板は表面と裏面、回路図は全ページをPNGで表示します。基板の画像は配線・パッド・シルク・外形を確認するための2D表示です。
+PRで `upper_panel_ddi/pcb/**` や `imcp_hub/pcb/**` など KiCad 関連ファイルを変更すると、`KiCad previews` が対象設計を自動検出し、変更前後の画像を「KiCad 変更プレビュー」コメントに表示します。回路図のみの新規プロジェクト（例: `upper_panel_ddi/pcb/main_board/`）も検出対象です。基板は表面と裏面、回路図は全ページをPNGで表示します。基板の画像は配線・パッド・シルク・外形を確認するための2D表示です。
 
-比較元はPRの分岐点、比較先はPRの最新コミットです。追加した設計は変更後、削除した設計は変更前のみ表示し、更新時には同じコメントを書き換えます。共有シンボル・フットプリント・ライブラリテーブルの変更では全設計を再描画します。PNGと元のSVGはActionsの `kicad-previews` artifactからダウンロードできます。画像生成に失敗した場合も、生成済みの画像と失敗した対象をコメントに残します。Docker 内の `kicad-cli` 描画では、メイン基板 ERC と同様に `KICAD10_SYMBOL_DIR` を設定し、プロジェクトディレクトリを `KIPRJMOD` として渡して `sym-lib-table` / `fp-lib-table` を解決します。ワークフローは `upper_panel_ddi/pcb/**` など KiCad 関連パスが変わった PR のみ実行します（`ci.yml` の `kicad_button` / `kicad_main` と同系統）。
+比較元はPRの分岐点、比較先はPRの最新コミットです。追加した設計は変更後、削除した設計は変更前のみ表示し、更新時には同じコメントを書き換えます。共有シンボル・フットプリント・ライブラリテーブルの変更では全設計を再描画します。PNGと元のSVGはActionsの `kicad-previews` artifactからダウンロードできます。画像生成に失敗した場合も、生成済みの画像と失敗した対象をコメントに残します。Docker 内の `kicad-cli` 描画では、メイン基板 ERC と同様に `KICAD10_SYMBOL_DIR` を設定し、プロジェクトディレクトリを `KIPRJMOD` として渡して `sym-lib-table` / `fp-lib-table` を解決します。ワークフローは `upper_panel_ddi/pcb/**` や `imcp_hub/pcb/**` など KiCad 関連パスが変わった PR のみ実行します（`ci.yml` の `kicad_button` / `kicad_main` / `kicad_hub` と同系統）。
 
 このコメントはERC／DRCの成否にかかわらず生成され、既存の違反コメントとは別に管理します。画像は専用の `ci-previews/pr-<PR番号>` ブランチに保存します。書き込み権限の制約により、forkからのPRでは画像生成とartifact保存まで行い、コメントは投稿しません。
 
@@ -56,6 +57,12 @@ kicad-cli sch erc --severity-error --exit-code-violations \
   --output /tmp/main-board-erc.rpt \
   upper_panel_ddi/pcb/main_board/upper_panel_ddi_main_board.kicad_sch
 
+# IMCP Hub メイン基板（schematic-only）
+kicad-cli sch erc --severity-all --output /tmp/imcp-hub-erc.rpt \
+  imcp_hub/pcb/main_board/imcp_hub_main_board.kicad_sch
+kicad-cli pcb drc --severity-all --output /tmp/imcp-hub-drc.rpt \
+  imcp_hub/pcb/main_board/imcp_hub_main_board.kicad_pcb
+
 # ボタン基板
 kicad-cli sch erc --severity-all --output /tmp/button-panel-erc.rpt \
   upper_panel_ddi/pcb/button_panel/upper_panel_ddi_button_panel.kicad_sch
@@ -63,7 +70,7 @@ kicad-cli pcb drc --severity-all --output /tmp/button-panel-drc.rpt \
   upper_panel_ddi/pcb/button_panel/upper_panel_ddi_button_panel.kicad_pcb
 ```
 
-CI の error-level JSON と SVG 可視化を最終判定に使用します（メイン基板は ERC のみ）。GitHub Actions では `kicad-main-board` job が保存された `.kicad_sch` に対して `kicad-cli sch erc`（error 0）と回路図 SVG を検証します。`upper_panel_ddi/pcb/main_board/`、`firmware/upper_panel_ddi/`、共有 KiCad ライブラリの変更でこの job が走ります。
+CI の error-level JSON と SVG 可視化を最終判定に使用します（メイン基板は ERC のみ）。GitHub Actions では `kicad-main-board` job が保存された `.kicad_sch` に対して `kicad-cli sch erc`（error 0）と回路図 SVG を検証します。`upper_panel_ddi/pcb/main_board/`、`firmware/upper_panel_ddi/`、共有 KiCad ライブラリの変更でこの job が走ります。IMCP Hub 設計は `kicad-hub-board` job が回路図 ERC、PCB DRC、SVG を検証し、`imcp_hub/pcb/main_board/` と共有 KiCad ライブラリの変更で走ります。
 
 製造データは生成物として管理し、コミット前に必要な差分だけを確認します。
 

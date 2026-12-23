@@ -7,6 +7,8 @@ const DCS_BIOS_F16_DDI_CATALOG: &str =
     include_str!("../resources/adapters/dcs-bios/f-16c-50-ddi.json");
 const DCS_BIOS_FA18_DDI_CATALOG: &str =
     include_str!("../resources/adapters/dcs-bios/fa-18c-hornet-ddi.json");
+const FALCON_BMS_F16_MFD_CATALOG: &str =
+    include_str!("../resources/adapters/falcon-bms/f-16c-50-mfd.json");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -106,39 +108,51 @@ pub struct AdapterOutputDefinition {
 
 impl AdapterCatalog {
     pub fn builtin() -> Self {
-        let builtin_profiles = [
-            ("F-16C_50", "F-16C 50 DDI", DCS_BIOS_F16_DDI_CATALOG),
-            (
-                "FA-18C_hornet",
-                "F/A-18C Hornet DDI",
-                DCS_BIOS_FA18_DDI_CATALOG,
-            ),
-        ];
-        let mut profiles = Vec::with_capacity(builtin_profiles.len());
+        let dcs_profiles = load_builtin_profiles(
+            "dcs-bios",
+            &[
+                ("F-16C_50", "F-16C 50 DDI", DCS_BIOS_F16_DDI_CATALOG),
+                (
+                    "FA-18C_hornet",
+                    "F/A-18C Hornet DDI",
+                    DCS_BIOS_FA18_DDI_CATALOG,
+                ),
+            ],
+        );
+        let falcon_bms_profiles = load_builtin_profiles(
+            "falcon-bms",
+            &[(
+                "F-16C_50",
+                "F-16C Block 50 MFD (BMS)",
+                FALCON_BMS_F16_MFD_CATALOG,
+            )],
+        );
 
-        for (profile_id, label, contents) in builtin_profiles {
-            let mut profile = match parse_external_profile(profile_id, label, contents) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    return Self {
-                        state: AdapterCatalogState::Error,
-                        adapters: Vec::new(),
-                        error: Some(format!("Failed to load built-in adapter catalog: {error}")),
-                    };
-                }
-            };
-            profile.aircraft_names = builtin_aircraft_names(profile_id);
-            profile.role_bindings = infer_role_bindings("dcs-bios", &profile);
-            profiles.push(profile);
-        }
+        let (dcs_profiles, falcon_bms_profiles) = match (dcs_profiles, falcon_bms_profiles) {
+            (Ok(dcs_profiles), Ok(falcon_bms_profiles)) => (dcs_profiles, falcon_bms_profiles),
+            (Err(error), _) | (_, Err(error)) => {
+                return Self {
+                    state: AdapterCatalogState::Error,
+                    adapters: Vec::new(),
+                    error: Some(format!("Failed to load built-in adapter catalog: {error}")),
+                };
+            }
+        };
 
         Self {
             state: AdapterCatalogState::Loaded,
-            adapters: vec![AdapterDefinition {
-                adapter_id: "dcs-bios".to_string(),
-                label: "DCS-BIOS".to_string(),
-                profiles,
-            }],
+            adapters: vec![
+                AdapterDefinition {
+                    adapter_id: "dcs-bios".to_string(),
+                    label: "DCS-BIOS".to_string(),
+                    profiles: dcs_profiles,
+                },
+                AdapterDefinition {
+                    adapter_id: "falcon-bms".to_string(),
+                    label: "Falcon BMS".to_string(),
+                    profiles: falcon_bms_profiles,
+                },
+            ],
             error: None,
         }
     }
@@ -154,14 +168,16 @@ impl AdapterCatalog {
                 continue;
             };
 
-            if let Some(profile) = adapter
+            let mut profile = custom_profile.profile.clone();
+            order_profile_controls_for_role_slots(&mut profile);
+            if let Some(existing) = adapter
                 .profiles
                 .iter_mut()
-                .find(|profile| profile.profile_id == custom_profile.profile.profile_id)
+                .find(|existing| existing.profile_id == profile.profile_id)
             {
-                *profile = custom_profile.profile.clone();
+                *existing = profile;
             } else {
-                adapter.profiles.push(custom_profile.profile.clone());
+                adapter.profiles.push(profile);
             }
         }
         catalog
@@ -174,18 +190,28 @@ impl AdapterCatalog {
     ) -> Option<&AdapterProfile> {
         let aircraft_name = aircraft_name?;
         let normalized_aircraft = normalize_aircraft_name(aircraft_name);
-        self.adapters
+        if normalized_aircraft.is_empty() {
+            return None;
+        }
+        let adapter = self
+            .adapters
             .iter()
-            .find(|adapter| adapter.adapter_id == adapter_id)
-            .and_then(|adapter| {
-                adapter.profiles.iter().find(|profile| {
-                    profile
-                        .aircraft_names
-                        .iter()
-                        .map(|name| normalize_aircraft_name(name))
-                        .any(|name| name == normalized_aircraft)
-                })
-            })
+            .find(|adapter| adapter.adapter_id == adapter_id)?;
+        if let Some(profile) = adapter.profiles.iter().find(|profile| {
+            profile
+                .aircraft_names
+                .iter()
+                .map(|name| normalize_aircraft_name(name))
+                .any(|name| name == normalized_aircraft)
+        }) {
+            return Some(profile);
+        }
+        if adapter_id == "falcon-bms" {
+            return adapter.profiles.iter().find(|profile| {
+                profile.profile_id == "F-16C_50" && normalized_aircraft.starts_with("f16")
+            });
+        }
+        None
     }
 
     pub fn find_output(
@@ -219,6 +245,21 @@ impl AdapterCatalog {
     }
 }
 
+fn load_builtin_profiles(
+    adapter_id: &str,
+    definitions: &[(&str, &str, &str)],
+) -> Result<Vec<AdapterProfile>, String> {
+    let mut profiles = Vec::with_capacity(definitions.len());
+    for (profile_id, label, contents) in definitions {
+        let mut profile = parse_external_profile(profile_id, label, contents)?;
+        profile.aircraft_names = builtin_aircraft_names(adapter_id, profile_id);
+        profile.role_bindings = infer_role_bindings(adapter_id, &profile);
+        order_profile_controls_for_role_slots(&mut profile);
+        profiles.push(profile);
+    }
+    Ok(profiles)
+}
+
 fn parse_profile(
     profile_id: &str,
     label: &str,
@@ -250,17 +291,77 @@ pub fn normalize_aircraft_name(value: &str) -> String {
         .replace(['_', '-', ' ', '/'], "")
 }
 
-fn builtin_aircraft_names(profile_id: &str) -> Vec<String> {
-    let names = match profile_id {
-        "F-16C_50" => vec!["F-16C_50", "F-16C", "F-16C bl.50"],
-        "FA-18C_hornet" => vec!["FA-18C_hornet", "FA-18C", "F/A-18C"],
+const F16_OSB_COUNT_PER_SIDE: usize = 20;
+const F16_OSB_TO_DDI_ROLE_ROTATION: usize = 15;
+
+fn is_f16_osb_control_id(control_id: &str) -> bool {
+    control_id.starts_with("MFD_L_")
+        || control_id.starts_with("MFD_R_")
+        || control_id.starts_with("SimCBEOSB_")
+}
+
+/// Role logical `button-N` controls follow the DDI physical pushbutton layout:
+/// button 1 (index 0) is the lowest button on the left side, and numbering
+/// continues clockwise around the bezel (left side bottom-to-top, top row
+/// left-to-right, right side top-to-bottom, bottom row right-to-left). This is
+/// the F/A-18C DDI PB numbering.
+///
+/// F-16 MFD/DDI profiles number the same 20 physical positions clockwise from
+/// the top-left OSB 1, so OSB 16 (lower-left) is DDI role slot 1. Rotate each
+/// 20-button F-16/BMS OSB category so its control vector order matches the
+/// role logical button slots.
+pub fn order_profile_controls_for_role_slots(profile: &mut AdapterProfile) {
+    let mut remaining = std::mem::take(&mut profile.controls);
+    let mut ordered = Vec::with_capacity(remaining.len());
+
+    while !remaining.is_empty() {
+        let category = remaining[0].category.clone();
+        let mut group = Vec::new();
+        let mut rest = Vec::new();
+        for control in remaining {
+            if control.category == category {
+                group.push(control);
+            } else {
+                rest.push(control);
+            }
+        }
+        remaining = rest;
+
+        if group.len() == F16_OSB_COUNT_PER_SIDE
+            && group
+                .iter()
+                .all(|control| is_f16_osb_control_id(&control.control_id))
+        {
+            group
+                .sort_by(|left, right| natural_control_id_cmp(&left.control_id, &right.control_id));
+            group.rotate_left(F16_OSB_TO_DDI_ROLE_ROTATION);
+        }
+        ordered.extend(group);
+    }
+
+    profile.controls = ordered;
+}
+
+fn builtin_aircraft_names(adapter_id: &str, profile_id: &str) -> Vec<String> {
+    let names = match (adapter_id, profile_id) {
+        ("dcs-bios", "F-16C_50") => vec!["F-16C_50", "F-16C", "F-16C bl.50"],
+        ("dcs-bios", "FA-18C_hornet") => vec!["FA-18C_hornet", "FA-18C", "F/A-18C"],
+        ("falcon-bms", "F-16C_50") => vec![
+            "F-16C-50",
+            "F-16C-52",
+            "F-16C",
+            "F-16C Block 50",
+            "F-16C Block 52",
+            "F-16CM-50",
+            "F-16CM-52",
+        ],
         _ => Vec::new(),
     };
     names.into_iter().map(str::to_string).collect()
 }
 
 pub fn infer_role_bindings(adapter_id: &str, profile: &AdapterProfile) -> Vec<AdapterRoleBinding> {
-    if adapter_id != "dcs-bios" {
+    if !matches!(adapter_id, "dcs-bios" | "falcon-bms") {
         return Vec::new();
     }
 
@@ -332,23 +433,31 @@ fn parse_profile_controls(
 }
 
 fn natural_control_id_cmp(left: &str, right: &str) -> Ordering {
-    let (left_prefix, left_number) = split_numeric_suffix(left);
-    let (right_prefix, right_number) = split_numeric_suffix(right);
+    let (left_prefix, left_number, left_tail) = split_numeric_suffix(left);
+    let (right_prefix, right_number, right_tail) = split_numeric_suffix(right);
     left_prefix
         .cmp(right_prefix)
         .then_with(|| left_number.cmp(&right_number))
+        .then_with(|| left_tail.cmp(right_tail))
         .then_with(|| left.cmp(right))
 }
 
-fn split_numeric_suffix(value: &str) -> (&str, Option<u32>) {
+fn split_numeric_suffix(value: &str) -> (&str, Option<u32>, &str) {
     let Some(index) = value.rfind('_') else {
-        return (value, None);
+        return (value, None, "");
     };
     let suffix = &value[index + 1..];
-    let Ok(number) = suffix.parse::<u32>() else {
-        return (value, None);
+    let digit_count = suffix
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_count == 0 {
+        return (value, None, "");
+    }
+    let Ok(number) = suffix[..digit_count].parse::<u32>() else {
+        return (value, None, "");
     };
-    (&value[..index], Some(number))
+    (&value[..index], Some(number), &suffix[digit_count..])
 }
 
 fn unwrap_profile_document<'a>(profile_id: &str, document: &'a Value) -> &'a Value {
@@ -592,7 +701,7 @@ mod tests {
         let catalog = AdapterCatalog::builtin();
 
         assert_eq!(catalog.state, AdapterCatalogState::Loaded);
-        assert_eq!(catalog.adapters.len(), 1);
+        assert_eq!(catalog.adapters.len(), 2);
         assert_eq!(catalog.adapters[0].adapter_id, "dcs-bios");
         assert_eq!(catalog.adapters[0].profiles.len(), 2);
         let f16_profile = &catalog.adapters[0].profiles[0];
@@ -629,9 +738,18 @@ mod tests {
             .iter()
             .filter(|control| control.category == "MFD Left")
             .collect::<Vec<_>>();
-        assert_eq!(left_controls[0].control_id, "MFD_L_1");
-        assert_eq!(left_controls[1].control_id, "MFD_L_2");
-        assert_eq!(left_controls[9].control_id, "MFD_L_10");
+        assert_eq!(left_controls.len(), 20);
+        assert_eq!(
+            left_controls
+                .iter()
+                .map(|control| control.control_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "MFD_L_16", "MFD_L_17", "MFD_L_18", "MFD_L_19", "MFD_L_20", "MFD_L_1", "MFD_L_2",
+                "MFD_L_3", "MFD_L_4", "MFD_L_5", "MFD_L_6", "MFD_L_7", "MFD_L_8", "MFD_L_9",
+                "MFD_L_10", "MFD_L_11", "MFD_L_12", "MFD_L_13", "MFD_L_14", "MFD_L_15",
+            ]
+        );
         assert!(left_controls.iter().all(|control| control
             .inputs
             .iter()
@@ -676,6 +794,121 @@ mod tests {
     }
 
     #[test]
+    fn built_in_falcon_bms_catalog_exposes_mfd_osb_callbacks_and_labels() {
+        let catalog = AdapterCatalog::builtin();
+
+        let adapter = catalog
+            .adapters
+            .iter()
+            .find(|adapter| adapter.adapter_id == "falcon-bms")
+            .expect("falcon-bms adapter");
+        assert_eq!(adapter.label, "Falcon BMS");
+        assert_eq!(adapter.profiles.len(), 1);
+
+        let profile = &adapter.profiles[0];
+        assert_eq!(profile.profile_id, "F-16C_50");
+        assert_eq!(profile.control_count, 40);
+        assert_eq!(
+            profile.role_bindings,
+            [
+                AdapterRoleBinding {
+                    role_id: "left-ddi".to_string(),
+                    category: "MFD Left".to_string(),
+                },
+                AdapterRoleBinding {
+                    role_id: "right-ddi".to_string(),
+                    category: "MFD Right".to_string(),
+                },
+            ]
+        );
+
+        let left_controls = profile
+            .controls
+            .iter()
+            .filter(|control| control.category == "MFD Left")
+            .collect::<Vec<_>>();
+        assert_eq!(left_controls.len(), 20);
+        assert_eq!(
+            left_controls
+                .iter()
+                .map(|control| control.control_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "SimCBEOSB_16L",
+                "SimCBEOSB_17L",
+                "SimCBEOSB_18L",
+                "SimCBEOSB_19L",
+                "SimCBEOSB_20L",
+                "SimCBEOSB_1L",
+                "SimCBEOSB_2L",
+                "SimCBEOSB_3L",
+                "SimCBEOSB_4L",
+                "SimCBEOSB_5L",
+                "SimCBEOSB_6L",
+                "SimCBEOSB_7L",
+                "SimCBEOSB_8L",
+                "SimCBEOSB_9L",
+                "SimCBEOSB_10L",
+                "SimCBEOSB_11L",
+                "SimCBEOSB_12L",
+                "SimCBEOSB_13L",
+                "SimCBEOSB_14L",
+                "SimCBEOSB_15L",
+            ]
+        );
+        let osb1_left = &left_controls[5];
+        assert_eq!(osb1_left.control_id, "SimCBEOSB_1L");
+        assert_eq!(osb1_left.inputs[0].interface, "callback");
+        assert_eq!(osb1_left.inputs[0].argument_options[0].value, "INVOKE");
+        assert_eq!(osb1_left.outputs.len(), 2);
+        assert_eq!(osb1_left.outputs[0].address, 0x1000);
+        assert_eq!(osb1_left.outputs[0].length, Some(8));
+        assert_eq!(osb1_left.outputs[0].output_type, "string");
+        assert_eq!(osb1_left.outputs[0].output_id, "SimCBEOSB_1L_line1");
+        assert_eq!(osb1_left.outputs[1].address, 0x1008);
+        assert_eq!(left_controls[0].control_id, "SimCBEOSB_16L");
+        assert_eq!(left_controls[0].outputs[0].address, 0x1000 + 15 * 17);
+        assert_eq!(left_controls[19].control_id, "SimCBEOSB_15L");
+        assert_eq!(left_controls[19].outputs[0].address, 0x1000 + 14 * 17);
+
+        let right_controls = profile
+            .controls
+            .iter()
+            .filter(|control| control.category == "MFD Right")
+            .collect::<Vec<_>>();
+        assert_eq!(right_controls.len(), 20);
+        assert_eq!(right_controls[0].control_id, "SimCBEOSB_16R");
+        assert_eq!(right_controls[5].control_id, "SimCBEOSB_1R");
+        assert_eq!(right_controls[19].control_id, "SimCBEOSB_15R");
+        assert_eq!(right_controls[5].outputs[0].address, 0x1000 + 20 * 17);
+        assert_eq!(right_controls[0].outputs[0].address, 0x1000 + 35 * 17);
+    }
+
+    #[test]
+    fn role_slot_control_order_is_idempotent_and_keeps_fa18c_pb_order() {
+        let mut catalog = AdapterCatalog::builtin();
+        let f16_before = catalog.adapters[0].profiles[0].controls.clone();
+        let fa18_before = catalog.adapters[0].profiles[1].controls.clone();
+        let bms_before = catalog.adapters[1].profiles[0].controls.clone();
+
+        order_profile_controls_for_role_slots(&mut catalog.adapters[0].profiles[0]);
+        order_profile_controls_for_role_slots(&mut catalog.adapters[0].profiles[1]);
+        order_profile_controls_for_role_slots(&mut catalog.adapters[1].profiles[0]);
+
+        assert_eq!(catalog.adapters[0].profiles[0].controls, f16_before);
+        assert_eq!(catalog.adapters[0].profiles[1].controls, fa18_before);
+        assert_eq!(catalog.adapters[1].profiles[0].controls, bms_before);
+        assert_eq!(
+            catalog.adapters[0].profiles[1]
+                .controls
+                .iter()
+                .find(|control| control.category == "Left DDI")
+                .map(|control| control.control_id.as_str()),
+            Some("LEFT_DDI_PB_01")
+        );
+    }
+
+    #[test]
     fn finds_profile_by_normalized_aircraft_name() {
         let catalog = AdapterCatalog::builtin();
 
@@ -694,6 +927,53 @@ mod tests {
         assert!(catalog
             .find_profile_for_aircraft("dcs-bios", Some("F/A-18C"))
             .is_some());
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16C Block 50"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_50")
+        );
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16C-52"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_50")
+        );
+        assert!(catalog
+            .find_profile_for_aircraft("falcon-bms", Some("F-16CM-50"))
+            .is_some());
+        assert!(catalog
+            .find_profile_for_aircraft("falcon-bms", Some("F-15C"))
+            .is_none());
+        assert!(catalog
+            .find_profile_for_aircraft("falcon-bms", Some("   "))
+            .is_none());
+    }
+
+    #[test]
+    fn explicit_custom_f16_profile_wins_over_builtin_f16_fallback() {
+        let catalog = AdapterCatalog::builtin();
+        let mut custom_profile = catalog.adapters[1].profiles[0].clone();
+        custom_profile.profile_id = "F-16C_30_custom".to_string();
+        custom_profile.label = "F-16C Block 30 Custom MFD".to_string();
+        custom_profile.aircraft_names = vec!["F-16C Block 30".to_string()];
+        let catalog = catalog.with_custom_profiles(&[AdapterProfileConfig {
+            adapter_id: "falcon-bms".to_string(),
+            profile: custom_profile,
+        }]);
+
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16C Block 30"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_30_custom")
+        );
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16CM Block 50"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_50")
+        );
     }
 
     #[test]

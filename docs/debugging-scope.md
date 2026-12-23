@@ -135,6 +135,7 @@ Button / switch
 
 ## 詳細手順
 
+- Falcon BMS 接続 / 共有メモリ / callbacker: [`../docs/falcon-bms.md`](../docs/falcon-bms.md)
 - DCS-BIOS の install / export / network / command: [`../.agents/skills/dcs-bios-connection/SKILL.md`](../.agents/skills/dcs-bios-connection/SKILL.md)
 - DCS-BIOS 接続runbook: [`../.agents/skills/dcs-bios-connection/references/connection-debug.md`](../.agents/skills/dcs-bios-connection/references/connection-debug.md)
 - Manager integration: [`../.agents/skills/dcs-bios-connection/references/homecockpit.md`](../.agents/skills/dcs-bios-connection/references/homecockpit.md)

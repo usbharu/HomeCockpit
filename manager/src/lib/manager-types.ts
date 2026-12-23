@@ -19,6 +19,35 @@ export type DcsBiosStatus = {
   diagnostics: string[];
 };
 
+export type FalconBmsConnectionConfig = {
+  callbackHost: string;
+  callbackPort: number;
+};
+
+export type FalconBmsStatus = {
+  connectionState: string;
+  lastSeenAt: string | null;
+  lastUpdateAt: string | null;
+  updatesPerSecond: number;
+  totalUpdates: number;
+  aircraftName: string | null;
+  vehicleAcd: number | null;
+  flightState: string | null;
+  bmsVersion: string | null;
+  keyFile: string | null;
+  flightDataVersion: number | null;
+  flightData2Version: number | null;
+  lightBits: number;
+  lightBits2: number;
+  lightBits3: number;
+  blinkBits: number;
+  powerBits: number;
+  hsiBits: number;
+  activeLamps: string[];
+  error: string | null;
+  diagnostics: string[];
+};
+
 export type McpConfig = { enabled: boolean; port: number };
 export type McpStatus = { state: string; url: string | null; error: string | null };
 
@@ -231,6 +260,8 @@ export type AppSnapshot = {
   mcpStatus: McpStatus;
   dcsbiosConfig: DcsBiosConnectionConfig;
   dcsbiosStatus: DcsBiosStatus;
+  falconBmsConfig: FalconBmsConnectionConfig;
+  falconBmsStatus: FalconBmsStatus;
   adapterCatalog: AdapterCatalog;
   logs: ManagerLogEntry[];
   devices: ManagedDeviceSummary[];
@@ -293,6 +324,33 @@ export const defaultSnapshot: AppSnapshot = {
     aircraftName: null,
     error: null,
     diagnostics: ["DCS-BIOS listener is stopped."],
+  },
+  falconBmsConfig: {
+    callbackHost: "127.0.0.1",
+    callbackPort: 9027,
+  },
+  falconBmsStatus: {
+    connectionState: "stopped",
+    lastSeenAt: null,
+    lastUpdateAt: null,
+    updatesPerSecond: 0,
+    totalUpdates: 0,
+    aircraftName: null,
+    vehicleAcd: null,
+    flightState: null,
+    bmsVersion: null,
+    keyFile: null,
+    flightDataVersion: null,
+    flightData2Version: null,
+    lightBits: 0,
+    lightBits2: 0,
+    lightBits3: 0,
+    blinkBits: 0,
+    powerBits: 0,
+    hsiBits: 0,
+    activeLamps: [],
+    error: null,
+    diagnostics: ["Falcon BMS shared memory listener is stopped."],
   },
   adapterCatalog: {
     state: "error",

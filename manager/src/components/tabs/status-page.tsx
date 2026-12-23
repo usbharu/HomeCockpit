@@ -3,14 +3,15 @@
 import React from 'react';
 
 import { ManagerHelpTip } from "@/components/help-tip";
-import type { DcsBiosStatus, ManagerLogEntry } from "@/lib/manager-types";
+import type { DcsBiosStatus, FalconBmsStatus, ManagerLogEntry } from "@/lib/manager-types";
 
 type StatusPageProps = {
     logs: ManagerLogEntry[];
     status: DcsBiosStatus;
+    falconBmsStatus: FalconBmsStatus;
 };
 
-export const StatusPage = ({ logs, status }: StatusPageProps) => {
+export const StatusPage = ({ logs, status, falconBmsStatus }: StatusPageProps) => {
     const getLevelColor = (level: string) => {
         switch(level) {
             case 'SUCCESS': return 'text-emerald-300';
@@ -23,13 +24,16 @@ export const StatusPage = ({ logs, status }: StatusPageProps) => {
     const lastPacketLabel = status.lastPacketAt
         ? new Date(status.lastPacketAt).toLocaleTimeString()
         : "なし";
+    const lastFalconBmsUpdateLabel = falconBmsStatus.lastUpdateAt
+        ? new Date(falconBmsStatus.lastUpdateAt).toLocaleTimeString()
+        : "なし";
 
     return (
         <div className="h-full overflow-y-auto p-8">
             <div className="mx-auto flex max-w-7xl flex-col gap-6">
-                <div>
+                <div className="space-y-3">
                     <h3 className="text-lg font-semibold text-gray-800">リアルタイムログ</h3>
-                    <p className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-3 text-sm text-gray-700 shadow-sm">
+                    <p className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-3 text-sm text-gray-700 shadow-sm">
                         <span className="inline-flex items-center gap-1 font-medium text-gray-900">
                           DCS-BIOS サマリー
                           <ManagerHelpTip tipKey="logDcsSummary" />
@@ -41,6 +45,21 @@ export const StatusPage = ({ logs, status }: StatusPageProps) => {
                         受信 {status.totalPackets} パケット
                         {" · "}
                         最終受信 {lastPacketLabel}
+                    </p>
+                    <p className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-3 text-sm text-gray-700 shadow-sm">
+                        <span className="inline-flex items-center gap-1 font-medium text-gray-900">
+                          Falcon BMS サマリー
+                          <ManagerHelpTip tipKey="logFalconBmsSummary" />
+                        </span>
+                        <span className="text-gray-400">·</span>
+                        {" "}
+                        <span className="capitalize">{falconBmsStatus.connectionState}</span>
+                        {" · "}
+                        読み取り {falconBmsStatus.totalUpdates} 回
+                        {" · "}
+                        最終更新 {lastFalconBmsUpdateLabel}
+                        {" · "}
+                        機体 {falconBmsStatus.aircraftName ?? "未取得"}
                     </p>
                 </div>
                 <div className="min-h-[32rem] flex-1">

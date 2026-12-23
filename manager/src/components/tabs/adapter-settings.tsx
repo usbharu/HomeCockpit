@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 
 import { ManagerHelpTip, LabelWithHelp } from "@/components/help-tip";
-import { deviceRoleLabels, findAdapterProfileForAircraft } from "@/lib/control-catalog";
+import { deviceRoleLabels, findAdapterProfileForAdapterAircraft } from "@/lib/control-catalog";
 import { RoleIoMapping } from "@/components/role-io-mapping";
 import type {
   AdapterCatalog,
@@ -22,11 +22,13 @@ import type {
   AdapterProfile,
   AdapterProfileImportRequest,
   DcsBiosStatus,
+  FalconBmsStatus,
   RoleDefinition,
 } from "@/lib/manager-types";
 
 type AdapterSettingsProps = {
-  status: DcsBiosStatus;
+  dcsbiosStatus: DcsBiosStatus;
+  falconBmsStatus: FalconBmsStatus;
   adapterCatalog: AdapterCatalog;
   adapterMappings: AdapterMappingConfig[];
   roleDefinitions: RoleDefinition[];
@@ -126,7 +128,8 @@ function ProfileSummary({
 }
 
 export function AdapterSettings({
-  status,
+  dcsbiosStatus,
+  falconBmsStatus,
   adapterCatalog,
   adapterMappings,
   roleDefinitions,
@@ -135,9 +138,15 @@ export function AdapterSettings({
   onPreviewAdapterProfile,
   onSaveAdapterProfile,
 }: AdapterSettingsProps) {
-  const [selectedAdapterId, setSelectedAdapterId] = useState(
-    adapterCatalog.adapters[0]?.adapterId ?? "",
-  );
+  const [selectedAdapterId, setSelectedAdapterId] = useState(() => {
+    if (falconBmsStatus.aircraftName) {
+      return "falcon-bms";
+    }
+    if (dcsbiosStatus.aircraftName) {
+      return "dcs-bios";
+    }
+    return adapterCatalog.adapters[0]?.adapterId ?? "";
+  });
   const [form, setForm] = useState<ProfileForm>(emptyProfileForm);
   const [previewProfile, setPreviewProfile] = useState<AdapterProfile | null>(null);
   const [editing, setEditing] = useState(false);
@@ -145,9 +154,23 @@ export function AdapterSettings({
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedRoleId, setSelectedRoleId] = useState(roleDefinitions[0]?.roleId ?? "");
 
+  const selectedAircraftName =
+    selectedAdapterId === "falcon-bms"
+      ? falconBmsStatus.aircraftName
+      : dcsbiosStatus.aircraftName;
+  const selectedConnectionState =
+    selectedAdapterId === "falcon-bms"
+      ? falconBmsStatus.connectionState
+      : dcsbiosStatus.connectionState;
+
   const currentProfileMatch = useMemo(
-    () => findAdapterProfileForAircraft(adapterCatalog, status.aircraftName),
-    [adapterCatalog, status.aircraftName],
+    () =>
+      findAdapterProfileForAdapterAircraft(
+        adapterCatalog,
+        selectedAdapterId,
+        selectedAircraftName,
+      ),
+    [adapterCatalog, selectedAdapterId, selectedAircraftName],
   );
 
   useEffect(() => {
@@ -174,7 +197,7 @@ export function AdapterSettings({
     setForm((current) => ({
       ...emptyProfileForm,
       adapterId: selectedAdapterId || current.adapterId,
-      aircraftNames: status.aircraftName ?? "",
+      aircraftNames: selectedAircraftName ?? "",
     }));
   };
 
@@ -250,11 +273,32 @@ export function AdapterSettings({
                 航空機プロファイル
               </h2>
             </div>
-            <div className="rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-700">
-              <div className="text-xs text-gray-400">
-                <LabelWithHelp label="接続状態" tipKey="adapterConnection" className="text-xs text-gray-400" />
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="space-y-1 text-xs text-gray-400">
+                <span>対象 Adapter</span>
+                <select
+                  value={selectedAdapterId}
+                  onChange={(event) => setSelectedAdapterId(event.target.value)}
+                  disabled={adapterCatalog.adapters.length === 0}
+                  className="block rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700 outline-none focus:border-blue-500"
+                >
+                  {adapterCatalog.adapters.map((adapter) => (
+                    <option key={adapter.adapterId} value={adapter.adapterId}>
+                      {adapter.label} ({adapter.adapterId})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="rounded-lg border border-gray-200 bg-gray-50 px-4 py-2 text-sm text-gray-700">
+                <div className="text-xs text-gray-400">
+                  <LabelWithHelp
+                    label="接続状態"
+                    tipKey="adapterConnection"
+                    className="text-xs text-gray-400"
+                  />
+                </div>
+                <p className="mt-1 font-medium capitalize">{selectedConnectionState}</p>
               </div>
-              <p className="mt-1 font-medium capitalize">{status.connectionState}</p>
             </div>
           </div>
 
@@ -267,7 +311,7 @@ export function AdapterSettings({
                   <ManagerHelpTip tipKey="adapterCurrentAircraft" />
                 </div>
                 <p className="mt-1 text-lg font-semibold text-gray-900">
-                  {status.aircraftName ?? "未検出"}
+                  {selectedAircraftName ?? "未検出"}
                 </p>
               </div>
             </div>
@@ -319,7 +363,7 @@ export function AdapterSettings({
                   <ManagerHelpTip tipKey="adapterUnknownAircraft" />
                 </h2>
                 <p className="mt-2 text-sm text-amber-950/85">
-                  {status.aircraftName ?? "機体名未取得"}
+                  {selectedAircraftName ?? "機体名未取得"}
                   <span className="text-amber-800/70"> — 一致するプロファイルがありません。</span>
                 </p>
               </div>
@@ -380,7 +424,8 @@ export function AdapterSettings({
             <RoleIoMapping
               roleId={selectedRole.roleId}
               roleControls={selectedRole.controls}
-              aircraftName={status.aircraftName}
+              adapterId={selectedAdapterId}
+              aircraftName={selectedAircraftName}
               adapterCatalog={adapterCatalog}
               adapterMappings={adapterMappings}
               busyAction={busyAction}
