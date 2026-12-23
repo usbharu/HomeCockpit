@@ -969,6 +969,7 @@ fn queue_has_frames(queue: &FrameQueue) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
         Commands, FrameBoundaryTracker, GlobalOptions, MasterArgs, MasterRetryState, OutputFormat,

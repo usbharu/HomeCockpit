@@ -145,6 +145,7 @@ fn tty_path(fd: RawFd) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::{DEFAULT_DEVICE_ID, MockDevice, encode_frame};

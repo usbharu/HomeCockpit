@@ -577,6 +577,7 @@ pub(crate) fn encode_frame(frame: &Frame) -> Result<Vec<u8>, MockError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use hcp::{
