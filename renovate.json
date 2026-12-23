@@ -8,6 +8,21 @@
   "minimumReleaseAgeBuffer": "30 minutes",
   "packageRules": [
     {
+      "description": "Group Cargo dependency updates across the independent Cargo projects.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "groupName": "cargo dependencies",
+      "groupSlug": "cargo"
+    },
+    {
+      "description": "Pin GitHub Actions to immutable commit digests.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "pinDigests": true
+    },
+    {
       "description": "Wait for npm releases to pass pnpm release-age checks before creating update branches.",
       "matchDatasources": [
         "npm"

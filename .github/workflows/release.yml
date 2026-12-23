@@ -15,7 +15,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  PNPM_VERSION: 12.23.0
+  PNPM_VERSION: 12.30.1
 
 jobs:
   validate:
@@ -184,10 +184,14 @@ jobs:
         shell: bash
         run: echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
 
+      - name: Verify Cargo lockfile
+        shell: bash
+        run: cargo metadata --locked --manifest-path manager/src-tauri/Cargo.toml > /dev/null
+
       - name: Build desktop app
         working-directory: manager
         shell: bash
-        run: pnpm tauri build --bundles "${{ matrix.bundles }}" ${{ matrix.args }}
+        run: pnpm tauri build --bundles "${{ matrix.bundles }}" ${{ matrix.args }} -- --locked
 
       - name: Upload installers
         uses: actions/upload-artifact@v7

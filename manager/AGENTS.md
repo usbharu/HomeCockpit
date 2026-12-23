@@ -35,14 +35,14 @@
 - event listener を追加した場合は全ての `UnlistenFn` を cleanup し、重複 listener や dispose 後の更新を防いでください。
 - `src-tauri` は [`../dcs-bios-rs`](../dcs-bios-rs)、[`../imcp`](../imcp)、[`../firmware/hcp`](../firmware/hcp) を path dependency として使います。protocol/public type の変更時は各正本と downstream test を確認してください。
 - DCS-BIOS の export reception と import command は別経路です。接続診断は repository skill に従い、socket bind/multicast の失敗と単なる無通信を混同しないでください。
-- 設定は Tauri app data の `manager-state.json` に保存します。repository や current directory に user settings を書かないでください。
+- 設定は Tauri の `app_config_dir()` 配下の `manager-state.json` に保存します。repository や current directory に user settings を書かないでください。
 - OS/device I/O 中に shared-state lock を保持し続けないでください。endpoint、port、baud rate、role、mapping、command は保存・利用前に検証します。
 - control ID と device kind は firmware/HCP と共有する protocol identifier です。画面上の並び替えを理由に renumber しないでください。
 - Tauri capability や CSP を、エラー回避だけを目的に広げないでください。permission 変更は必要性と範囲を明示します。
 
 ## Package / generated files
 
-- CI と `packageManager` は pnpm 12.6.0 を正とします。dependency 変更は pnpm を使い、`pnpm-lock.yaml` のみを lockfile として扱い、手編集しません。
+- CI と `packageManager` は pnpm 12.30.1 を正とします。dependency 変更は pnpm を使い、`pnpm-lock.yaml` のみを lockfile として扱い、手編集しません。
 - `package-lock.json` は使いません（`preinstall` の `only-allow` で npm / yarn の install を拒否します）。Tauri hook は `pnpm run` を呼びます。
 - `.next/`、`out/`、`node_modules/`、`target/` は生成物です。`next-env.d.ts` と生成済み Tauri icon も通常は直接編集しません。
 
