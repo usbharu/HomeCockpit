@@ -583,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_length_saturates_without_panicking_only_beyond_u16() {
+    fn payload_lengths_match_encoded_payloads_without_panicking() {
         assert_eq!(FramePayload::Ping.len(), 0);
         assert_eq!(FramePayload::Pong(1).len(), 4);
         assert_eq!(FramePayload::Join(1).len(), 4);
