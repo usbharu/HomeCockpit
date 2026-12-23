@@ -50,6 +50,27 @@ test('paths are escaped and large comments stay within GitHub limits', () => {
   assert.match(large, /残りの画像/);
 });
 
+test('skipped paths over the design cap are reported literally', () => {
+  const data = manifest();
+  data.skipped = ['pcb/button/under_score.kicad_sch'];
+  const body = publish.buildBody(data, '', '', '', 1);
+  const note = body.split('\n').find((line) => line.includes('レンダリングしていません'));
+  assert.match(note, /`pcb\/button\/under_score\.kicad_sch`/);
+  assert.doesNotMatch(note, /&#95;/);
+  data.skipped = Array.from({ length: 12 }, (_, index) => `pcb/${'a_'.repeat(600)}${index}.kicad_sch`);
+  const long = publish.buildBody(data, 'https://images', 'https://run', 'https://artifact', 1);
+  assert.ok(long.length < 60000);
+  assert.match(long, /ほか2件/);
+});
+
+test('publisher rejects invalid skipped path metadata before any write', async () => {
+  const data = manifest();
+  data.skipped = [7];
+  await withMock(data, { expectedError: /Invalid skipped path/ }, (calls) => {
+    assert.deepEqual(calls.map((c) => c.name), ['pulls.get']);
+  });
+});
+
 async function withMock(data, {
   comments = [], currentHead = data.head, headAfterUpload = currentHead,
   branchExists = false, runOverrides = {}, prOverrides = {},

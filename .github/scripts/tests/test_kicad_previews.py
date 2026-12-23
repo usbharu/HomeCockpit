@@ -60,6 +60,14 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(previews.select_designs({"manager/src/app.tsx"}, self.files, self.files), [])
         self.assertEqual(previews.select_designs({"pcb/button/button.kicad_prl"}, self.files, self.files), [])
 
+    def test_design_cap_reports_skipped_paths(self):
+        changed = {f"pcb/{index:02d}.kicad_sch" for index in range(5)}
+        entries = previews.select_designs(changed, set(), changed)
+        with patch.object(previews, "MAX_DESIGNS", 2):
+            selected, skipped = previews.limit_designs(entries)
+        self.assertEqual([e["source"] for e in selected], ["pcb/00.kicad_sch", "pcb/01.kicad_sch"])
+        self.assertEqual(skipped, ["pcb/02.kicad_sch", "pcb/03.kicad_sch", "pcb/04.kicad_sch"])
+
     def test_git_plan_uses_merge_base_and_handles_space_in_new_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
@@ -135,6 +143,103 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(set(entry["images"]["after"]), {"front", "back"})
         self.assertNotIn("--mirror", export.call_args_list[0].args[0])
         self.assertIn("--mirror", export.call_args_list[1].args[0])
+
+    def test_snapshot_falls_back_when_extractall_filter_is_unsupported(self):
+        import io
+        import tarfile as real_tarfile
+
+        buffer = io.BytesIO()
+        with real_tarfile.open(fileobj=buffer, mode="w") as archive:
+            payload = b"hello"
+            info = real_tarfile.TarInfo("nested/file.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        tar_bytes = buffer.getvalue()
+        calls = []
+        original_open = previews.tarfile.open
+
+        class LegacyContents:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extractall(self, path, **kwargs):
+                calls.append(kwargs)
+                if kwargs.get("filter") == "data":
+                    raise TypeError("extractall() got an unexpected keyword argument 'filter'")
+                return self.inner.extractall(path)
+
+        def fake_run(command, stdout=None, check=False):
+            self.assertEqual(command[:2], ["git", "archive"])
+            stdout.write(tar_bytes)
+
+        def fake_open(*args, **kwargs):
+            return LegacyContents(original_open(*args, **kwargs))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "workspace"
+            with patch.object(previews.subprocess, "run", side_effect=fake_run), \
+                    patch.object(previews.tarfile, "open", side_effect=fake_open):
+                previews.snapshot("HEAD", destination)
+            self.assertEqual((destination / "nested" / "file.txt").read_bytes(), b"hello")
+        self.assertEqual(calls, [{"filter": "data"}, {}])
+
+    def test_failed_snapshot_keeps_the_other_side(self):
+        files = {"main.kicad_pcb", "main.kicad_sch"}
+        manifest = {
+            "base": "base", "head": "head", "skipped": [],
+            "entries": previews.select_designs(files, files, files),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            previews.save(manifest, output)
+
+            def snapshot(revision, destination):
+                if revision == "base":
+                    raise OSError("archive failed")
+                destination.mkdir()
+
+            def render(entry, side, workspace, output):
+                entry["images"][side]["view"] = f"{side}.png"
+
+            with patch.object(sys, "argv", ["previews", "--output", str(output)]), \
+                    patch.object(previews, "snapshot", side_effect=snapshot), \
+                    patch.object(previews, "render", side_effect=render):
+                with self.assertRaises(SystemExit) as result:
+                    previews.main()
+            self.assertEqual(result.exception.code, 1)
+            data = previews.json.loads((output / "manifest.json").read_text())
+        for entry in data["entries"]:
+            self.assertIn("archive failed", entry["errors"]["before"])
+            self.assertEqual(entry["images"]["after"]["view"], "after.png")
+            self.assertEqual(entry["images"]["before"], {})
+
+    def test_render_budget_exceeded_records_errors_without_rendering(self):
+        files = {"main.kicad_pcb"}
+        manifest = {
+            "base": "base", "head": "head", "skipped": [],
+            "entries": previews.select_designs(files, files, files),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            previews.save(manifest, output)
+            with patch.object(sys, "argv", ["previews", "--output", str(output)]), \
+                    patch.object(previews, "RENDER_BUDGET_SECONDS", -1), \
+                    patch.object(previews, "snapshot", side_effect=lambda *_: None), \
+                    patch.object(previews, "render") as render:
+                with self.assertRaises(SystemExit) as result:
+                    previews.main()
+            self.assertEqual(result.exception.code, 1)
+            self.assertFalse(render.called)
+            data = previews.json.loads((output / "manifest.json").read_text())
+        for entry in data["entries"]:
+            self.assertEqual(entry["errors"]["before"], "render budget exceeded")
+            self.assertEqual(entry["errors"]["after"], "render budget exceeded")
 
     def test_run_kicad_sets_kicad10_and_project_dir_for_schematic(self):
         with patch.object(previews.subprocess, "run") as run:

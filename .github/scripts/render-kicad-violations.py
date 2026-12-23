@@ -354,7 +354,17 @@ def collect_violations(
 
 
 def markdown_cell(value: str) -> str:
-    return value.replace("|", "\\|").replace("\n", " ")
+    """Escape a value so it stays literal inside a Markdown table cell.
+
+    HTML is entity-escaped, Markdown punctuation is backslash-escaped, and
+    ``@`` is entity-escaped so report text cannot mention users or inject
+    links, formatting, or HTML into the PR comment.
+    """
+
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"([\\`*_{}\[\]()#+\-.!|~])", r"\\\1", text)
+    text = html.escape(text, quote=True)
+    return text.replace("@", "&#64;")
 
 
 def write_summary(

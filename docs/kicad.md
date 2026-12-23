@@ -74,6 +74,8 @@ kicad-cli pcb drc --severity-all --output /tmp/button-panel-drc.rpt \
 
 CI の error-level JSON と SVG 可視化を最終判定に使用します（メイン基板は ERC のみ）。GitHub Actions では `kicad-main-board` job が保存された `.kicad_sch` に対して `kicad-cli sch erc`（error 0）と回路図 SVG を検証します。`upper_panel_ddi/pcb/main_board/`、`firmware/upper_panel_ddi/`、共有 KiCad ライブラリの変更でこの job が走ります。
 
+ERC/DRC の error-level 違反で `kicad-button` または `kicad-main-board` が失敗した場合、PR コメントは [`.github/workflows/kicad-violation-comment.yml`](../.github/workflows/kicad-violation-comment.yml) が `CI` の完了（`workflow_run`）を受けて投稿します。`ci.yml` は `contents: read` のみを持ち、差分のない PR メタデータ（PR 番号・head SHA 等）を `ci-pr-metadata` artifact として出力します。投稿側は既定ブランチのスクリプトを checkout し、GitHub API の実行メタデータと PR 情報で artifact のメタデータ・レポート・SVG を検証してから `ci-artifacts/pr-<PR番号>` ブランチへ画像を保存します。PR を閉じたときは [`.github/workflows/cleanup-ci-branches.yml`](../.github/workflows/cleanup-ci-branches.yml) が `ci-artifacts` / `ci-previews` / `ci-solidcraft-previews` の PR 用ブランチを削除します。
+
 製造データは生成物として管理し、コミット前に必要な差分だけを確認します。
 
 ```sh

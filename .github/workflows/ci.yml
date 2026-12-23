@@ -48,6 +48,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Write PR metadata
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kicad-metadata"
+          printf '{\n  "pr_number": %s,\n  "head_sha": "%s",\n  "base_sha": "%s",\n  "base_ref": "%s",\n  "head_repo": "%s"\n}\n' \
+            "$PR_NUMBER" "$HEAD_SHA" "$BASE_SHA" "$BASE_REF" "$HEAD_REPO" \
+            > "$RUNNER_TEMP/kicad-metadata/pr-metadata.json"
+
+      - name: Upload PR metadata
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-pr-metadata
+          path: ${{ runner.temp }}/kicad-metadata/pr-metadata.json
+          if-no-files-found: error
+
       - name: Calculate project filters
         id: filter
         shell: bash
@@ -670,235 +694,6 @@ jobs:
           if [[ -n "${ARTIFACT_URL:-}" ]]; then
             printf '\n[Download the KiCad reports and annotated image](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
           fi
-
-  kicad-pr-comment:
-    name: Comment KiCad violations on PR
-    needs:
-      - kicad-button
-      - kicad-main-board
-    if: >-
-      ${{
-        always() &&
-        github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        (needs.kicad-button.result == 'failure' || needs.kicad-main-board.result == 'failure')
-      }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Download KiCad reports
-        if: always()
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          pattern: '*-reports'
-          path: ${{ runner.temp }}/kicad-reports
-          merge-multiple: true
-
-      - name: Create or update KiCad PR comment
-        if: always()
-        uses: actions/github-script@v9
-        env:
-          REPORT_DIR: ${{ runner.temp }}/kicad-reports
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-
-            const marker = '<!-- homecockpit-kicad-ci -->';
-            const reportDir = process.env.REPORT_DIR;
-
-            function findSummaryFiles(directory) {
-              if (!fs.existsSync(directory)) {
-                return [];
-              }
-
-              const files = [];
-              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const entryPath = path.join(directory, entry.name);
-                if (entry.isDirectory()) {
-                  files.push(...findSummaryFiles(entryPath));
-                } else if (entry.isFile() && entry.name.endsWith('.summary.md')) {
-                  files.push(entryPath);
-                }
-              }
-              return files.sort();
-            }
-
-            function findImageFiles(directory) {
-              if (!fs.existsSync(directory)) {
-                return [];
-              }
-
-              const files = [];
-              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const entryPath = path.join(directory, entry.name);
-                if (entry.isDirectory()) {
-                  files.push(...findImageFiles(entryPath));
-                } else if (entry.isFile() && entry.name.endsWith('.violations.svg')) {
-                  files.push(entryPath);
-                }
-              }
-              return files.sort();
-            }
-
-            const summaries = findSummaryFiles(reportDir)
-              .map((file) => fs.readFileSync(file, 'utf8').trim())
-              .filter(Boolean);
-            let details = summaries.join('\n\n---\n\n');
-            if (!details) {
-              details = 'KiCad の詳細レポートを取得できませんでした。Actions の実行ログを確認してください。';
-            }
-
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const artifacts = await github.paginate(
-              github.rest.actions.listWorkflowRunArtifacts,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                run_id: context.runId,
-                per_page: 100,
-              },
-            );
-            const reportArtifacts = artifacts
-              .filter((artifact) => artifact.name.endsWith('-reports'))
-              .sort((a, b) => a.name.localeCompare(b.name));
-            const artifactLinks = reportArtifacts.length
-              ? reportArtifacts
-                  .map((artifact) => `- [${artifact.name}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/artifacts/${artifact.id})`)
-                  .join('\n')
-              : '- KiCad artifact は利用できません。';
-
-            const issueNumber = context.payload.pull_request.number;
-            const imageFiles = findImageFiles(reportDir);
-            const imageLinks = [];
-            if (imageFiles.length > 0) {
-              const imageBranch = `ci-artifacts/pr-${issueNumber}`;
-              let branchHead;
-              try {
-                const ref = await github.rest.git.getRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `heads/${imageBranch}`,
-                });
-                branchHead = ref.data.object.sha;
-              } catch (error) {
-                if (error.status !== 404) {
-                  throw error;
-                }
-              }
-
-              const tree = [];
-              for (const imageFile of imageFiles) {
-                const imageName = path.basename(imageFile);
-                const blob = await github.rest.git.createBlob({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  content: fs.readFileSync(imageFile).toString('base64'),
-                  encoding: 'base64',
-                });
-                tree.push({
-                  path: imageName,
-                  mode: '100644',
-                  type: 'blob',
-                  sha: blob.data.sha,
-                });
-              }
-
-              const treeResponse = await github.rest.git.createTree({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                tree,
-              });
-              const commitResponse = await github.rest.git.createCommit({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                message: `ci: update KiCad images for PR #${issueNumber}`,
-                tree: treeResponse.data.sha,
-                parents: [branchHead || context.payload.pull_request.base.sha],
-              });
-
-              if (branchHead) {
-                await github.rest.git.updateRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `heads/${imageBranch}`,
-                  sha: commitResponse.data.sha,
-                  force: true,
-                });
-              } else {
-                await github.rest.git.createRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `refs/heads/${imageBranch}`,
-                  sha: commitResponse.data.sha,
-                });
-              }
-
-              const imageBaseUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/raw/${commitResponse.data.sha}`;
-              for (const imageFile of imageFiles) {
-                const imageName = path.basename(imageFile);
-                const label = imageName.replace(/\.violations\.svg$/, '');
-                imageLinks.push(`![${label}](${imageBaseUrl}/${encodeURIComponent(imageName)})`);
-              }
-              core.info(`Published ${imageLinks.length} KiCad images to ${imageBranch}`);
-            }
-
-            const maxDetailsLength = 48000;
-            if (details.length > maxDetailsLength) {
-              details = `${details.slice(0, maxDetailsLength)}\n\n…詳細は artifact のレポートを確認してください。`;
-            }
-
-            const body = [
-              marker,
-              '## ❌ KiCad ERC/DRC check failed',
-              '',
-              'error-level の ERC/DRC 違反を検出しました。番号付きマーカー付きの基板・回路図 SVG と詳細レポートを artifact に保存しています。',
-              '',
-              `- [Actions の実行結果を開く](${runUrl})`,
-              imageLinks.length > 0 ? '### Annotated images' : '',
-              ...imageLinks,
-              '',
-              '- Reports / annotated images:',
-              artifactLinks,
-              '',
-              details,
-              '',
-              `_このコメントは CI run #${context.runNumber} が自動更新しています。_`,
-            ].join('\n');
-
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              per_page: 100,
-            });
-            const existing = comments.find(
-              (comment) => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker),
-            );
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
-              core.info(`Updated KiCad PR comment ${existing.id}`);
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issueNumber,
-                body,
-              });
-              core.info('Created KiCad PR comment');
-            }
 
   ci-status:
     name: CI status

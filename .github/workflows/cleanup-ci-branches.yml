@@ -1,0 +1,44 @@
+name: Cleanup CI preview branches
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cleanup-ci-branches-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Delete CI preview branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Delete preview branches
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const number = context.payload.pull_request.number;
+            const branches = [
+              `ci-artifacts/pr-${number}`,
+              `ci-previews/pr-${number}`,
+              `ci-solidcraft-previews/pr-${number}`,
+            ];
+            for (const branch of branches) {
+              try {
+                await github.rest.git.deleteRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `heads/${branch}`,
+                });
+                core.info(`Deleted ${branch}`);
+              } catch (error) {
+                if (error.status !== 404 && error.status !== 422) throw error;
+                core.info(`${branch} does not exist`);
+              }
+            }
