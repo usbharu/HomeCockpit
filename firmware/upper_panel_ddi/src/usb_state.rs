@@ -18,6 +18,11 @@ pub struct UsbBusSnapshot {
 }
 
 /// Atomic bus state updated by the USB event handler.
+///
+/// `usb_task` and `imcp_task` run on the same single-threaded cooperative
+/// executor. Event handler stores use `Release` and snapshot loads use
+/// `Acquire` so the transport sees the latest bus generation/configuration
+/// across task yields without requiring multi-core RMW atomics.
 pub struct UsbBusState {
     disconnect_gen: AtomicU32,
     configured: AtomicBool,
@@ -35,14 +40,14 @@ impl UsbBusState {
 
     pub fn snapshot(&self) -> UsbBusSnapshot {
         UsbBusSnapshot {
-            disconnect_gen: self.disconnect_gen.load(Ordering::Relaxed),
-            configured: self.configured.load(Ordering::Relaxed),
-            suspended: self.suspended.load(Ordering::Relaxed),
+            disconnect_gen: self.disconnect_gen.load(Ordering::Acquire),
+            configured: self.configured.load(Ordering::Acquire),
+            suspended: self.suspended.load(Ordering::Acquire),
         }
     }
 
     pub fn is_suspended(&self) -> bool {
-        self.suspended.load(Ordering::Relaxed)
+        self.suspended.load(Ordering::Acquire)
     }
 
     fn increment_disconnect_gen(&self) {

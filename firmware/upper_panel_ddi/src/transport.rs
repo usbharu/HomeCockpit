@@ -67,72 +67,70 @@ impl ImcpTransport {
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> ReadEvent {
-        loop {
-            let snapshot = self.usb_bus.snapshot();
-            match self.usb_link.on_read_start(snapshot) {
-                UsbReadStep::Disconnected => {
-                    warn!("usb link disconnected or reconfigured; reopening USB transport");
-                    return ReadEvent::UsbDisconnected;
-                }
-                UsbReadStep::ReadUsb => return self.read_usb(buf).await,
-                UsbReadStep::WaitUartOnly => {
-                    return match self.uart.read(buf).await {
-                        Ok(size) => ReadEvent::Data(size),
-                        Err(error) => {
-                            warn!("uart read error {:?}", error);
-                            ReadEvent::UartError
-                        }
-                    };
-                }
-                UsbReadStep::ObserveFaulted => {
-                    // wait_connection() only waits for endpoint enablement,
-                    // which may remain true after a write-side
-                    // BufferOverflow. Observe an actual disconnect before
-                    // attempting USB again, while UART stays live.
-                    return match select(
-                        self.usb_receiver.read(&mut self.fault_discard),
-                        self.uart.read(buf),
-                    )
-                    .await
-                    {
-                        embassy_futures::select::Either::First(Ok(_)) => {
-                            ReadEvent::UsbIgnoredWhileFaulted
-                        }
-                        embassy_futures::select::Either::First(Err(CdcAcmError::NotConnected)) => {
-                            self.usb_link.on_usb_read_disconnected();
-                            ReadEvent::UsbDisconnected
-                        }
-                        embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
-                        embassy_futures::select::Either::Second(Err(error)) => {
-                            warn!("uart read error {:?}", error);
-                            ReadEvent::UartError
-                        }
-                    };
-                }
-                UsbReadStep::WaitConnection => {
-                    // Endpoint enablement is the CDC connection signal. DTR,
-                    // RTS, and line coding are intentionally ignored because
-                    // IMCP carries raw framed data.
-                    match select(self.usb_receiver.wait_connection(), self.uart.read(buf)).await {
-                        embassy_futures::select::Either::First(()) => {
-                            let snapshot = self.usb_bus.snapshot();
-                            if self.usb_link.on_wait_connection_complete(snapshot)
-                                == UsbConnectionStep::Connected
-                            {
-                                return ReadEvent::UsbConnected;
-                            }
-                            // Configuration or suspend changed; re-evaluate
-                            // without emitting a Connected/Disconnected bounce.
-                        }
-                        embassy_futures::select::Either::Second(Ok(size)) => {
-                            return ReadEvent::Data(size);
-                        }
-                        embassy_futures::select::Either::Second(Err(error)) => {
-                            warn!("uart read error {:?}", error);
-                            return ReadEvent::UartError;
-                        }
+        let snapshot = self.usb_bus.snapshot();
+        match self.usb_link.on_read_start(snapshot) {
+            UsbReadStep::Disconnected => {
+                warn!("usb link disconnected or reconfigured; reopening USB transport");
+                ReadEvent::UsbDisconnected
+            }
+            UsbReadStep::ReadUsb => self.read_usb(buf).await,
+            UsbReadStep::WaitUartOnly => self.read_uart(buf).await,
+            UsbReadStep::ObserveFaulted => {
+                // wait_connection() only waits for endpoint enablement, which
+                // may remain true after a write-side BufferOverflow. Observe
+                // an actual disconnect before attempting USB again, while
+                // UART stays live.
+                match select(
+                    self.usb_receiver.read(&mut self.fault_discard),
+                    self.uart.read(buf),
+                )
+                .await
+                {
+                    embassy_futures::select::Either::First(Ok(_)) => {
+                        ReadEvent::UsbIgnoredWhileFaulted
+                    }
+                    embassy_futures::select::Either::First(Err(CdcAcmError::NotConnected)) => {
+                        self.usb_link.on_usb_read_disconnected();
+                        ReadEvent::UsbDisconnected
+                    }
+                    embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
+                    embassy_futures::select::Either::Second(Err(error)) => {
+                        warn!("uart read error {:?}", error);
+                        ReadEvent::UartError
                     }
                 }
+            }
+            UsbReadStep::WaitConnection => {
+                // Endpoint enablement is the CDC connection signal. DTR, RTS,
+                // and line coding are intentionally ignored because IMCP
+                // carries raw framed data.
+                match select(self.usb_receiver.wait_connection(), self.uart.read(buf)).await {
+                    embassy_futures::select::Either::First(()) => {
+                        let snapshot = self.usb_bus.snapshot();
+                        match self.usb_link.on_wait_connection_complete(snapshot) {
+                            UsbConnectionStep::Connected => ReadEvent::UsbConnected,
+                            // Fall back to UART instead of spinning on an
+                            // unconfigured wait_connection; re-evaluate on the
+                            // next read after UART data or the 1 s heartbeat.
+                            UsbConnectionStep::WaitAgain => self.read_uart(buf).await,
+                        }
+                    }
+                    embassy_futures::select::Either::Second(Ok(size)) => ReadEvent::Data(size),
+                    embassy_futures::select::Either::Second(Err(error)) => {
+                        warn!("uart read error {:?}", error);
+                        ReadEvent::UartError
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read_uart(&mut self, buf: &mut [u8]) -> ReadEvent {
+        match self.uart.read(buf).await {
+            Ok(size) => ReadEvent::Data(size),
+            Err(error) => {
+                warn!("uart read error {:?}", error);
+                ReadEvent::UartError
             }
         }
     }

@@ -132,9 +132,10 @@ event は、`DeviceHello` 用の 2 スロットをアプリケーション送信
 - USB CDC の `write_packet` はパケットごとに `USB_WRITE_TIMEOUT = 100 ms` の有限
   タイムアウト（`embassy_time::with_timeout`）を持ちます。通常のタイムアウトまたは
   `EndpointError::BufferOverflow` では `usb_faulted = true` にして
-  `WriteEvent::UsbDisconnected` を返し、UART へフォールバックします。ただし書き込み開始時
-  またはタイムアウト時に `suspended` が立っている場合は `usb_active = false`、
-  `usb_faulted = false` として `WriteEvent::UsbDisconnected` を返し、フォールト化しません。
+  `WriteEvent::UsbDisconnected` を返し、UART へフォールバックします。ただし書き込み開始時、
+  タイムアウト時、または `EndpointError::BufferOverflow` 受信時に `suspended` が立っている
+  場合は `usb_active = false`、`usb_faulted = false` として `WriteEvent::UsbDisconnected` を
+  返し、フォールト化しません。
 - `embassy_usb::Handler` を `Builder::handler` に登録し、`core` の atomic だけで更新する
   `UsbBusState`（`disconnect_gen: u32` / `configured` / `suspended`）を保守します。
   - `enabled(false)` / `reset()` は `configured = false`、`suspended = false`、
@@ -197,7 +198,8 @@ UART フォールバック、Watchdog リセット、マトリクスのデバウ
 しません。これらを確認済みと報告するには RP2040 / RP235x の実機と debug probe が必要です。
 `probe-rs run` の defmt ログで次を観測してください。
 
-1. `write timed out` / `usb reset/configuration event` / `usb cdc disconnected` 後の
+1. `write timed out` / `usb link disconnected or reconfigured; reopening USB transport` /
+   `usb cdc disconnected` 後の
    UART フォールバック、再列挙検知、再 Join
 2. 長い連続フレーム受信での ACK/Pong 応答と `pending frame exhausted` の挙動
 3. ボタンのチャタリングで単一押下だけが 1 回の `ControlEvent` になること
