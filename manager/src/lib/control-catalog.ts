@@ -120,20 +120,28 @@ export function findAdapterProfileForAircraft(
     if (adapterId && adapter.adapterId !== adapterId) {
       continue;
     }
-    const profile = adapter.profiles.find((candidate) => {
-      if (
-        candidate.aircraftNames.some(
-          (name) => normalizeAircraftName(name) === normalizedAircraftName,
-        )
-      ) {
-        return true;
-      }
-      return (
-        adapter.adapterId === "falcon-bms" &&
+    const profile = adapter.profiles.find((candidate) =>
+      candidate.aircraftNames.some(
+        (name) => normalizeAircraftName(name) === normalizedAircraftName,
+      ),
+    );
+    if (profile) {
+      return { adapter, profile };
+    }
+  }
+
+  for (const adapter of adapterCatalog.adapters) {
+    if (adapterId && adapter.adapterId !== adapterId) {
+      continue;
+    }
+    if (adapter.adapterId !== "falcon-bms") {
+      continue;
+    }
+    const profile = adapter.profiles.find(
+      (candidate) =>
         candidate.profileId === "F-16C_50" &&
-        normalizedAircraftName.startsWith("f16")
-      );
-    });
+        normalizedAircraftName.startsWith("f16"),
+    );
     if (profile) {
       return { adapter, profile };
     }

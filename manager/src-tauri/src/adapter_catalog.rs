@@ -193,21 +193,25 @@ impl AdapterCatalog {
         if normalized_aircraft.is_empty() {
             return None;
         }
-        self.adapters
+        let adapter = self
+            .adapters
             .iter()
-            .find(|adapter| adapter.adapter_id == adapter_id)
-            .and_then(|adapter| {
-                adapter.profiles.iter().find(|profile| {
-                    profile
-                        .aircraft_names
-                        .iter()
-                        .map(|name| normalize_aircraft_name(name))
-                        .any(|name| name == normalized_aircraft)
-                        || (adapter_id == "falcon-bms"
-                            && profile.profile_id == "F-16C_50"
-                            && normalized_aircraft.starts_with("f16"))
-                })
-            })
+            .find(|adapter| adapter.adapter_id == adapter_id)?;
+        if let Some(profile) = adapter.profiles.iter().find(|profile| {
+            profile
+                .aircraft_names
+                .iter()
+                .map(|name| normalize_aircraft_name(name))
+                .any(|name| name == normalized_aircraft)
+        }) {
+            return Some(profile);
+        }
+        if adapter_id == "falcon-bms" {
+            return adapter.profiles.iter().find(|profile| {
+                profile.profile_id == "F-16C_50" && normalized_aircraft.starts_with("f16")
+            });
+        }
+        None
     }
 
     pub fn find_output(
@@ -944,6 +948,32 @@ mod tests {
         assert!(catalog
             .find_profile_for_aircraft("falcon-bms", Some("   "))
             .is_none());
+    }
+
+    #[test]
+    fn explicit_custom_f16_profile_wins_over_builtin_f16_fallback() {
+        let catalog = AdapterCatalog::builtin();
+        let mut custom_profile = catalog.adapters[1].profiles[0].clone();
+        custom_profile.profile_id = "F-16C_30_custom".to_string();
+        custom_profile.label = "F-16C Block 30 Custom MFD".to_string();
+        custom_profile.aircraft_names = vec!["F-16C Block 30".to_string()];
+        let catalog = catalog.with_custom_profiles(&[AdapterProfileConfig {
+            adapter_id: "falcon-bms".to_string(),
+            profile: custom_profile,
+        }]);
+
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16C Block 30"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_30_custom")
+        );
+        assert_eq!(
+            catalog
+                .find_profile_for_aircraft("falcon-bms", Some("F-16CM Block 50"))
+                .map(|profile| profile.profile_id.as_str()),
+            Some("F-16C_50")
+        );
     }
 
     #[test]
