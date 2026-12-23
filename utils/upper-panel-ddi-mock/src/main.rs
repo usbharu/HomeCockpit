@@ -89,14 +89,15 @@ mod unix_app {
         Ok(interval)
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TxFlushOutcome {
         Complete,
         Pending,
         Disconnected,
     }
 
-    fn flush_pending_tx(
-        pty: &mut Pty,
+    fn flush_pending_tx<W: io::Write>(
+        writer: &mut W,
         pending_tx: &mut Option<(Vec<u8>, usize)>,
         peer_connected: &mut bool,
     ) -> Result<TxFlushOutcome, String> {
@@ -108,7 +109,7 @@ mod unix_app {
                 *pending_tx = None;
                 return Ok(TxFlushOutcome::Complete);
             }
-            match pty.write(&bytes[*offset..]) {
+            match writer.write(&bytes[*offset..]) {
                 Ok(0) => return Ok(TxFlushOutcome::Pending),
                 Ok(written) => {
                     *offset += written;
@@ -156,12 +157,19 @@ mod unix_app {
                 CommandLoop::Quit => return Ok(()),
             }
 
-            if matches!(
-                flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
-                TxFlushOutcome::Disconnected
-            ) {
-                mark_disconnected(&mut peer_connected, &mut device)?;
+            // If a previous write returned Pending, do not call
+            // flush_pending_tx again for the same pending bytes without an
+            // intervening poll/wait in this loop iteration.
+            let pending_before_poll = pending_tx.is_some();
+            if pending_before_poll
+                && matches!(
+                    flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                    TxFlushOutcome::Disconnected
+                )
+            {
+                mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?;
             }
+            let mut flush_blocked = pending_before_poll && pending_tx.is_some();
 
             if device.has_buffered_frames() {
                 match device.drain_buffered_frames() {
@@ -178,12 +186,13 @@ mod unix_app {
                         next_transmit = Instant::now()
                             .checked_add(transmit_interval)
                             .unwrap_or_else(Instant::now);
-                    }
-                    if matches!(
-                        flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
-                        TxFlushOutcome::Disconnected
-                    ) {
-                        mark_disconnected(&mut peer_connected, &mut device)?;
+                        if matches!(
+                            flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                            TxFlushOutcome::Disconnected
+                        ) {
+                            mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?;
+                        }
+                        flush_blocked = pending_tx.is_some();
                     }
                     if device.has_buffered_frames() {
                         thread::sleep(IO_POLL_INTERVAL);
@@ -193,7 +202,7 @@ mod unix_app {
             }
 
             let now = Instant::now();
-            if pending_tx.is_none() && now >= next_transmit {
+            if pending_tx.is_none() && !flush_blocked && now >= next_transmit {
                 next_transmit = now
                     .checked_add(transmit_interval)
                     .unwrap_or_else(Instant::now);
@@ -202,20 +211,18 @@ mod unix_app {
                     .map_err(|error| error.to_string())?
                 {
                     pending_tx = Some((bytes, 0));
+                    if matches!(
+                        flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
+                        TxFlushOutcome::Disconnected
+                    ) {
+                        mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?;
+                    }
                 }
-            }
-            if pending_tx.is_some()
-                && matches!(
-                    flush_pending_tx(&mut pty, &mut pending_tx, &mut peer_connected)?,
-                    TxFlushOutcome::Disconnected
-                )
-            {
-                mark_disconnected(&mut peer_connected, &mut device)?;
             }
 
             match pty.wait_readable(IO_POLL_INTERVAL) {
                 Ok(Readiness::Readable) => match pty.read(&mut read_buffer) {
-                    Ok(0) => mark_disconnected(&mut peer_connected, &mut device)?,
+                    Ok(0) => mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?,
                     Ok(length) => {
                         if !peer_connected {
                             peer_connected = true;
@@ -230,14 +237,14 @@ mod unix_app {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => {
                         if is_disconnect_error(&error) {
-                            mark_disconnected(&mut peer_connected, &mut device)?;
+                            mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?;
                         } else {
                             return Err(format!("failed to read PTY: {error}"));
                         }
                     }
                 },
                 Ok(Readiness::Disconnected) => {
-                    mark_disconnected(&mut peer_connected, &mut device)?;
+                    mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx)?;
                 }
                 Ok(Readiness::Timeout) => {}
                 Err(error) => return Err(format!("failed to poll PTY: {error}")),
@@ -355,7 +362,9 @@ mod unix_app {
     fn mark_disconnected(
         peer_connected: &mut bool,
         device: &mut MockDevice<'_>,
+        pending_tx: &mut Option<(Vec<u8>, usize)>,
     ) -> Result<(), String> {
+        *pending_tx = None;
         if *peer_connected {
             println!("Manager disconnected; restarting IMCP Join");
             *peer_connected = false;
@@ -408,6 +417,151 @@ mod unix_app {
             .expect("options should parse");
             assert_eq!(options.device_id, 42);
             assert_eq!(options.transmit_interval_ms, 15);
+        }
+
+        fn mock_device() -> MockDevice<'static> {
+            let rx_buffer = Box::leak(Box::new([0u8; IO_BUFFER_SIZE]));
+            let parser_buffer = Box::leak(Box::new([0u8; IO_BUFFER_SIZE]));
+            MockDevice::new(DEFAULT_DEVICE_ID, rx_buffer, parser_buffer)
+        }
+
+        enum WriteStep {
+            Write(usize),
+            Error(io::ErrorKind),
+            RawError(i32),
+        }
+
+        #[derive(Default)]
+        struct ScriptedWriter {
+            steps: std::collections::VecDeque<WriteStep>,
+            written: Vec<u8>,
+        }
+
+        impl ScriptedWriter {
+            fn new(steps: impl IntoIterator<Item = WriteStep>) -> Self {
+                Self {
+                    steps: steps.into_iter().collect(),
+                    written: Vec::new(),
+                }
+            }
+        }
+
+        impl io::Write for ScriptedWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(WriteStep::Write(count)) => {
+                        let count = count.min(bytes.len());
+                        self.written.extend_from_slice(&bytes[..count]);
+                        Ok(count)
+                    }
+                    Some(WriteStep::Error(kind)) => Err(io::Error::new(kind, "scripted error")),
+                    Some(WriteStep::RawError(code)) => Err(io::Error::from_raw_os_error(code)),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "script exhausted",
+                    )),
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn mark_disconnected_always_clears_pending_tx() {
+            for peer_was_connected in [true, false] {
+                let mut device = mock_device();
+                let mut peer_connected = peer_was_connected;
+                let mut pending_tx = Some((vec![0xAA, 0xBB, 0xCC], 1));
+                mark_disconnected(&mut peer_connected, &mut device, &mut pending_tx).unwrap();
+                assert!(pending_tx.is_none());
+                assert!(!peer_connected);
+            }
+        }
+
+        #[test]
+        fn flush_pending_tx_handles_partial_writes_and_would_block() {
+            let mut writer = ScriptedWriter::new([
+                WriteStep::Write(2),
+                WriteStep::Write(2),
+                WriteStep::Write(2),
+            ]);
+            let mut pending_tx = Some((vec![1, 2, 3, 4, 5], 0));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Complete
+            );
+            assert!(pending_tx.is_none());
+            assert_eq!(writer.written, vec![1, 2, 3, 4, 5]);
+            assert!(peer_connected);
+
+            let mut writer = ScriptedWriter::new([
+                WriteStep::Write(2),
+                WriteStep::Error(io::ErrorKind::WouldBlock),
+            ]);
+            let mut pending_tx = Some((vec![1, 2, 3, 4], 0));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Pending
+            );
+            assert_eq!(pending_tx, Some((vec![1, 2, 3, 4], 2)));
+            assert_eq!(writer.written, vec![1, 2]);
+            assert!(peer_connected);
+        }
+
+        #[test]
+        fn flush_pending_tx_handles_interrupted_zero_and_disconnect_errors() {
+            let mut writer = ScriptedWriter::new([
+                WriteStep::Error(io::ErrorKind::Interrupted),
+                WriteStep::Write(2),
+                WriteStep::Error(io::ErrorKind::Interrupted),
+                WriteStep::Write(2),
+            ]);
+            let mut pending_tx = Some((vec![1, 2, 3, 4], 0));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Complete
+            );
+            assert!(pending_tx.is_none());
+            assert_eq!(writer.written, vec![1, 2, 3, 4]);
+
+            let mut writer = ScriptedWriter::new([WriteStep::Write(0)]);
+            let mut pending_tx = Some((vec![1, 2], 0));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Pending
+            );
+            assert_eq!(pending_tx, Some((vec![1, 2], 0)));
+
+            let mut writer = ScriptedWriter::new([
+                WriteStep::Write(1),
+                WriteStep::Error(io::ErrorKind::BrokenPipe),
+            ]);
+            let mut pending_tx = Some((vec![1, 2, 3], 0));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Disconnected
+            );
+            assert!(pending_tx.is_none());
+            assert_eq!(writer.written, vec![1]);
+            assert!(peer_connected);
+
+            let mut writer = ScriptedWriter::new([WriteStep::RawError(libc::EIO)]);
+            let mut pending_tx = Some((vec![1, 2, 3], 1));
+            let mut peer_connected = false;
+            assert_eq!(
+                flush_pending_tx(&mut writer, &mut pending_tx, &mut peer_connected).unwrap(),
+                TxFlushOutcome::Disconnected
+            );
+            assert!(pending_tx.is_none());
+            assert!(writer.written.is_empty());
+            assert!(!peer_connected);
         }
     }
 }

@@ -92,12 +92,18 @@ impl Pty {
         self.master.read(buffer)
     }
 
-    pub fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.master.write_all(bytes)?;
+        self.master.flush()
+    }
+}
+
+impl io::Write for Pty {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.master.write(bytes)
     }
 
-    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.master.write_all(bytes)?;
+    fn flush(&mut self) -> io::Result<()> {
         self.master.flush()
     }
 }
