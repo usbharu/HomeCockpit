@@ -1,8 +1,6 @@
 ---
 name: pico-rust-probe-rs
 description: Build, flash, reset, and verify Rust firmware on Raspberry Pi Pico or Pico 2 over SWD with probe-rs.
-metadata:
-  short-description: probe-rsでPicoへRustを書込み・検証
 ---
 
 # Raspberry Pi Pico の Rust 書き込み・実機検証

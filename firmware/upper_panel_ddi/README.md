@@ -48,10 +48,12 @@ Probe ID を固定していません。
 
 ## ビルドと実行
 
+以下の `cd` はリポジトリルートからの相対パスです。
+
 ### RP2040（default）
 
 ```powershell
-cd C:\Users\haruj\Documents\HomeCockpit\firmware\upper_panel_ddi
+cd firmware\upper_panel_ddi
 cargo build --locked --bin upper_panel_ddi
 cargo run --locked --bin upper_panel_ddi
 ```
@@ -63,7 +65,7 @@ cargo run --locked --bin upper_panel_ddi
 default feature を外し、`rp235x` と target を明示します。
 
 ```powershell
-cd C:\Users\haruj\Documents\HomeCockpit\firmware\upper_panel_ddi
+cd firmware\upper_panel_ddi
 cargo build --locked --no-default-features --features rp235x --target thumbv8m.main-none-eabihf --bin upper_panel_ddi
 cargo run --locked --no-default-features --features rp235x --target thumbv8m.main-none-eabihf --bin upper_panel_ddi
 ```
@@ -125,7 +127,7 @@ USB への再接続を試みます。
 ホスト側の IMCP 回帰テストとフォーマットは次で確認できます。
 
 ```powershell
-cd C:\Users\haruj\Documents\HomeCockpit\imcp
+cd imcp
 cargo test --locked --workspace
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --lib --bins -- -D warnings
@@ -135,7 +137,7 @@ cargo clippy --locked --workspace --lib --bins -- -D warnings
 します。
 
 ```powershell
-cd C:\Users\haruj\Documents\HomeCockpit\firmware\upper_panel_ddi
+cd firmware\upper_panel_ddi
 cargo build --locked --release --target thumbv6m-none-eabi --bin upper_panel_ddi
 cargo fmt --all -- --check
 cargo clippy --locked --target thumbv6m-none-eabi --bin upper_panel_ddi -- -D warnings
@@ -155,9 +157,9 @@ stack watermark はまだ導入していないため、実行時の watermark �
 
 ```powershell
 $env:RUSTC_WRAPPER = ''
-$env:RUSTFLAGS = '-C link-arg=-Map=C:\temp\upper_panel_ddi.map'
+$env:RUSTFLAGS = '-C link-arg=-Map=target\upper_panel_ddi.map'
 cargo build --locked --release --target thumbv6m-none-eabi --bin upper_panel_ddi
-Select-String -Path C:\temp\upper_panel_ddi.map -Pattern '_stack_start|_stack_end|\.bss|\.data|\.uninit'
+Select-String -Path target\upper_panel_ddi.map -Pattern '_stack_start|_stack_end|\.bss|\.data|\.uninit'
 ```
 
 map の確認は stack overflow が発生しないことの証明ではありません。実機の長時間確認では、

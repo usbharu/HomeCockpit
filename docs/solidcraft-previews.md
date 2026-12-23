@@ -2,6 +2,8 @@
 
 PR で SolidCraft の設計ファイル（`.solidcraft` / `.sc`）が変わったとき、変更前後の 3D モデルを PNG で並べたコメントを自動投稿します。画像はレビュー用のスナップショットであり、STEP/STL の正本ではありません。
 
+現時点でリポジトリ内の `.solidcraft` / `.sc` ファイルは 0 件です。Upper Panel DDI の機械図面は DXF（[`upper_panel_ddi/mechanical/case/upper_panel_ddi_case.dxf`](../upper_panel_ddi/mechanical/case/upper_panel_ddi_case.dxf)）として管理しており、SolidCraft プレビューの対象外です。DXF の位置づけ・単位・今後の 3D 配置方針は [`upper_panel_ddi/mechanical/README.md`](../upper_panel_ddi/mechanical/README.md) を参照してください。
+
 ## 動作
 
 1. **SolidCraft previews**（`.github/workflows/solidcraft-previews.yml`）

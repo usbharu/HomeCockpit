@@ -22,6 +22,15 @@ kicad-cli sym upgrade HomeCockpit.kicad_sym
 
 変換後は KiCad 10 で対象プロジェクトを開いて保存し、ERC/DRC と SVG 出力を確認します。プロジェクト内の `sym-lib-table` / `fp-lib-table` は、標準ライブラリを KiCad 10 の環境変数（例: `KICAD10_SYMBOL_DIR`）から、共有ライブラリを `${KIPRJMOD}` から解決するために使用しています。個人環境の絶対パスをテーブルへ追加しないでください。旧ルートの `upper_panel_ddi/upper_panel_ddi.*` メイン基板は削除済みです。正本は `upper_panel_ddi/pcb/main_board/upper_panel_ddi_main_board.kicad_pro` と同ディレクトリの `.kicad_sch` です。
 
+## 共有ライブラリの運用
+
+共有ライブラリはリポジトリ直下の [`HomeCockpit.kicad_sym`](../HomeCockpit.kicad_sym)（シンボル）と [`Library.pretty/`](../Library.pretty/)（フットプリント）で管理します。どちらも KiCad 10 形式を正本とし、編集後は `kicad-cli sym upgrade HomeCockpit.kicad_sym` と `kicad-cli fp upgrade Library.pretty` で形式を揃えます。
+
+- 各基板プロジェクトの `sym-lib-table` / `fp-lib-table` からは `${KIPRJMOD}` 相対（例: `${KIPRJMOD}/../../../HomeCockpit.kicad_sym`、`${KIPRJMOD}/../../../Library.pretty`）で参照します。個人環境の絶対パスは登録せず、標準ライブラリは `${KICAD10_SYMBOL_DIR}` / `${KICAD10_FOOTPRINT_DIR}` から解決します。
+- 新規プロジェクトの `sym-lib-table` / `fp-lib-table` は追跡対象です。ログやバックアップなどの生成物は各プロジェクトの `.gitignore` で除外し、root の `.gitignore` でライブラリテーブルを一律除外しません。
+- ライブラリ内のシンボル名・フットプリント名はファイル名と一致させます（例: `Library.pretty/AE-RP2040.kicad_mod` の footprint `AE-RP2040`、`HomeCockpit.kicad_sym` の symbol `AE-RP2040`）。
+- 共有シンボル・フットプリント・ライブラリテーブルを変更すると、CI の `kicad-button` / `kicad-main-board` と `KiCad previews` が全プロジェクトを対象に実行されます。変更後は各プロジェクトの ERC/DRC で error 0 を確認してください。
+
 ## 重複パッドを持つタクトスイッチ
 
 `SW_PUSH-12mm-mini` は同じ電気接点に属するパッド番号 1 と 2 を持つ部品です。KiCad 10 の `duplicate_pad_numbers_are_jumpers yes` と `duplicate_pin_numbers_are_jumpers yes` をライブラリ、基板、回路図の対応箇所に設定しています。これは実部品の内部接続を記述するもので、DRC/ERC の警告を一括無効化する設定ではありません。

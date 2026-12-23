@@ -1,5 +1,5 @@
 (fp_lib_table
-	(version 7)
+	(version 8)
 	(lib
 		(name "Library")
 		(type "KiCad")
