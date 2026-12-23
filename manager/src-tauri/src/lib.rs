@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -62,6 +62,8 @@ const DCS_BIOS_AIRCRAFT_NAME_LENGTH: usize = 24;
 const IMCP_MASTER_ADDRESS: u8 = 0x01;
 
 static NEXT_IMCP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static PERSISTENCE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_imcp_sequence() -> u32 {
     NEXT_IMCP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -1348,21 +1350,24 @@ impl RuntimeState {
         } else {
             None
         };
-        if persist {
-            let mut persisted = self.persisted_state();
-            persisted.mcp_config = config.clone();
-            if let Err(error) = persist_manager_state(app, &persisted) {
-                if let Some(server) = next_server {
-                    server.cancel.cancel();
-                }
-                return Err(error);
+        if let Err(error) = with_persistence_lock(|| {
+            if persist {
+                let mut persisted = self.persisted_state();
+                persisted.mcp_config = config.clone();
+                persist_manager_state(app, &persisted)?;
             }
+            *self.mcp_config.lock().unwrap() = config.clone();
+            Ok(())
+        }) {
+            if let Some(server) = next_server {
+                server.cancel.cancel();
+            }
+            return Err(error);
         }
         let old = std::mem::replace(&mut *self.mcp_server.lock().unwrap(), next_server);
         if let Some(old) = old {
             old.stop();
         }
-        *self.mcp_config.lock().unwrap() = config.clone();
         self.set_mcp_status(
             app,
             if config.enabled {
@@ -1844,19 +1849,23 @@ impl RuntimeState {
         }
 
         let request = session.request.clone();
-        let assignments = apply_learn_binding(
-            self.device_role_assignments.lock().unwrap().clone(),
-            &request,
-            &physical_event.device_id,
-            physical_event.control_event.control_id,
-        );
-        let mut persisted = self.persisted_state();
-        persisted.device_role_assignments = assignments.clone();
-        if let Err(error) = persist_manager_state(app, &persisted) {
+        let persist_result = with_persistence_lock(|| {
+            let assignments = apply_learn_binding(
+                self.device_role_assignments.lock().unwrap().clone(),
+                &request,
+                &physical_event.device_id,
+                physical_event.control_event.control_id,
+            );
+            let mut persisted = self.persisted_state();
+            persisted.device_role_assignments = assignments.clone();
+            persist_manager_state(app, &persisted)?;
+            self.set_device_role_assignments(app, assignments);
+            Ok(())
+        });
+        if let Err(error) = persist_result {
             *self.learn_session.lock().unwrap() = Some(session);
             return Err(error);
         }
-        self.set_device_role_assignments(app, assignments);
 
         session.status.active = false;
         session.status.captured_device_id = Some(physical_event.device_id.clone());
@@ -2242,10 +2251,13 @@ fn update_dcsbios_config_inner(
     config: DcsBiosConnectionConfig,
 ) -> Result<(), String> {
     validate_dcsbios_config(&config)?;
-    let mut persisted = state.persisted_state();
-    persisted.dcsbios_config = config.clone();
-    persist_manager_state(app, &persisted)?;
-    *state.config.lock().unwrap() = config.clone();
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.dcsbios_config = config.clone();
+        persist_manager_state(app, &persisted)?;
+        *state.config.lock().unwrap() = config.clone();
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.update_status(app, |_| {});
     state.push_log(
@@ -2412,11 +2424,14 @@ fn save_device_endpoints_inner(
 ) -> Result<(), String> {
     let device_endpoints = sanitize_device_endpoints(device_endpoints);
     validate_device_endpoints(&device_endpoints)?;
-    let mut persisted = state.persisted_state();
-    persisted.device_endpoints = device_endpoints.clone();
-    persist_manager_state(app, &persisted)?;
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.device_endpoints = device_endpoints.clone();
+        persist_manager_state(app, &persisted)?;
+        state.set_device_endpoints(app, device_endpoints.clone());
+        Ok(())
+    })?;
     state.stop_endpoint_listeners(app);
-    state.set_device_endpoints(app, device_endpoints);
     state.restart_endpoint_listeners(app)?;
     state.push_log(
         app,
@@ -2543,10 +2558,13 @@ fn save_device_role_assignments_inner(
     device_role_assignments: Vec<DeviceRoleAssignment>,
 ) -> Result<(), String> {
     let device_role_assignments = sanitize_device_role_assignments(device_role_assignments);
-    let mut persisted = state.persisted_state();
-    persisted.device_role_assignments = device_role_assignments.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_device_role_assignments(app, device_role_assignments);
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.device_role_assignments = device_role_assignments.clone();
+        persist_manager_state(app, &persisted)?;
+        state.set_device_role_assignments(app, device_role_assignments.clone());
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.push_log(app, "INFO", "devices", "Saved device role assignments.");
     Ok(())
@@ -2568,10 +2586,13 @@ fn save_adapter_mappings_inner(
     adapter_mappings: Vec<AdapterMappingConfig>,
 ) -> Result<(), String> {
     let adapter_mappings = sanitize_adapter_mappings(adapter_mappings);
-    let mut persisted = state.persisted_state();
-    persisted.adapter_mappings = adapter_mappings.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_adapter_mappings(app, adapter_mappings);
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.adapter_mappings = adapter_mappings.clone();
+        persist_manager_state(app, &persisted)?;
+        state.set_adapter_mappings(app, adapter_mappings.clone());
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.push_log(app, "INFO", "mapping", "Saved adapter control mappings.");
     Ok(())
@@ -2636,20 +2657,23 @@ fn save_adapter_profile_inner(
     request: AdapterProfileImportRequest,
 ) -> Result<(), String> {
     let profile = parse_adapter_profile_request(request)?;
-    let mut adapter_profiles = state.adapter_profiles.lock().unwrap().clone();
-    if let Some(existing) = adapter_profiles.iter_mut().find(|existing| {
-        existing.adapter_id == profile.adapter_id
-            && existing.profile.profile_id == profile.profile.profile_id
-    }) {
-        *existing = profile;
-    } else {
-        adapter_profiles.push(profile);
-    }
-    let adapter_profiles = sanitize_adapter_profiles(adapter_profiles);
-    let mut persisted = state.persisted_state();
-    persisted.adapter_profiles = adapter_profiles.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_adapter_profiles(app, adapter_profiles);
+    with_persistence_lock(|| {
+        let mut adapter_profiles = state.adapter_profiles.lock().unwrap().clone();
+        if let Some(existing) = adapter_profiles.iter_mut().find(|existing| {
+            existing.adapter_id == profile.adapter_id
+                && existing.profile.profile_id == profile.profile.profile_id
+        }) {
+            *existing = profile;
+        } else {
+            adapter_profiles.push(profile);
+        }
+        let adapter_profiles = sanitize_adapter_profiles(adapter_profiles);
+        let mut persisted = state.persisted_state();
+        persisted.adapter_profiles = adapter_profiles.clone();
+        persist_manager_state(app, &persisted)?;
+        state.set_adapter_profiles(app, adapter_profiles);
+        Ok(())
+    })?;
     state.push_log(app, "INFO", "adapter", "Saved adapter aircraft profile.");
     Ok(())
 }
@@ -3172,56 +3196,200 @@ fn probed_device_to_summary(
     }
 }
 
+fn lock_persistence() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    PERSISTENCE_LOCK
+        .lock()
+        .map_err(|_| "Manager state persistence lock is poisoned.".to_string())
+}
+
+fn with_persistence_lock<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = lock_persistence()?;
+    operation()
+}
+
+fn atomic_write_manager_state(path: &Path, body: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Manager state path has no parent: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Failed to create config directory: {error}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Manager state path has no file name: {}", path.display()))?;
+
+    let (temp_path, mut file) = (0..100)
+        .find_map(|_| {
+            let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".{file_name}.{}.{}.tmp",
+                std::process::id(),
+                counter
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => Some(Ok((candidate, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(format!(
+                    "Failed to create temporary manager state file {}: {error}",
+                    candidate.display()
+                ))),
+            }
+        })
+        .ok_or_else(|| "Failed to allocate a unique temporary manager state file.".to_string())??;
+
+    let write_result = (|| -> Result<(), String> {
+        file.write_all(body)
+            .map_err(|error| format!("Failed to write manager state: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("Failed to sync manager state: {error}"))?;
+        drop(file);
+        match fs::rename(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(rename_error) => {
+                if path.exists() {
+                    fs::remove_file(path).map_err(|remove_error| {
+                        format!(
+                            "Failed to replace manager state {}: rename failed ({rename_error}); remove failed ({remove_error})",
+                            path.display()
+                        )
+                    })?;
+                    fs::rename(&temp_path, path).map_err(|retry_error| {
+                        format!(
+                            "Failed to replace manager state {}: {retry_error}",
+                            path.display()
+                        )
+                    })
+                } else {
+                    Err(format!(
+                        "Failed to replace manager state {}: {rename_error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
+fn persist_manager_state_to_path(
+    path: &Path,
+    manager_state: &PersistedManagerState,
+) -> Result<(), String> {
+    let body = serde_json::to_vec_pretty(manager_state)
+        .map_err(|error| format!("Failed to serialize manager state: {error}"))?;
+    with_persistence_lock(|| atomic_write_manager_state(path, &body))
+}
+
 fn persist_manager_state(
     app: &AppHandle,
     manager_state: &PersistedManagerState,
 ) -> Result<(), String> {
     let file_path = manager_state_file_path(app)?;
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create config directory: {error}"))?;
+    let body = serde_json::to_vec_pretty(manager_state)
+        .map_err(|error| format!("Failed to serialize manager state: {error}"))?;
+    atomic_write_manager_state(&file_path, &body)
+}
+
+fn corrupt_state_backup_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(SETTINGS_FILE_NAME);
+    let timestamp = Utc::now().timestamp_millis();
+    let mut backup_name = file_name.to_string();
+    backup_name.push_str(&format!(".corrupt-{timestamp}.bak"));
+    path.with_file_name(backup_name)
+}
+
+fn load_manager_state_from_path(path: &Path) -> Result<PersistedManagerState, String> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedManagerState::default())
+        }
+        Err(error) => {
+            return Err(format!(
+                "Failed to read manager state at {}: {error}",
+                path.display()
+            ))
+        }
+    };
+
+    if let Err(parse_error) = serde_json::from_str::<serde_json::Value>(&contents) {
+        let backup_path = corrupt_state_backup_path(path);
+        match fs::rename(path, &backup_path) {
+            Ok(()) => {
+                return Err(format!(
+                    "Failed to parse manager state at {}: {parse_error}. Corrupt file moved to {}.",
+                    path.display(),
+                    backup_path.display()
+                ))
+            }
+            Err(backup_error) => {
+                return Err(format!(
+                    "Failed to parse manager state at {}: {parse_error}. Failed to move corrupt file to {}: {backup_error}",
+                    path.display(),
+                    backup_path.display()
+                ))
+            }
+        }
     }
 
-    let body = serde_json::to_string_pretty(manager_state)
-        .map_err(|error| format!("Failed to serialize manager state: {error}"))?;
-
-    fs::write(file_path, body).map_err(|error| format!("Failed to write manager state: {error}"))
+    let (persisted, migrated) = normalize_manager_state_json(&contents).map_err(|error| {
+        format!(
+            "Failed to load manager state at {}: {error}",
+            path.display()
+        )
+    })?;
+    if migrated {
+        persist_manager_state_to_path(path, &persisted)?;
+    }
+    Ok(persisted)
 }
 
 fn load_manager_state(app: &AppHandle) -> Result<PersistedManagerState, String> {
     let file_path = manager_state_file_path(app)?;
-    match fs::read_to_string(file_path) {
-        Ok(contents) => {
-            let (persisted, migrated) = normalize_manager_state_json(&contents)?;
-            if migrated {
-                persist_manager_state(app, &persisted)?;
-            }
-            Ok(persisted)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(PersistedManagerState::default())
-        }
-        Err(error) => Err(format!("Failed to read manager state: {error}")),
-    }
+    load_manager_state_from_path(&file_path)
 }
 
 fn normalize_manager_state_json(contents: &str) -> Result<(PersistedManagerState, bool), String> {
     let value: serde_json::Value = serde_json::from_str(contents)
         .map_err(|error| format!("Failed to parse manager state: {error}"))?;
-    let schema_version = value
-        .get("schemaVersion")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
+    let schema_version = match value.get("schemaVersion") {
+        None => 1,
+        Some(version) => version.as_u64().ok_or_else(|| {
+            format!(
+                "Invalid manager state schemaVersion {version}; expected a non-negative integer."
+            )
+        })?,
+    };
 
     if schema_version == STATE_SCHEMA_VERSION as u64 {
         let persisted: PersistedManagerState = serde_json::from_value(value)
             .map_err(|error| format!("Failed to parse manager state v2: {error}"))?;
         return Ok((normalize_persisted_state(persisted), false));
     }
-
-    let legacy: LegacyPersistedManagerState = serde_json::from_value(value)
-        .map_err(|error| format!("Failed to parse legacy manager state: {error}"))?;
-    Ok((migrate_legacy_state(legacy), true))
+    if schema_version == 1 {
+        let legacy: LegacyPersistedManagerState = serde_json::from_value(value)
+            .map_err(|error| format!("Failed to parse legacy manager state: {error}"))?;
+        return Ok((migrate_legacy_state(legacy), true));
+    }
+    if schema_version > STATE_SCHEMA_VERSION as u64 {
+        return Err(format!(
+            "Unsupported manager state schemaVersion {schema_version}; this Manager supports up to v{STATE_SCHEMA_VERSION}."
+        ));
+    }
+    Err(format!(
+        "Invalid manager state schemaVersion {schema_version}; expected 1 or {STATE_SCHEMA_VERSION}."
+    ))
 }
 
 fn normalize_persisted_state(mut persisted: PersistedManagerState) -> PersistedManagerState {
@@ -4586,7 +4754,7 @@ pub fn run() {
                         }
                     }
                 }
-                Err(error) => state.push_log(&app_handle, "WARN", "devices", error),
+                Err(error) => state.push_log(&app_handle, "ERROR", "settings", error),
             }
 
             if let Err(error) = state.start_listener(app_handle.clone()) {
@@ -4662,6 +4830,157 @@ mod tests {
             parse_mcp_cli_overrides(Vec::<String>::new()),
             McpCliOverrides::default()
         );
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+            let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("manager-{label}-{}-{unique}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state_with_mcp_port(port: u16) -> PersistedManagerState {
+        let mut state = PersistedManagerState::default();
+        state.mcp_config = McpConfig {
+            enabled: true,
+            port,
+        };
+        state
+    }
+
+    #[test]
+    fn persist_manager_state_writes_atomically_without_temp_files() {
+        let dir = TempTestDir::new("atomic-write");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let expected = state_with_mcp_port(9123);
+
+        persist_manager_state_to_path(&path, &expected).expect("atomic write");
+
+        let contents = fs::read_to_string(&path).expect("read written state");
+        let (loaded, migrated) = normalize_manager_state_json(&contents).expect("valid json");
+        assert!(!migrated);
+        assert_eq!(loaded, expected);
+        let entries = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from(SETTINGS_FILE_NAME)]);
+        assert!(!entries
+            .iter()
+            .any(|name| name.to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn persist_manager_state_serializes_concurrent_writes() {
+        let dir = TempTestDir::new("concurrent-write");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let writers = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    for attempt in 0..25_u16 {
+                        let state = state_with_mcp_port(9000 + index * 100 + attempt);
+                        persist_manager_state_to_path(&path, &state).expect("concurrent write");
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+
+        let contents = fs::read_to_string(&path).expect("read final state");
+        let (loaded, migrated) = normalize_manager_state_json(&contents).expect("valid final json");
+        assert!(!migrated);
+        assert!(loaded.mcp_config.port >= 9000 && loaded.mcp_config.port < 9800);
+        let entries = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn load_manager_state_rejects_invalid_or_future_schema_without_rewriting() {
+        let dir = TempTestDir::new("schema-version");
+        for (label, schema_version) in [
+            ("future", "3"),
+            ("zero", "0"),
+            ("string", "\"2\""),
+            ("negative", "-1"),
+            ("fractional", "2.5"),
+        ] {
+            let path = dir.path().join(format!("{label}.json"));
+            let contents = format!(
+                "{{\"schemaVersion\":{schema_version},\"deviceEndpoints\":[],\"deviceRoleAssignments\":[],\"adapterMappings\":[],\"adapterProfiles\":[]}}"
+            );
+            fs::write(&path, &contents).unwrap();
+
+            let error = load_manager_state_from_path(&path).expect_err("must reject schema");
+            assert!(
+                error.contains("schemaVersion"),
+                "unexpected error for {label}: {error}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt-")));
+        }
+    }
+
+    #[test]
+    fn load_manager_state_backs_up_corrupt_json_and_reports_path() {
+        let dir = TempTestDir::new("corrupt-backup");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let corrupt = "{ this is not valid json";
+        fs::write(&path, corrupt).unwrap();
+
+        let error = load_manager_state_from_path(&path).expect_err("corrupt state must fail");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let backups = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                let name = entry.file_name().unwrap().to_string_lossy();
+                name.contains(".corrupt-") && name.ends_with(".bak")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn load_manager_state_migrates_explicit_schema_v1_to_v2() {
+        let dir = TempTestDir::new("v1-migration");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        fs::write(
+            &path,
+            r#"{"schemaVersion":1,"deviceEndpoints":[],"deviceRoleAssignments":[],"roleMappings":[]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_manager_state_from_path(&path).expect("v1 migration");
+        assert_eq!(loaded.schema_version, STATE_SCHEMA_VERSION);
+        let rewritten = fs::read_to_string(&path).unwrap();
+        let (normalized, migrated) = normalize_manager_state_json(&rewritten).unwrap();
+        assert!(!migrated);
+        assert_eq!(normalized.schema_version, STATE_SCHEMA_VERSION);
     }
 
     #[test]
