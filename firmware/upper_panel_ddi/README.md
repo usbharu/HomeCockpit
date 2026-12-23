@@ -129,24 +129,39 @@ event は、`DeviceHello` 用の 2 スロットをアプリケーション送信
 
 ### 書き込みタイムアウトと復旧
 
-- USB CDC の `write_packet` はパケットごとに 100 ms の有限タイムアウト
-  （`embassy_time::with_timeout`）を持ちます。タイムアウト時は `usb_active = false`、
-  `usb_faulted = true` にして `WriteEvent::UsbDisconnected` を返し、UART へフォールバック
-  します。実際の USB 切断を確認するまで USB 再試行は抑止されます。
-- UART の write + flush も 100 ms で打ち切ります。タイムアウト／エラー時は
-  `WriteEvent::UartError` を返し、`imcp_task` は受信処理を止めずに再送間隔を空けて復帰
-  します。
-- `imcp_task` は `ImcpClient` の pending Set 再送を 50 ms 間隔で制御し、無条件の 50 ms
-  スリープを持ちません。Set は最大 3 回送信後に `PendingFrameExhausted` をログして破棄し、
-  次の frame / ACK 処理へ進みます。
+- USB CDC の `write_packet` はパケットごとに `USB_WRITE_TIMEOUT = 100 ms` の有限
+  タイムアウト（`embassy_time::with_timeout`）を持ちます。タイムアウトまたは
+  `EndpointError::BufferOverflow` では `usb_active = false`、`usb_faulted = true` にして
+  `WriteEvent::UsbDisconnected` を返し、UART へフォールバックします。
+- `embassy_usb::Handler` を `Builder::handler` に登録し、`reset()` / `configured(false)` /
+  `suspended(true)` で `AtomicBool` の USB 回復フラグを立てます。`embassy-rp` の bulk
+  endpoint は `EndpointError::Disabled` を返さず `CdcAcmError::NotConnected` も到達不能に
+  なり得るため、`ImcpTransport::read` がこのフラグを観測したら `usb_faulted` を解除して
+  `ReadEvent::UsbDisconnected` を返し、USB 再列挙を検知して再接続経路へ戻します。
+- UART の外側タイムアウトは `UART_WRITE_TIMEOUT = 200 ms` で、115200 baud の
+  `ImcpEmbedded::write()` 最悪内部経路（bus idle 約 48.4 ms + write_all 約 53.9 ms +
+  TX completion 約 35.2 ms ≈ 約 137.5 ms）より十分大きく取ります。`ImcpEmbedded::write()`
+  自体が送信完了を待つため、その直後の冗長な `flush()` は呼びません。タイムアウト／
+  エラー時は `WriteEvent::UartError` を返し、`imcp_task` は受信処理を止めずに
+  `write_backoff_deadline` で再送を間隔制御して復帰します。
+- `imcp_task` は `ImcpClient` の pending Set 再送を `CLIENT_RETRY_INTERVAL = 50 ms` で
+  制御し、無条件の 50 ms スリープを持ちません。Set は最大 3 回送信後に
+  `PendingFrameExhausted` をログして破棄し、次の frame / ACK 処理へ進みます。UART 読み
+  エラーと faulted USB の無視イベントも 50 ms バックオフし、ビジーループとログ氾濫を
+  防ぎます。
 - 受信データは `StaticCell` 上のチャンクバッファと `PendingRead` に置き、スタックへ
   大きな配列を置きません。
 
 ### Watchdog と MCU feature ガード
 
-- 起動時に RP2040 / RP235x のハードウェア Watchdog を 4 秒タイムアウトで開始します
-  （RP2040 では 12 MHz tick generation を有効化）。メインループが 5 ms 周期で feed する
-  ため、firmware がフリーズした場合は Watchdog が MCU をリセットします。
+- 起動時に RP2040 / RP235x のハードウェア Watchdog を 4 秒タイムアウトで開始します。
+  `embassy_rp::init()` が tick generation を初期化するため、firmware 側で追加の
+  `enable_tick_generation` は呼びません。
+- `scan_matrix` は毎スキャンサイクル、`imcp_task` は処理時と `select` 内の 1 秒周期
+  アイドルハートビートで、それぞれ `AtomicU32` の生存カウンタを更新します。メインループ
+  は両カウンタが 2 秒以内に進行している場合のみ `watchdog.feed(4 s)` を呼びます。
+  `usb_task` 自体の生存はこの監視対象外です（USB スタック停止時はカウンタ進行が続く限り
+  Watchdog は feed されます）。
 - `rp2040` と `rp235x` は同時に有効化できません。`build.rs` と `main.rs` の
   `compile_error!` で検出し、`build.rs` は feature と `TARGET` の不一致
   （RP2040 -> `thumbv6m-none-eabi`、RP235x -> `thumbv8m.main-none-eabihf`）もビルド時に
@@ -162,7 +177,8 @@ UART フォールバック、Watchdog リセット、マトリクスのデバウ
 しません。これらを確認済みと報告するには RP2040 / RP235x の実機と debug probe が必要です。
 `probe-rs run` の defmt ログで次を観測してください。
 
-1. `write timed out` / `usb cdc disconnected` 後の UART フォールバックと再 Join
+1. `write timed out` / `usb reset/configuration event` / `usb cdc disconnected` 後の
+   UART フォールバック、再列挙検知、再 Join
 2. 長い連続フレーム受信での ACK/Pong 応答と `pending frame exhausted` の挙動
 3. ボタンのチャタリングで単一押下だけが 1 回の `ControlEvent` になること
 4. Watchdog タイムアウトによるリセット後の再起動（意図的なハング注入時のみ）

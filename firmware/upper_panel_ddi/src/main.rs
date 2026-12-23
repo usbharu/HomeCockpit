@@ -7,7 +7,10 @@ compile_error!("features `rp2040` and `rp235x` are mutually exclusive; enable ex
 #[cfg(not(any(feature = "rp2040", feature = "rp235x")))]
 compile_error!("enable either the `rp2040` or the `rp235x` feature for the firmware binary");
 
-use core::convert::Infallible;
+use core::{
+    convert::Infallible,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 mod transport;
 
@@ -67,7 +70,14 @@ const USB_PRODUCT_ID: u16 = 0xcafe;
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 const PROTOCOL_CHANNEL_CAPACITY: usize = 2;
 const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const TASK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+const TASK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(4);
+
+static USB_RECOVERY_FLAG: AtomicBool = AtomicBool::new(false);
+static SCAN_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
+static IMCP_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
+static USB_RECOVERY_HANDLER_CELL: StaticCell<UsbRecoveryHandler> = StaticCell::new();
 
 static RESULT: Mutex<CriticalSectionRawMutex, MatrixScan> = Mutex::new(MatrixScan::new());
 static DEVICE_STATE: Mutex<CriticalSectionRawMutex, DeviceRuntimeState> =
@@ -103,6 +113,31 @@ struct DeviceIdentity {
     join_id: u32,
 }
 
+struct UsbRecoveryHandler;
+
+impl embassy_usb::Handler for UsbRecoveryHandler {
+    fn reset(&mut self) {
+        USB_RECOVERY_FLAG.store(true, Ordering::Release);
+    }
+
+    fn configured(&mut self, configured: bool) {
+        if !configured {
+            USB_RECOVERY_FLAG.store(true, Ordering::Release);
+        }
+    }
+
+    fn suspended(&mut self, suspended: bool) {
+        if suspended {
+            USB_RECOVERY_FLAG.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn bump_heartbeat(counter: &AtomicU32) {
+    let next = counter.load(Ordering::Relaxed).wrapping_add(1);
+    counter.store(next, Ordering::Relaxed);
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let tx_buf = &mut UART_TX_BUF.init([0; TRANSPORT_RX_CHUNK_SIZE])[..];
@@ -110,8 +145,6 @@ async fn main(spawner: Spawner) {
 
     let p = embassy_rp::init(Default::default());
     let mut watchdog = Watchdog::new(p.WATCHDOG);
-    #[cfg(feature = "rp2040")]
-    watchdog.enable_tick_generation(12);
     watchdog.start(WATCHDOG_TIMEOUT);
     #[cfg(feature = "rp2040")]
     let device_identity = initialize_device_identity(p.FLASH);
@@ -141,6 +174,7 @@ async fn main(spawner: Spawner) {
         &mut [],
         usb_control_buf,
     );
+    usb_builder.handler(USB_RECOVERY_HANDLER_CELL.init(UsbRecoveryHandler));
     let cdc_class = CdcAcmClass::new(&mut usb_builder, cdc_state, usb_max_packet_size);
     let (usb_sender, usb_receiver) = cdc_class.split();
     let usb_receiver =
@@ -199,13 +233,18 @@ async fn main(spawner: Spawner) {
     };
 
     let imcp = ImcpClient::new(tx_receiver, tx_sender, rx_buffer, parser_frame_buffer);
-    let imcp_transport = ImcpTransport::new(imcp_embedded, usb_sender, usb_receiver);
+    let imcp_transport =
+        ImcpTransport::new(imcp_embedded, usb_sender, usb_receiver, &USB_RECOVERY_FLAG);
 
     spawner
         .spawn(imcp_task(imcp, imcp_transport, device_identity).expect("failed spawn imcp_task"));
 
     let mut debouncer = MatrixDebouncer::new();
     let mut last_cycle = 0u32;
+    let mut last_scan_heartbeat = SCAN_HEARTBEAT.load(Ordering::Relaxed);
+    let mut last_imcp_heartbeat = IMCP_HEARTBEAT.load(Ordering::Relaxed);
+    let mut scan_progress_at = Instant::now();
+    let mut imcp_progress_at = Instant::now();
     loop {
         let scan = RESULT.try_lock().ok().map(|result| *result);
         if let Some(scan) = scan
@@ -222,7 +261,23 @@ async fn main(spawner: Spawner) {
                 enqueue_control_event(&sender2, row_index, column_index, pressed);
             });
         }
-        watchdog.feed(WATCHDOG_TIMEOUT);
+
+        let now = Instant::now();
+        let scan_heartbeat = SCAN_HEARTBEAT.load(Ordering::Relaxed);
+        if scan_heartbeat != last_scan_heartbeat {
+            last_scan_heartbeat = scan_heartbeat;
+            scan_progress_at = now;
+        }
+        let imcp_heartbeat = IMCP_HEARTBEAT.load(Ordering::Relaxed);
+        if imcp_heartbeat != last_imcp_heartbeat {
+            last_imcp_heartbeat = imcp_heartbeat;
+            imcp_progress_at = now;
+        }
+        let scan_alive = now.saturating_duration_since(scan_progress_at) <= TASK_HEARTBEAT_TIMEOUT;
+        let imcp_alive = now.saturating_duration_since(imcp_progress_at) <= TASK_HEARTBEAT_TIMEOUT;
+        if scan_alive && imcp_alive {
+            watchdog.feed(WATCHDOG_TIMEOUT);
+        }
         Timer::after_millis(5).await;
     }
 }
@@ -300,6 +355,7 @@ async fn usb_task(mut usb: UsbDeviceType) -> ! {
 #[embassy_executor::task]
 async fn scan_matrix(inputs: [Input<'static>; 5], mut outputs: [Output<'static>; 8]) {
     loop {
+        bump_heartbeat(&SCAN_HEARTBEAT);
         let mut keys = [[false; MATRIX_COLUMNS]; MATRIX_ROWS];
         for (row_index, output) in outputs.iter_mut().enumerate() {
             output.set_high();
@@ -333,6 +389,9 @@ async fn imcp_task(
     let mut retry_deadline: Option<Instant> = None;
     let mut write_backoff_deadline: Option<Instant> = None;
     let mut read_backoff_deadline: Option<Instant> = None;
+    let mut heartbeat_deadline = Instant::now()
+        .checked_add(TASK_HEARTBEAT_INTERVAL)
+        .unwrap_or(Instant::MAX);
     let mut force_write = false;
 
     reset_device_runtime_state().await;
@@ -341,6 +400,7 @@ async fn imcp_task(
         .unwrap_or_else(|e| warn!("client restart error {:?}", e));
 
     loop {
+        bump_heartbeat(&IMCP_HEARTBEAT);
         if let Some(frame) = deferred_hello.as_ref()
             && tx_sender.try_send(frame.clone()).is_ok()
         {
@@ -385,6 +445,11 @@ async fn imcp_task(
         }
 
         let now = Instant::now();
+        if now >= heartbeat_deadline {
+            heartbeat_deadline = now
+                .checked_add(TASK_HEARTBEAT_INTERVAL)
+                .unwrap_or(Instant::MAX);
+        }
         let read_backoff_active = match read_backoff_deadline {
             Some(deadline) if now < deadline => true,
             Some(_) => {
@@ -414,7 +479,7 @@ async fn imcp_task(
             true
         };
 
-        let mut next_wakeup = None;
+        let mut next_wakeup = Some(heartbeat_deadline);
         if !read_allowed {
             next_wakeup = earliest_deadline(next_wakeup, read_backoff_deadline);
         }
@@ -579,6 +644,7 @@ async fn process_received_frames(
 ) -> bool {
     let mut needs_response = false;
     loop {
+        bump_heartbeat(&IMCP_HEARTBEAT);
         if protocol_sender.free_capacity() == 0 {
             return needs_response;
         }

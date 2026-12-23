@@ -24,8 +24,8 @@ fn invalid_input(message: String) -> Box<dyn std::error::Error> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rp2040 = env::var("CARGO_FEATURE_RP2040").is_ok();
-    let rp235x = env::var("CARGO_FEATURE_RP235X").is_ok();
+    let rp2040 = env::var_os("CARGO_FEATURE_RP2040").is_some();
+    let rp235x = env::var_os("CARGO_FEATURE_RP235X").is_some();
     let target = env::var("TARGET").unwrap_or_default();
 
     if rp2040 && rp235x {

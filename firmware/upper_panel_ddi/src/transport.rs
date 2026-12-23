@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use defmt::warn;
 use embassy_futures::select::select;
 use embassy_rp::{gpio::Output, peripherals::USB, usb::Driver as UsbDriver};
@@ -14,7 +16,10 @@ use upper_panel_ddi::packetization::{
 
 pub use upper_panel_ddi::packetization::USB_MAX_PACKET_SIZE;
 
-const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const USB_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+// 115200 baud ImcpEmbedded worst path is about 137.5 ms (bus idle ~48.4 ms
+// + write_all ~53.9 ms + TX completion ~35.2 ms), so keep a wider outer bound.
+const UART_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 type UsbDriverType = UsbDriver<'static, USB>;
 type UsbSender = Sender<'static, UsbDriverType>;
@@ -39,17 +44,24 @@ pub struct ImcpTransport {
     uart: UartTransport,
     usb_sender: UsbSender,
     usb_receiver: UsbReceiver,
+    usb_recovery: &'static AtomicBool,
     usb_active: bool,
     usb_faulted: bool,
     fault_discard: [u8; TRANSPORT_RX_CHUNK_SIZE],
 }
 
 impl ImcpTransport {
-    pub fn new(uart: UartTransport, usb_sender: UsbSender, usb_receiver: UsbReceiver) -> Self {
+    pub fn new(
+        uart: UartTransport,
+        usb_sender: UsbSender,
+        usb_receiver: UsbReceiver,
+        usb_recovery: &'static AtomicBool,
+    ) -> Self {
         Self {
             uart,
             usb_sender,
             usb_receiver,
+            usb_recovery,
             usb_active: false,
             usb_faulted: false,
             fault_discard: [0; TRANSPORT_RX_CHUNK_SIZE],
@@ -57,6 +69,17 @@ impl ImcpTransport {
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> ReadEvent {
+        if self.usb_recovery.load(Ordering::Acquire) {
+            self.usb_recovery.store(false, Ordering::Release);
+            let was_usb = self.usb_active || self.usb_faulted;
+            self.usb_active = false;
+            self.usb_faulted = false;
+            if was_usb {
+                warn!("usb reset/configuration event; reopening USB transport");
+                return ReadEvent::UsbDisconnected;
+            }
+        }
+
         if self.usb_active {
             return self.read_usb(buf).await;
         }
@@ -104,11 +127,8 @@ impl ImcpTransport {
             return self.write_usb_frame(data).await;
         }
 
-        let uart_write = with_timeout(WRITE_TIMEOUT, async {
-            Write::write_all(&mut self.uart, data).await?;
-            self.uart.flush().await
-        })
-        .await;
+        let uart_write =
+            with_timeout(UART_WRITE_TIMEOUT, Write::write_all(&mut self.uart, data)).await;
         match uart_write {
             Ok(Ok(())) => WriteEvent::Sent,
             Ok(Err(error)) => {
@@ -146,7 +166,7 @@ impl ImcpTransport {
         while offset < data.len() {
             let packet_len = next_packet_len(data.len(), offset, packet_size);
             match with_timeout(
-                WRITE_TIMEOUT,
+                USB_WRITE_TIMEOUT,
                 self.usb_sender
                     .write_packet(&data[offset..offset + packet_len]),
             )
@@ -160,7 +180,7 @@ impl ImcpTransport {
         }
 
         if needs_zero_length_packet(data.len(), packet_size) {
-            match with_timeout(WRITE_TIMEOUT, self.usb_sender.write_packet(&[])).await {
+            match with_timeout(USB_WRITE_TIMEOUT, self.usb_sender.write_packet(&[])).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => return self.handle_usb_write_error(error),
                 Err(_) => return self.handle_usb_write_timeout(),
