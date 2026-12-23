@@ -529,6 +529,23 @@ jobs:
         working-directory: manager/src-tauri
         run: cargo test --locked
 
+  manager-backend-windows-test:
+    name: Manager backend Windows tests
+    needs: changes
+    if: ${{ needs.changes.outputs.all == 'true' || needs.changes.outputs.manager_backend == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Manager backend tests on Windows
+        working-directory: manager/src-tauri
+        run: cargo test --locked
+      - name: Run Manager backend Clippy on Windows
+        working-directory: manager/src-tauri
+        run: cargo clippy --locked --lib --bins -- -D warnings
+
   manager-backend-fmt:
     name: Manager backend rustfmt
     needs: changes
@@ -1117,6 +1134,7 @@ jobs:
       - protocol-mutants
       - manager-frontend-build
       - manager-backend-test
+      - manager-backend-windows-test
       - manager-backend-fmt
       - manager-backend-clippy
       - kicad-button
