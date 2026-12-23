@@ -3520,7 +3520,7 @@ fn format_device_kind(kind: DeviceKind) -> &'static str {
         DeviceKind::UpperPanelDdi => "Upper Panel DDI",
         DeviceKind::ButtonPanel => "Button Panel",
         DeviceKind::ImcpHub => "IMCP Hub",
-        DeviceKind::Unknown(_) => "Unknown Device",
+        _ => "Unknown Device",
     }
 }
 
@@ -3529,7 +3529,7 @@ fn format_device_kind_id(kind: DeviceKind) -> &'static str {
         DeviceKind::UpperPanelDdi => "upper-panel-ddi",
         DeviceKind::ButtonPanel => "button-panel",
         DeviceKind::ImcpHub => "imcp-hub",
-        DeviceKind::Unknown(_) => "unknown",
+        _ => "unknown",
     }
 }
 
@@ -4776,7 +4776,7 @@ mod tests {
             assigned_address: Some(2),
             device_kind: Some("Upper Panel DDI".to_string()),
             device_kind_id: Some("upper-panel-ddi".to_string()),
-            protocol_version: Some(1),
+            protocol_version: Some(2),
             device_id: Some("0123456789ABCDEF".to_string()),
             displays: Some(0),
             controls: Some(40),
@@ -4913,7 +4913,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(3),
             device_kind: DeviceKind::UpperPanelDdi,
-            protocol_version: 1,
+            protocol_version: 2,
             device_id: "device-a".to_string(),
             displays: 0,
             controls: 40,
@@ -4955,7 +4955,7 @@ mod tests {
                 firmware_version: "0.1.0".to_string(),
                 assigned_address: Some(source_address),
                 device_kind: DeviceKind::UpperPanelDdi,
-                protocol_version: 1,
+                protocol_version: 2,
                 device_id: "device-a".to_string(),
                 displays: 0,
                 controls: 20,
@@ -5050,7 +5050,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(2),
             device_kind: kind,
-            protocol_version: 1,
+            protocol_version: 2,
             device_id: id.to_string(),
             displays: 0,
             controls: 40,
@@ -5224,7 +5224,7 @@ mod tests {
                 let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
                     device_id: 0x0059,
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 1,
+                    protocol_version: 2,
                     firmware_version: hcp::Version {
                         major: 0,
                         minor: 1,
@@ -5299,7 +5299,7 @@ mod tests {
                     firmware_version: "1.2.3".to_string(),
                     assigned_address: Some(2),
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 1,
+                    protocol_version: 2,
                     device_id: "1234".to_string(),
                     displays: 1,
                     controls: 40,
@@ -5326,7 +5326,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(assigned_address),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 1,
+            protocol_version: 2,
             device_id: device_id.to_string(),
             displays: 0,
             controls: 20,
@@ -5677,7 +5677,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(4),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 1,
+            protocol_version: 2,
             device_id: "0000000000001234".to_string(),
             displays: 0,
             controls: 20,

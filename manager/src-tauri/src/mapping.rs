@@ -152,6 +152,7 @@ pub fn control_event_kinds(event: &ControlValue, was_pressed: bool) -> Vec<Event
         ControlValue::Toggle { state: true } => vec![EventKind::ToggleOn],
         ControlValue::Toggle { state: false } => vec![EventKind::ToggleOff],
         ControlValue::RequestDeviceHello => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
