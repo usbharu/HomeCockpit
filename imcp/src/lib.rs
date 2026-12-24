@@ -324,7 +324,7 @@ fn client_addressed_to_self(address: u8, state: &ClientState, frame: &Frame) -> 
             // other traffic from 0x00. A client with a stale old address keeps
             // its previous addressing behavior until the new assignment arrives.
             Address::Broadcast => address != UNASSIGNED_ADDRESS,
-            Address::Unicast(target) => address != UNASSIGNED_ADDRESS && target == address,
+            Address::Unicast(target) => target == address,
         },
         ClientState::Ready(_) => match frame.to_address() {
             Address::Broadcast => true,
@@ -2217,5 +2217,123 @@ mod tests {
             "slim client {client_size} bytes should avoid storing MasterState {master_size} bytes (full node {full_size} bytes)"
         );
         assert!(full_size - client_size >= 1024);
+    }
+
+    #[test]
+    fn client_retransmission_limit_matches_three_total_transmissions() {
+        futures::executor::block_on(async {
+            assert_eq!(MAX_CLIENT_RETRANSMISSIONS, 2);
+            let mut harness = new_harness();
+            join_client(&mut harness, 0x1111_2222).await;
+
+            harness.client_injector.push(Frame::new(
+                Address::Unicast(MASTER_ADDRESS),
+                0x02,
+                FramePayload::Set(HeaplessVec::from_slice(&[0x10]).unwrap()),
+            ));
+            for _ in 0..=MAX_CLIENT_RETRANSMISSIONS {
+                harness.client.write_tick().await.unwrap();
+            }
+            assert_eq!(
+                harness.client.write_tick().await,
+                Err(ImcpError::ProtocolError(
+                    ProtocolError::PendingFrameExhausted
+                ))
+            );
+        });
+    }
+
+    #[test]
+    fn joining_client_unicast_addressing_respects_stale_and_unassigned_addresses() {
+        let state = ClientState::Joining(0x1234);
+        let set_to = |target: u8| {
+            Frame::with_seq(
+                Address::Unicast(target),
+                MASTER_ADDRESS,
+                1,
+                FramePayload::Set(HeaplessVec::new()),
+            )
+        };
+        let set_address = Frame::with_seq(
+            Address::Unicast(UNASSIGNED_ADDRESS),
+            MASTER_ADDRESS,
+            2,
+            FramePayload::SetAddress {
+                address: 0x02,
+                id: 0x1234,
+            },
+        );
+        let broadcast = Frame::new(Address::Broadcast, MASTER_ADDRESS, FramePayload::Ping);
+
+        assert!(client_addressed_to_self(0x02, &state, &set_to(0x02)));
+        assert!(!client_addressed_to_self(0x02, &state, &set_to(0x03)));
+        assert!(!client_addressed_to_self(
+            0x02,
+            &state,
+            &set_to(UNASSIGNED_ADDRESS)
+        ));
+        assert!(client_addressed_to_self(0x02, &state, &set_address));
+        assert!(client_addressed_to_self(0x02, &state, &broadcast));
+
+        assert!(!client_addressed_to_self(
+            UNASSIGNED_ADDRESS,
+            &state,
+            &set_to(0x02)
+        ));
+        assert!(!client_addressed_to_self(
+            UNASSIGNED_ADDRESS,
+            &state,
+            &broadcast
+        ));
+    }
+
+    #[test]
+    fn slim_client_helpers_cover_sequence_retry_tick_and_complete_frame() {
+        futures::executor::block_on(async {
+            type SlimClient = ImcpClient<'static, 'static, QueueReceiver, QueueSender>;
+            let (sender, receiver) = queue();
+            let mut client = SlimClient::new(
+                receiver,
+                sender,
+                Box::leak(Box::new([0u8; 256])),
+                Box::leak(Box::new([0u8; 256])),
+            );
+
+            let mut frame = Frame::new(Address::Unicast(MASTER_ADDRESS), 0x02, FramePayload::Ping);
+            client.assign_frame_sequence(&mut frame);
+            assert_eq!(frame.sequence(), 0);
+            client.assign_frame_sequence(&mut frame);
+            assert_eq!(frame.sequence(), 1);
+
+            assert_eq!(client.retry_tick(), Ok(None));
+
+            client.send_join(0xCAFE_BABE).await.unwrap();
+            client.write_tick().await.unwrap();
+            assert!(!client.has_complete_frame());
+
+            let mut encoded = encode_frame(&Frame::with_seq(
+                Address::Unicast(UNASSIGNED_ADDRESS),
+                MASTER_ADDRESS,
+                10,
+                FramePayload::SetAddress {
+                    address: 0x02,
+                    id: 0xDEAD_BEEF,
+                },
+            ));
+            encoded.extend(encode_frame(&Frame::with_seq(
+                Address::Unicast(UNASSIGNED_ADDRESS),
+                MASTER_ADDRESS,
+                11,
+                FramePayload::SetAddress {
+                    address: 0x03,
+                    id: 0xDEAD_BEEF,
+                },
+            )));
+
+            assert_eq!(client.read_tick(&encoded).await, Ok(None));
+            assert!(client.has_complete_frame());
+            assert_eq!(client.read_tick(&[]).await, Ok(None));
+            assert!(!client.has_complete_frame());
+        });
     }
 }
