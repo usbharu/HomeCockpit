@@ -361,7 +361,10 @@ fn handle_line(
     }
 }
 
-fn serial_open_baud_rate(port_name: &str, baud: u32) -> u32 {
+fn serial_open_baud_rate(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] port_name: &str,
+    baud: u32,
+) -> u32 {
     #[cfg(target_os = "macos")]
     if is_macos_pty_path(port_name) {
         // serialport uses IOSSIOSPEED for non-zero baud rates on macOS, which
