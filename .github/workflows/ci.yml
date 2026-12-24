@@ -11,6 +11,7 @@ on:
       - opened
       - synchronize
       - reopened
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +23,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  PNPM_VERSION: 12.6.0
+  PNPM_VERSION: 12.30.1
 
 jobs:
   changes:
@@ -30,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       all: ${{ steps.filter.outputs.all }}
+      scripts: ${{ steps.filter.outputs.scripts }}
       imcp: ${{ steps.filter.outputs.imcp }}
       utils: ${{ steps.filter.outputs.utils }}
       dcs_bios: ${{ steps.filter.outputs.dcs_bios }}
@@ -46,6 +48,30 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Write PR metadata
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kicad-metadata"
+          printf '{\n  "pr_number": %s,\n  "head_sha": "%s",\n  "base_sha": "%s",\n  "base_ref": "%s",\n  "head_repo": "%s"\n}\n' \
+            "$PR_NUMBER" "$HEAD_SHA" "$BASE_SHA" "$BASE_REF" "$HEAD_REPO" \
+            > "$RUNNER_TEMP/kicad-metadata/pr-metadata.json"
+
+      - name: Upload PR metadata
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-pr-metadata
+          path: ${{ runner.temp }}/kicad-metadata/pr-metadata.json
+          if-no-files-found: error
 
       - name: Calculate project filters
         id: filter
@@ -86,7 +112,7 @@ jobs:
             return 1
           }
 
-          if [[ "$all_changed" == true ]] || path_matches ".github/workflows/*" || path_matches ".github/scripts/*" || path_matches ".gitmodules"; then
+          if [[ "$all_changed" == true ]] || path_matches ".github/workflows/*" || path_matches ".github/scripts/*" || path_matches ".gitmodules" || path_matches "rust-toolchain.toml"; then
             all_changed=true
           fi
 
@@ -108,18 +134,31 @@ jobs:
 
           {
             echo "all=$all_changed"
+            echo "scripts=$(changed '.github/*')"
             echo "imcp=$(changed 'imcp/*')"
-            echo "utils=$(changed 'utils/*' 'imcp/*')"
+            echo "utils=$(changed 'utils/*' 'imcp/*' 'firmware/hcp/*' 'firmware/homecockpit_firmware_base/*')"
             echo "dcs_bios=$(changed 'dcs-bios-rs/*')"
             echo "firmware_hcp=$(changed 'firmware/hcp/*')"
             echo "firmware_base=$(changed 'firmware/homecockpit_firmware_base/*' 'firmware/hcp/*' 'imcp/*')"
             echo "firmware_upper=$(changed 'firmware/upper_panel_ddi/*' 'firmware/lib/*' 'firmware/hcp/*' 'firmware/homecockpit_firmware_base/*' 'imcp/*' '.gitmodules')"
-            echo "manager_frontend=$(changed 'manager/src/*' 'manager/public/*' 'manager/package.json' 'manager/pnpm-lock.yaml' 'manager/pnpm-workspace.yaml' 'manager/next.config.mjs' 'manager/postcss.config.mjs' 'manager/components.json' 'manager/tsconfig*')"
+            echo "manager_frontend=$(changed 'manager/src/*' 'manager/public/*' 'manager/package.json' 'manager/pnpm-lock.yaml' 'manager/pnpm-workspace.yaml' 'manager/next.config.mjs' 'manager/postcss.config.mjs' 'manager/scripts/*' 'manager/tsconfig*')"
             echo "manager_backend=$(changed 'manager/src-tauri/*' 'dcs-bios-rs/*' 'firmware/hcp/*' 'imcp/*')"
             echo "kicad_button=$(changed 'upper_panel_ddi/pcb/button_panel/*' 'HomeCockpit.kicad_sym' 'Library.pretty/*')"
             echo "kicad_main=$(changed 'upper_panel_ddi/pcb/main_board/*' 'firmware/upper_panel_ddi/*' 'HomeCockpit.kicad_sym' 'Library.pretty/*')"
             echo "kicad_hub=$(changed 'imcp_hub/pcb/main_board/*' 'HomeCockpit.kicad_sym' 'Library.pretty/*')"
           } >> "$GITHUB_OUTPUT"
+
+  scripts-test:
+    name: CI script tests
+    needs: changes
+    if: ${{ needs.changes.outputs.all == 'true' || needs.changes.outputs.scripts == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test Python CI scripts
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts/tests -v
+      - name: Test Node CI scripts
+        run: node --test .github/scripts/tests/*.test.cjs
 
   imcp-test:
     name: IMCP tests
@@ -203,7 +242,7 @@ jobs:
           components: clippy
       - name: Run utility Clippy
         working-directory: utils
-        run: cargo clippy --locked --workspace --bins -- -D warnings
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
 
   dcs-bios-test:
     name: DCS-BIOS tests
@@ -430,7 +469,7 @@ jobs:
           key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install Kani
         run: |
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
       - name: Prove HCP sequence ordering
         working-directory: firmware/hcp
@@ -455,7 +494,7 @@ jobs:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Test mutants in the pull request diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -510,6 +549,12 @@ jobs:
       - name: Install frontend dependencies
         working-directory: manager
         run: pnpm install --frozen-lockfile
+      - name: Typecheck frontend
+        working-directory: manager
+        run: pnpm run typecheck
+      - name: Test frontend
+        working-directory: manager
+        run: pnpm run test
       - name: Build frontend
         working-directory: manager
         run: pnpm run build
@@ -607,123 +652,7 @@ jobs:
           CHECK: ${{ matrix.check }}
           INPUT: ${{ matrix.input }}
           REPORT_NAME: ${{ matrix.name }}
-        run: |
-          set +e
-          report_dir="$RUNNER_TEMP/kicad"
-          mkdir -p "$report_dir"
-          chmod 777 "$report_dir"
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --severity-all \
-              --output "/reports/${REPORT_NAME}.all.rpt" \
-              "/workspace/$INPUT"
-          full_status=$?
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --format json \
-              --severity-error \
-              --exit-code-violations \
-              --output "/reports/${REPORT_NAME}.error.json" \
-              "/workspace/$INPUT"
-          error_status=$?
-
-          visualization_status=0
-          if [[ "$TOOL" == "pcb" ]]; then
-            docker run --rm \
-              -e HOME=/tmp/kicad-home \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" \
-              -v "$report_dir:/reports" \
-              -w /workspace \
-              ghcr.io/kicad/kicad:10.0.5 \
-              kicad-cli pcb export svg \
-                --page-size-mode 1 \
-                --exclude-drawing-sheet \
-                --mode-single \
-                --layers "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,Edge.Cuts" \
-                --output "/reports/${REPORT_NAME}.base.svg" \
-                "/workspace/$INPUT"
-            svg_status=$?
-
-            if [[ "$svg_status" -eq 0 && -s "$report_dir/${REPORT_NAME}.base.svg" ]]; then
-              python3 "$GITHUB_WORKSPACE/.github/scripts/render-kicad-violations.py" \
-                --kind pcb \
-                --svg "$report_dir/${REPORT_NAME}.base.svg" \
-                --report "$report_dir/${REPORT_NAME}.error.json" \
-                --text-report "$report_dir/${REPORT_NAME}.all.rpt" \
-                --output "$report_dir/${REPORT_NAME}.violations.svg" \
-                --summary "$report_dir/${REPORT_NAME}.summary.md" \
-                --source "$GITHUB_WORKSPACE/$INPUT" \
-                --title "$REPORT_NAME"
-              visualization_status=$?
-            else
-              visualization_status="$svg_status"
-            fi
-          else
-            schematic_dir="$report_dir/${REPORT_NAME}-schematic"
-            mkdir -p "$schematic_dir"
-            chmod 777 "$schematic_dir"
-            docker run --rm \
-              -e HOME=/tmp/kicad-home \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" \
-              -v "$report_dir:/reports" \
-              -w /workspace \
-              ghcr.io/kicad/kicad:10.0.5 \
-              kicad-cli sch export svg \
-                --exclude-drawing-sheet \
-                --output "/reports/${REPORT_NAME}-schematic" \
-                "/workspace/$INPUT"
-            svg_status=$?
-            schematic_svg="$(find "$schematic_dir" -type f -name '*.svg' -print -quit)"
-
-            if [[ "$svg_status" -eq 0 && -n "$schematic_svg" && -s "$report_dir/${REPORT_NAME}.error.json" ]]; then
-              cp "$schematic_svg" "$report_dir/${REPORT_NAME}.base.svg"
-              python3 "$GITHUB_WORKSPACE/.github/scripts/render-kicad-violations.py" \
-                --kind sch \
-                --svg "$report_dir/${REPORT_NAME}.base.svg" \
-                --report "$report_dir/${REPORT_NAME}.error.json" \
-                --text-report "$report_dir/${REPORT_NAME}.all.rpt" \
-                --output "$report_dir/${REPORT_NAME}.violations.svg" \
-                --summary "$report_dir/${REPORT_NAME}.summary.md" \
-                --title "$REPORT_NAME"
-              visualization_status=$?
-            else
-              visualization_status="$svg_status"
-            fi
-          fi
-
-          if [[ ! -f "$report_dir/${REPORT_NAME}.summary.md" ]]; then
-            printf '%s\n\n%s\n' \
-              "## KiCad visualization: ${REPORT_NAME}" \
-              "The annotated SVG could not be generated (status ${visualization_status})." \
-              > "$report_dir/${REPORT_NAME}.summary.md"
-          fi
-
-          printf 'full_status=%s\nerror_status=%s\n' "$full_status" "$error_status" \
-            > "$report_dir/${REPORT_NAME}.status"
-
-          failure=0
-          if [[ "$full_status" -ne 0 && "$full_status" -ne 5 ]]; then
-            failure="$full_status"
-          fi
-          if [[ "$error_status" -ne 0 ]]; then
-            failure="$error_status"
-          fi
-          if [[ "$visualization_status" -ne 0 && "$failure" -eq 0 ]]; then
-            failure="$visualization_status"
-          fi
-          exit "$failure"
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/run-kicad-check.sh"
       - name: Upload KiCad reports
         if: always()
         id: upload
@@ -768,94 +697,7 @@ jobs:
           CHECK: ${{ matrix.check }}
           INPUT: ${{ matrix.input }}
           REPORT_NAME: ${{ matrix.name }}
-        run: |
-          set +e
-          report_dir="$RUNNER_TEMP/kicad"
-          mkdir -p "$report_dir"
-          chmod 777 "$report_dir"
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --severity-all \
-              --output "/reports/${REPORT_NAME}.all.rpt" \
-              "/workspace/$INPUT"
-          full_status=$?
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --format json \
-              --severity-error \
-              --exit-code-violations \
-              --output "/reports/${REPORT_NAME}.error.json" \
-              "/workspace/$INPUT"
-          error_status=$?
-
-          visualization_status=0
-          schematic_dir="$report_dir/${REPORT_NAME}-schematic"
-          mkdir -p "$schematic_dir"
-          chmod 777 "$schematic_dir"
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli sch export svg \
-              --exclude-drawing-sheet \
-              --output "/reports/${REPORT_NAME}-schematic" \
-              "/workspace/$INPUT"
-          svg_status=$?
-          schematic_svg="$(find "$schematic_dir" -type f -name '*.svg' -print -quit)"
-
-          if [[ "$svg_status" -eq 0 && -n "$schematic_svg" && -s "$report_dir/${REPORT_NAME}.error.json" ]]; then
-            cp "$schematic_svg" "$report_dir/${REPORT_NAME}.base.svg"
-            python3 "$GITHUB_WORKSPACE/.github/scripts/render-kicad-violations.py" \
-              --kind sch \
-              --svg "$report_dir/${REPORT_NAME}.base.svg" \
-              --report "$report_dir/${REPORT_NAME}.error.json" \
-              --text-report "$report_dir/${REPORT_NAME}.all.rpt" \
-              --output "$report_dir/${REPORT_NAME}.violations.svg" \
-              --summary "$report_dir/${REPORT_NAME}.summary.md" \
-              --title "$REPORT_NAME"
-            visualization_status=$?
-          else
-            visualization_status="$svg_status"
-          fi
-
-          if [[ ! -f "$report_dir/${REPORT_NAME}.summary.md" ]]; then
-            printf '%s\n\n%s\n' \
-              "## KiCad visualization: ${REPORT_NAME}" \
-              "The annotated SVG could not be generated (status ${visualization_status})." \
-              > "$report_dir/${REPORT_NAME}.summary.md"
-          fi
-
-          printf 'full_status=%s\nerror_status=%s\n' "$full_status" "$error_status" \
-            > "$report_dir/${REPORT_NAME}.status"
-
-          failure=0
-          if [[ "$full_status" -ne 0 && "$full_status" -ne 5 ]]; then
-            failure="$full_status"
-          fi
-          if [[ "$error_status" -ne 0 ]]; then
-            failure="$error_status"
-          fi
-          if [[ "$visualization_status" -ne 0 && "$failure" -eq 0 ]]; then
-            failure="$visualization_status"
-          fi
-          exit "$failure"
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/run-kicad-check.sh"
       - name: Upload KiCad reports
         if: always()
         id: upload
@@ -904,131 +746,7 @@ jobs:
           CHECK: ${{ matrix.check }}
           INPUT: ${{ matrix.input }}
           REPORT_NAME: ${{ matrix.name }}
-        run: |
-          set +e
-          report_dir="$RUNNER_TEMP/kicad"
-          mkdir -p "$report_dir"
-          chmod 777 "$report_dir"
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -e KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --severity-all \
-              --output "/reports/${REPORT_NAME}.all.rpt" \
-              "/workspace/$INPUT"
-          full_status=$?
-
-          docker run --rm \
-            -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -e KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -v "$report_dir:/reports" \
-            -w /workspace \
-            ghcr.io/kicad/kicad:10.0.5 \
-            kicad-cli "$TOOL" "$CHECK" \
-              --format json \
-              --severity-error \
-              --exit-code-violations \
-              --output "/reports/${REPORT_NAME}.error.json" \
-              "/workspace/$INPUT"
-          error_status=$?
-
-          visualization_status=0
-          if [[ "$TOOL" == "pcb" ]]; then
-            docker run --rm \
-              -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -e KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" \
-              -v "$report_dir:/reports" \
-              -w /workspace \
-              ghcr.io/kicad/kicad:10.0.5 \
-              kicad-cli pcb export svg \
-                --page-size-mode 1 \
-                --exclude-drawing-sheet \
-                --mode-single \
-                --layers "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,Edge.Cuts" \
-                --output "/reports/${REPORT_NAME}.base.svg" \
-                "/workspace/$INPUT"
-            svg_status=$?
-
-            if [[ "$svg_status" -eq 0 && -s "$report_dir/${REPORT_NAME}.base.svg" ]]; then
-              python3 "$GITHUB_WORKSPACE/.github/scripts/render-kicad-violations.py" \
-                --kind pcb \
-                --svg "$report_dir/${REPORT_NAME}.base.svg" \
-                --report "$report_dir/${REPORT_NAME}.error.json" \
-                --text-report "$report_dir/${REPORT_NAME}.all.rpt" \
-                --output "$report_dir/${REPORT_NAME}.violations.svg" \
-                --summary "$report_dir/${REPORT_NAME}.summary.md" \
-                --source "$GITHUB_WORKSPACE/$INPUT" \
-                --title "$REPORT_NAME"
-              visualization_status=$?
-            else
-              visualization_status="$svg_status"
-            fi
-          else
-            schematic_dir="$report_dir/${REPORT_NAME}-schematic"
-            mkdir -p "$schematic_dir"
-            chmod 777 "$schematic_dir"
-            docker run --rm \
-              -e HOME=/tmp/kicad-home \
-            -e KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
-            -e KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" \
-              -v "$report_dir:/reports" \
-              -w /workspace \
-              ghcr.io/kicad/kicad:10.0.5 \
-              kicad-cli sch export svg \
-                --exclude-drawing-sheet \
-                --output "/reports/${REPORT_NAME}-schematic" \
-                "/workspace/$INPUT"
-            svg_status=$?
-            schematic_svg="$(find "$schematic_dir" -type f -name '*.svg' -print -quit)"
-
-            if [[ "$svg_status" -eq 0 && -n "$schematic_svg" && -s "$report_dir/${REPORT_NAME}.error.json" ]]; then
-              cp "$schematic_svg" "$report_dir/${REPORT_NAME}.base.svg"
-              python3 "$GITHUB_WORKSPACE/.github/scripts/render-kicad-violations.py" \
-                --kind sch \
-                --svg "$report_dir/${REPORT_NAME}.base.svg" \
-                --report "$report_dir/${REPORT_NAME}.error.json" \
-                --text-report "$report_dir/${REPORT_NAME}.all.rpt" \
-                --output "$report_dir/${REPORT_NAME}.violations.svg" \
-                --summary "$report_dir/${REPORT_NAME}.summary.md" \
-                --title "$REPORT_NAME"
-              visualization_status=$?
-            else
-              visualization_status="$svg_status"
-            fi
-          fi
-
-          if [[ ! -f "$report_dir/${REPORT_NAME}.summary.md" ]]; then
-            printf '%s\n\n%s\n' \
-              "## KiCad visualization: ${REPORT_NAME}" \
-              "The annotated SVG could not be generated (status ${visualization_status})." \
-              > "$report_dir/${REPORT_NAME}.summary.md"
-          fi
-
-          printf 'full_status=%s\nerror_status=%s\n' "$full_status" "$error_status" \
-            > "$report_dir/${REPORT_NAME}.status"
-
-          failure=0
-          if [[ "$full_status" -ne 0 && "$full_status" -ne 5 ]]; then
-            failure="$full_status"
-          fi
-          if [[ "$error_status" -ne 0 ]]; then
-            failure="$error_status"
-          fi
-          if [[ "$visualization_status" -ne 0 && "$failure" -eq 0 ]]; then
-            failure="$visualization_status"
-          fi
-          exit "$failure"
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/run-kicad-check.sh"
       - name: Upload KiCad reports
         if: always()
         id: upload
@@ -1051,241 +769,12 @@ jobs:
             printf '\n[Download the KiCad reports and annotated image](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  kicad-pr-comment:
-    name: Comment KiCad violations on PR
-    needs:
-      - kicad-button
-      - kicad-main-board
-      - kicad-hub-board
-    if: >-
-      ${{
-        always() &&
-        github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        (needs.kicad-button.result == 'failure' || needs.kicad-main-board.result == 'failure' || needs.kicad-hub-board.result == 'failure')
-      }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Download KiCad reports
-        if: always()
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          pattern: '*-reports'
-          path: ${{ runner.temp }}/kicad-reports
-          merge-multiple: true
-
-      - name: Create or update KiCad PR comment
-        if: always()
-        uses: actions/github-script@v9
-        env:
-          REPORT_DIR: ${{ runner.temp }}/kicad-reports
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-
-            const marker = '<!-- homecockpit-kicad-ci -->';
-            const reportDir = process.env.REPORT_DIR;
-
-            function findSummaryFiles(directory) {
-              if (!fs.existsSync(directory)) {
-                return [];
-              }
-
-              const files = [];
-              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const entryPath = path.join(directory, entry.name);
-                if (entry.isDirectory()) {
-                  files.push(...findSummaryFiles(entryPath));
-                } else if (entry.isFile() && entry.name.endsWith('.summary.md')) {
-                  files.push(entryPath);
-                }
-              }
-              return files.sort();
-            }
-
-            function findImageFiles(directory) {
-              if (!fs.existsSync(directory)) {
-                return [];
-              }
-
-              const files = [];
-              for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-                const entryPath = path.join(directory, entry.name);
-                if (entry.isDirectory()) {
-                  files.push(...findImageFiles(entryPath));
-                } else if (entry.isFile() && entry.name.endsWith('.violations.svg')) {
-                  files.push(entryPath);
-                }
-              }
-              return files.sort();
-            }
-
-            const summaries = findSummaryFiles(reportDir)
-              .map((file) => fs.readFileSync(file, 'utf8').trim())
-              .filter(Boolean);
-            let details = summaries.join('\n\n---\n\n');
-            if (!details) {
-              details = 'KiCad の詳細レポートを取得できませんでした。Actions の実行ログを確認してください。';
-            }
-
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const artifacts = await github.paginate(
-              github.rest.actions.listWorkflowRunArtifacts,
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                run_id: context.runId,
-                per_page: 100,
-              },
-            );
-            const reportArtifacts = artifacts
-              .filter((artifact) => artifact.name.endsWith('-reports'))
-              .sort((a, b) => a.name.localeCompare(b.name));
-            const artifactLinks = reportArtifacts.length
-              ? reportArtifacts
-                  .map((artifact) => `- [${artifact.name}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/artifacts/${artifact.id})`)
-                  .join('\n')
-              : '- KiCad artifact は利用できません。';
-
-            const issueNumber = context.payload.pull_request.number;
-            const imageFiles = findImageFiles(reportDir);
-            const imageLinks = [];
-            if (imageFiles.length > 0) {
-              const imageBranch = `ci-artifacts/pr-${issueNumber}`;
-              let branchHead;
-              try {
-                const ref = await github.rest.git.getRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `heads/${imageBranch}`,
-                });
-                branchHead = ref.data.object.sha;
-              } catch (error) {
-                if (error.status !== 404) {
-                  throw error;
-                }
-              }
-
-              const tree = [];
-              for (const imageFile of imageFiles) {
-                const imageName = path.basename(imageFile);
-                const blob = await github.rest.git.createBlob({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  content: fs.readFileSync(imageFile).toString('base64'),
-                  encoding: 'base64',
-                });
-                tree.push({
-                  path: imageName,
-                  mode: '100644',
-                  type: 'blob',
-                  sha: blob.data.sha,
-                });
-              }
-
-              const treeResponse = await github.rest.git.createTree({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                tree,
-              });
-              const commitResponse = await github.rest.git.createCommit({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                message: `ci: update KiCad images for PR #${issueNumber}`,
-                tree: treeResponse.data.sha,
-                parents: [branchHead || context.payload.pull_request.base.sha],
-              });
-
-              if (branchHead) {
-                await github.rest.git.updateRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `heads/${imageBranch}`,
-                  sha: commitResponse.data.sha,
-                  force: true,
-                });
-              } else {
-                await github.rest.git.createRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `refs/heads/${imageBranch}`,
-                  sha: commitResponse.data.sha,
-                });
-              }
-
-              const imageBaseUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/raw/${commitResponse.data.sha}`;
-              for (const imageFile of imageFiles) {
-                const imageName = path.basename(imageFile);
-                const label = imageName.replace(/\.violations\.svg$/, '');
-                imageLinks.push(`![${label}](${imageBaseUrl}/${encodeURIComponent(imageName)})`);
-              }
-              core.info(`Published ${imageLinks.length} KiCad images to ${imageBranch}`);
-            }
-
-            const maxDetailsLength = 48000;
-            if (details.length > maxDetailsLength) {
-              details = `${details.slice(0, maxDetailsLength)}\n\n…詳細は artifact のレポートを確認してください。`;
-            }
-
-            const body = [
-              marker,
-              '## ❌ KiCad ERC/DRC check failed',
-              '',
-              'error-level の ERC/DRC 違反を検出しました。番号付きマーカー付きの基板・回路図 SVG と詳細レポートを artifact に保存しています。',
-              '',
-              `- [Actions の実行結果を開く](${runUrl})`,
-              imageLinks.length > 0 ? '### Annotated images' : '',
-              ...imageLinks,
-              '',
-              '- Reports / annotated images:',
-              artifactLinks,
-              '',
-              details,
-              '',
-              `_このコメントは CI run #${context.runNumber} が自動更新しています。_`,
-            ].join('\n');
-
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issueNumber,
-              per_page: 100,
-            });
-            const existing = comments.find(
-              (comment) => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker),
-            );
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
-              core.info(`Updated KiCad PR comment ${existing.id}`);
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issueNumber,
-                body,
-              });
-              core.info('Created KiCad PR comment');
-            }
-
   ci-status:
     name: CI status
     if: always()
     needs:
       - changes
+      - scripts-test
       - imcp-test
       - imcp-fmt
       - imcp-clippy

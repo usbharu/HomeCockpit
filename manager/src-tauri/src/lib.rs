@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
-    path::PathBuf,
+    net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -14,32 +14,50 @@ use std::{
 };
 
 use chrono::Utc;
+
 use dcs_bios::{
     import::ImportCommand,
     mem::{MemoryMap, VecMemoryMap},
+    DcsBiosMemoryUpdate, DcsBiosStreamDecoder, DcsBiosStreamEvent,
 };
+
 use hcp::{
     decode_set_packet, encode_data_packet, encode_set_packet, AppPacketKind, ByteEncoding,
     ControlEvent, ControlValue, DeviceKind, DisplayData, DisplayPayload, DisplayTarget,
     CONTROL_ID_REQUEST_DEVICE_HELLO,
 };
+
 use imcp::frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE};
 use imcp_compat::{CompatFrameParser, ImcpWireFormat};
+
 use serde::{Deserialize, Serialize};
+
 use serde_json::{json, Value};
+
 use socket2::{Domain, Protocol, Socket, Type};
+
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod adapter_catalog;
+
+mod mapping;
+
+mod dcsbios;
+mod device_runtime;
 mod falcon_bms;
 mod imcp_compat;
-mod mapping;
 pub mod mcp;
+mod persistence;
+
+use dcsbios::*;
+use device_runtime::*;
+use persistence::*;
 
 use adapter_catalog::{
     infer_role_bindings, normalize_aircraft_name, order_profile_controls_for_role_slots,
     AdapterCatalog, AdapterProfile, AdapterProfileConfig,
 };
+
 use mapping::{
     control_event_kinds, default_role_definitions, resolve_adapter_actions,
     resolve_logical_input_events, resolve_output_devices, sanitize_adapter_mappings,
@@ -49,19 +67,18 @@ use mapping::{
     STATE_SCHEMA_VERSION,
 };
 
-const DEFAULT_EXPORT_HOST: &str = "239.255.50.10";
-const DEFAULT_EXPORT_PORT: u16 = 5010;
-const DEFAULT_COMMAND_HOST: &str = "127.0.0.1";
-const DEFAULT_COMMAND_PORT: u16 = 7778;
-const DEFAULT_FALCON_BMS_CALLBACK_HOST: &str = "127.0.0.1";
-const DEFAULT_FALCON_BMS_CALLBACK_PORT: u16 = 9027;
-const FALCON_BMS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_LOG_ENTRIES: usize = 250;
+
 const MAX_PROTOCOL_TRACE_ENTRIES: usize = 128;
+
 const MAX_DCS_PACKET_PREVIEW_BYTES: usize = 256;
-const DEFAULT_DEVICE_ENDPOINT_BAUD_RATE: u32 = 115200;
-const DCS_BIOS_AIRCRAFT_NAME_ADDRESS: u16 = 0;
-const DCS_BIOS_AIRCRAFT_NAME_LENGTH: usize = 24;
+
+const DEFAULT_FALCON_BMS_CALLBACK_HOST: &str = "127.0.0.1";
+
+const DEFAULT_FALCON_BMS_CALLBACK_PORT: u16 = 9027;
+
+const FALCON_BMS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 const IMCP_MASTER_ADDRESS: u8 = 0x01;
 
 static NEXT_IMCP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
@@ -73,15 +90,12 @@ fn next_imcp_sequence() -> u32 {
 fn new_frame(to: Address, from: u8, payload: FramePayload) -> Frame {
     Frame::with_seq(to, from, next_imcp_sequence(), payload)
 }
-const IMCP_ROOT_PROBE_TIMEOUT: Duration = Duration::from_millis(900);
-const IMCP_CHILD_ENUMERATION_TIMEOUT: Duration = Duration::from_millis(600);
-const IMCP_READ_TIMEOUT: Duration = Duration::from_millis(50);
-const IMCP_DEVICE_HELLO_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const IMCP_DEVICE_HELLO_MAX_ATTEMPTS: usize = 4;
-const IMCP_ENDPOINT_RECONNECT_DELAY: Duration = Duration::from_millis(500);
-const IMCP_FIRST_DEVICE_ADDRESS: u8 = 0x02;
-const IMCP_LAST_DEVICE_ADDRESS: u8 = 0xFE;
-const SETTINGS_FILE_NAME: &str = "manager-state.json";
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,61 +245,14 @@ impl Default for McpStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum CommandTransport {
-    Udp,
-    Tcp,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct DcsBiosConnectionConfig {
-    export_host: String,
-    export_port: u16,
-    command_host: String,
-    command_port: u16,
-    command_transport: CommandTransport,
-}
-
-impl Default for DcsBiosConnectionConfig {
-    fn default() -> Self {
-        Self {
-            export_host: DEFAULT_EXPORT_HOST.to_string(),
-            export_port: DEFAULT_EXPORT_PORT,
-            command_host: DEFAULT_COMMAND_HOST.to_string(),
-            command_port: DEFAULT_COMMAND_PORT,
-            command_transport: CommandTransport::Udp,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DcsBiosStatus {
-    connection_state: String,
-    last_seen_at: Option<String>,
-    last_packet_at: Option<String>,
-    packets_per_second: u32,
-    total_packets: u64,
-    aircraft_name: Option<String>,
-    error: Option<String>,
-    diagnostics: Vec<String>,
-}
-
-impl Default for DcsBiosStatus {
-    fn default() -> Self {
-        Self {
-            connection_state: "stopped".to_string(),
-            last_seen_at: None,
-            last_packet_at: None,
-            packets_per_second: 0,
-            total_packets: 0,
-            aircraft_name: None,
-            error: None,
-            diagnostics: vec!["DCS-BIOS listener is stopped.".to_string()],
-        }
-    }
+struct ManagerLogEntry {
+    id: u64,
+    at: String,
+    level: String,
+    source: String,
+    message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,104 +359,6 @@ impl FalconBmsStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ManagerLogEntry {
-    id: u64,
-    at: String,
-    level: String,
-    source: String,
-    message: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum DeviceEndpointTransport {
-    Serial,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum EndpointRoleHint {
-    Auto,
-    DirectDevice,
-    ImcpHub,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct DeviceEndpointConfig {
-    id: String,
-    name: String,
-    transport: DeviceEndpointTransport,
-    address: String,
-    enabled: bool,
-    baud_rate: u32,
-    role_hint: EndpointRoleHint,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct SerialPortCandidate {
-    port_name: String,
-    device_name: String,
-    device_kind: String,
-    device_kind_id: String,
-    firmware_version: String,
-    manufacturer: Option<String>,
-    product: Option<String>,
-    vid: Option<u16>,
-    pid: Option<u16>,
-    serial_number: Option<String>,
-}
-
-impl Default for DeviceEndpointConfig {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            transport: DeviceEndpointTransport::Serial,
-            address: String::new(),
-            enabled: true,
-            baud_rate: DEFAULT_DEVICE_ENDPOINT_BAUD_RATE,
-            role_hint: EndpointRoleHint::Auto,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct ManagedDeviceSummary {
-    id: String,
-    connection_kind: String,
-    gateway_id: Option<String>,
-    gateway_display_name: Option<String>,
-    endpoint_id: String,
-    endpoint_name: String,
-    endpoint_transport: String,
-    endpoint_address: String,
-    display_name: String,
-    firmware_version: Option<String>,
-    state: String,
-    protocol: String,
-    assigned_address: Option<u8>,
-    device_kind: Option<String>,
-    device_kind_id: Option<String>,
-    protocol_version: Option<u8>,
-    device_id: Option<String>,
-    displays: Option<u8>,
-    controls: Option<u16>,
-    features: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DcsBiosFrameEvent {
-    received_at: String,
-    size: usize,
-    preview: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AppSnapshot {
     mcp_config: McpConfig,
     mcp_status: McpStatus,
@@ -505,14 +374,6 @@ struct AppSnapshot {
     adapter_mappings: Vec<AdapterMappingConfig>,
     role_definitions: Vec<RoleDefinition>,
     learn_session: LearnSessionStatus,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DcsBiosCommandRequest {
-    raw_command: Option<String>,
-    control_id: Option<String>,
-    argument: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -563,42 +424,6 @@ struct ActiveLearnSession {
     status: LearnSessionStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct PersistedManagerState {
-    #[serde(default = "default_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    dcsbios_config: DcsBiosConnectionConfig,
-    #[serde(default)]
-    falcon_bms_config: FalconBmsConnectionConfig,
-    #[serde(default)]
-    mcp_config: McpConfig,
-    #[serde(default)]
-    device_endpoints: Vec<DeviceEndpointConfig>,
-    #[serde(default)]
-    device_role_assignments: Vec<DeviceRoleAssignment>,
-    #[serde(default)]
-    adapter_mappings: Vec<AdapterMappingConfig>,
-    #[serde(default)]
-    adapter_profiles: Vec<AdapterProfileConfig>,
-}
-
-impl Default for PersistedManagerState {
-    fn default() -> Self {
-        Self {
-            schema_version: STATE_SCHEMA_VERSION,
-            dcsbios_config: DcsBiosConnectionConfig::default(),
-            falcon_bms_config: FalconBmsConnectionConfig::default(),
-            mcp_config: McpConfig::default(),
-            device_endpoints: Vec::new(),
-            device_role_assignments: Vec::new(),
-            adapter_mappings: Vec::new(),
-            adapter_profiles: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AdapterProfileImportRequest {
@@ -607,51 +432,6 @@ struct AdapterProfileImportRequest {
     label: String,
     aircraft_names: Vec<String>,
     source: String,
-}
-
-fn default_schema_version() -> u32 {
-    STATE_SCHEMA_VERSION
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyDeviceRoleAssignment {
-    device_id: String,
-    role: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyDcsBiosMappedAction {
-    identifier: String,
-    argument: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyRoleControlMapping {
-    control_id: u16,
-    input_event: String,
-    action: LegacyDcsBiosMappedAction,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyRoleMappingConfig {
-    role: String,
-    #[serde(default)]
-    mappings: Vec<LegacyRoleControlMapping>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyPersistedManagerState {
-    #[serde(default)]
-    device_endpoints: Vec<DeviceEndpointConfig>,
-    #[serde(default)]
-    device_role_assignments: Vec<LegacyDeviceRoleAssignment>,
-    #[serde(default)]
-    role_mappings: Vec<LegacyRoleMappingConfig>,
 }
 
 struct ListenerHandle {
@@ -685,140 +465,6 @@ struct EndpointCommand {
     cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DcsBiosMemoryUpdate {
-    address: u16,
-    data: Vec<u8>,
-}
-
-const DCS_BIOS_ADDRESS_SPACE_BYTES: usize = 1 << 16;
-const DCS_BIOS_RECEIVED_WORDS: usize = DCS_BIOS_ADDRESS_SPACE_BYTES / 64;
-
-struct DcsBiosMemoryStore {
-    map: VecMemoryMap,
-    received: Box<[u64; DCS_BIOS_RECEIVED_WORDS]>,
-}
-
-impl Default for DcsBiosMemoryStore {
-    fn default() -> Self {
-        Self {
-            map: VecMemoryMap::default(),
-            received: Box::new([0; DCS_BIOS_RECEIVED_WORDS]),
-        }
-    }
-}
-
-impl DcsBiosMemoryStore {
-    fn write_update(&mut self, update: &DcsBiosMemoryUpdate) -> Result<(), String> {
-        let range = self
-            .map
-            .write(update.address, &update.data)
-            .map_err(|error| format!("Failed to update DCS-BIOS memory map: {error:?}"))?;
-        self.mark_received(range);
-        Ok(())
-    }
-
-    fn mark_received(&mut self, range: std::ops::RangeInclusive<u16>) {
-        for address in range {
-            let index = address as usize;
-            let word = index / 64;
-            let bit = index % 64;
-            self.received[word] |= 1u64 << bit;
-        }
-    }
-
-    fn range_fully_received(&self, range: std::ops::RangeInclusive<u16>) -> bool {
-        for address in range {
-            let index = address as usize;
-            let word = index / 64;
-            let bit = index % 64;
-            if self.received[word] & (1u64 << bit) == 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn read_received(&self, range: std::ops::RangeInclusive<u16>) -> Option<&[u8]> {
-        if !self.range_fully_received(range.clone()) {
-            return None;
-        }
-        self.map.read(range)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DcsBiosStreamEvent {
-    FrameBoundary,
-    MemoryUpdate(DcsBiosMemoryUpdate),
-}
-
-#[derive(Debug, Default)]
-struct DcsBiosStreamDecoder {
-    buffer: Vec<u8>,
-    in_frame: bool,
-}
-
-impl DcsBiosStreamDecoder {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<DcsBiosStreamEvent> {
-        self.buffer.extend_from_slice(bytes);
-        let mut events = Vec::new();
-
-        loop {
-            if !self.in_frame {
-                let Some(sync_index) = self
-                    .buffer
-                    .windows(4)
-                    .position(|window| window == [0x55; 4])
-                else {
-                    let keep = self.buffer.len().min(3);
-                    if self.buffer.len() > keep {
-                        let drain_until = self.buffer.len() - keep;
-                        self.buffer.drain(..drain_until);
-                    }
-                    break;
-                };
-                self.buffer.drain(..sync_index + 4);
-                self.in_frame = true;
-            }
-
-            if self.buffer.len() < 4 {
-                break;
-            }
-
-            if self.buffer[..4] == [0x55; 4] {
-                self.buffer.drain(..4);
-                events.push(DcsBiosStreamEvent::FrameBoundary);
-                continue;
-            }
-
-            let address = u16::from_le_bytes([self.buffer[0], self.buffer[1]]);
-            let length = u16::from_le_bytes([self.buffer[2], self.buffer[3]]) as usize;
-            let total = 4 + length;
-            if self.buffer.len() < total {
-                if let Some(sync_index) = self
-                    .buffer
-                    .windows(4)
-                    .position(|window| window == [0x55; 4])
-                {
-                    self.buffer.drain(..sync_index);
-                    self.in_frame = false;
-                    continue;
-                }
-                break;
-            }
-
-            events.push(DcsBiosStreamEvent::MemoryUpdate(DcsBiosMemoryUpdate {
-                address,
-                data: self.buffer[4..total].to_vec(),
-            }));
-            self.buffer.drain(..total);
-        }
-
-        events
-    }
-}
-
 #[derive(Debug, Clone)]
 struct AdapterRuntimeConfig {
     dcsbios: DcsBiosConnectionConfig,
@@ -832,20 +478,6 @@ trait InputAdapter: Send + Sync {
         action: &AdapterActionConfig,
         event: &LogicalInputEvent,
     ) -> Result<(), String>;
-}
-
-struct DcsBiosAdapter;
-
-impl InputAdapter for DcsBiosAdapter {
-    fn dispatch_input(
-        &self,
-        config: &AdapterRuntimeConfig,
-        action: &AdapterActionConfig,
-        event: &LogicalInputEvent,
-    ) -> Result<(), String> {
-        let payload = encode_dcsbios_action_payload(action, event)?;
-        send_command_to_dcsbios(&config.dcsbios, &payload)
-    }
 }
 
 struct FalconBmsAdapter;
@@ -921,6 +553,9 @@ fn send_falcon_bms_callback(
     validate_falcon_bms_callback_name(callback)?;
     let socket = UdpSocket::bind("0.0.0.0:0")
         .map_err(|error| format!("Falcon BMS callback socket bind failed: {error}"))?;
+    socket
+        .set_write_timeout(Some(COMMAND_TRANSPORT_TIMEOUT))
+        .map_err(|error| format!("Falcon BMS callback write timeout failed: {error}"))?;
     let target = format!("{}:{}", config.callback_host.trim(), config.callback_port);
     let payload = format!("{callback}\n");
     socket
@@ -929,43 +564,47 @@ fn send_falcon_bms_callback(
     Ok(())
 }
 
-fn encode_dcsbios_action_payload(
-    action: &AdapterActionConfig,
-    event: &LogicalInputEvent,
-) -> Result<String, String> {
-    let identifier = action
-        .parameters
-        .get("identifier")
-        .ok_or_else(|| "DCS-BIOS action is missing identifier parameter.".to_string())?;
-    match action.action_id.as_str() {
-        "control-command" => {
-            let argument = resolve_dcsbios_argument(action, event)?;
-            encode_import_command(identifier, &argument)
-        }
-        "control-pulse" => {
-            if event.event_kind != EventKind::ButtonPushed {
-                return Err("DCS-BIOS control pulse requires a Button Pushed event.".to_string());
+fn build_falcon_bms_diagnostics(
+    config: &FalconBmsConnectionConfig,
+    status: &FalconBmsStatus,
+) -> Vec<String> {
+    match status.connection_state.as_str() {
+        "stopped" => vec!["Falcon BMS shared memory listener is stopped.".to_string()],
+        "connecting" => vec![
+            "Waiting for Falcon BMS shared memory (FalconSharedMemoryArea).".to_string(),
+            "Start Falcon BMS 4.38 on this Windows PC; shared memory is read-only and local to this machine."
+                .to_string(),
+        ],
+        "receiving" => {
+            let flight_data_version = status
+                .flight_data_version
+                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
+            let flight_data2_version = status
+                .flight_data2_version
+                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
+            let mut diagnostics = vec![format!(
+                "Receiving Falcon BMS shared memory (FlightData v{flight_data_version}, FlightData2 v{flight_data2_version})."
+            )];
+            diagnostics.push(format!(
+                "Buttons invoke BMS callbacks via UDP {}:{} (falcon-bms-callbacker).",
+                config.callback_host.trim(),
+                config.callback_port
+            ));
+            if let Some(name) = &status.aircraft_name {
+                diagnostics.push(format!("Current aircraft: {name}."));
+            } else {
+                diagnostics.push(
+                    "Aircraft name is not available yet (FalconSharedMemoryAreaString / AcName)."
+                        .to_string(),
+                );
             }
-            let press_argument = action
-                .parameters
-                .get("argument")
-                .map(String::as_str)
-                .unwrap_or("1");
-            let release_argument = action
-                .parameters
-                .get("releaseArgument")
-                .map(String::as_str)
-                .unwrap_or("0");
-            Ok(format!(
-                "{}{}",
-                encode_import_command(identifier, press_argument)?,
-                encode_import_command(identifier, release_argument)?
-            ))
+            diagnostics
         }
-        _ => Err(format!(
-            "Unsupported DCS-BIOS action '{}'.",
-            action.action_id
-        )),
+        "error" => vec![status
+            .error
+            .clone()
+            .unwrap_or_else(|| "Unknown Falcon BMS error.".to_string())],
+        _ => Vec::new(),
     }
 }
 
@@ -986,359 +625,17 @@ impl AdapterRegistry {
     }
 }
 
-#[derive(Debug, Clone)]
-struct KnownRuntimeDevice {
-    device_id: String,
-    control_count: u16,
-    gateway_id: Option<String>,
-    gateway_display_name: Option<String>,
-    is_root: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingChildDiscovery {
-    join_id: u32,
-    assigned_address: u8,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingHubDiscovery {
-    gateway_id: String,
-    gateway_display_name: String,
-    children: Vec<PendingChildDiscovery>,
-    accepts_joins_until: Instant,
-    retains_correlation_until: Instant,
-}
-
-impl PendingHubDiscovery {
-    fn with_expiry(gateway_id: String, gateway_display_name: String, expires_at: Instant) -> Self {
-        Self {
-            gateway_id,
-            gateway_display_name,
-            children: Vec::new(),
-            accepts_joins_until: expires_at,
-            retains_correlation_until: expires_at + IMCP_CHILD_ENUMERATION_TIMEOUT,
-        }
-    }
-
-    fn accepts_joins(&self, now: Instant) -> bool {
-        now < self.accepts_joins_until
-    }
-
-    fn retains_correlation(&self, now: Instant) -> bool {
-        now < self.retains_correlation_until
-    }
-
-    fn record_child(&mut self, join_id: u32, assigned_address: u8, now: Instant) {
-        if let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.join_id == join_id)
-        {
-            child.assigned_address = assigned_address;
-        } else {
-            self.children.push(PendingChildDiscovery {
-                join_id,
-                assigned_address,
-            });
-        }
-
-        self.accepts_joins_until = now + IMCP_CHILD_ENUMERATION_TIMEOUT;
-        self.retains_correlation_until = self.accepts_joins_until + IMCP_CHILD_ENUMERATION_TIMEOUT;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct QueuedHubDiscovery {
-    hub_address: u8,
-    gateway_id: String,
-    gateway_display_name: String,
-}
-
-impl QueuedHubDiscovery {
-    fn new(hub_address: u8, gateway_id: String, gateway_display_name: String) -> Self {
-        Self {
-            hub_address,
-            gateway_id,
-            gateway_display_name,
-        }
-    }
-}
-
-fn expire_pending_hub_discoveries(
-    pending: &mut HashMap<u8, PendingHubDiscovery>,
-    now: Instant,
-) -> bool {
-    let previous_len = pending.len();
-    pending.retain(|_, context| context.retains_correlation(now));
-    pending.len() != previous_len
-}
-
-fn pending_hub_address_for_join(
-    pending: &HashMap<u8, PendingHubDiscovery>,
-    source_address: u8,
-    now: Instant,
-) -> Option<u8> {
-    if source_address != 0x00 {
-        return None;
-    }
-
-    let mut active = pending
-        .iter()
-        .filter(|(_, context)| context.accepts_joins(now));
-    let (&hub_address, _) = active.next()?;
-    if active.next().is_some() {
-        return None;
-    }
-
-    Some(hub_address)
-}
-
-fn record_pending_child_join(
-    pending: &mut HashMap<u8, PendingHubDiscovery>,
-    source_address: u8,
-    join_id: u32,
-    assigned_address: u8,
-    now: Instant,
-) -> Option<u8> {
-    let hub_address = pending_hub_address_for_join(pending, source_address, now)?;
-    let context = pending.get_mut(&hub_address)?;
-    context.record_child(join_id, assigned_address, now);
-    Some(hub_address)
-}
-
-fn pending_gateway_for_child_address(
-    pending: &HashMap<u8, PendingHubDiscovery>,
-    source_address: u8,
-    now: Instant,
-) -> Option<(String, String)> {
-    pending.values().find_map(|context| {
-        if !context.retains_correlation(now) {
-            return None;
-        }
-
-        context
-            .children
-            .iter()
-            .any(|child| child.assigned_address == source_address)
-            .then(|| {
-                (
-                    context.gateway_id.clone(),
-                    context.gateway_display_name.clone(),
-                )
-            })
-    })
-}
-
-fn gateway_for_device_hello(
-    pending: &HashMap<u8, PendingHubDiscovery>,
-    previous_gateway: Option<&(String, String)>,
-    source_address: u8,
-    now: Instant,
-) -> Option<(String, String)> {
-    let pending_gateway = pending_gateway_for_child_address(pending, source_address, now)?;
-    (previous_gateway == Some(&pending_gateway)).then_some(pending_gateway)
-}
-
-fn hub_requires_child_discovery(
-    observed_hub_addresses: &mut HashMap<String, u8>,
-    device_id: &str,
-    source_address: u8,
-) -> bool {
-    observed_hub_addresses.retain(|existing_id, existing_address| {
-        *existing_address != source_address || existing_id == device_id
-    });
-    observed_hub_addresses.insert(device_id.to_string(), source_address) != Some(source_address)
-}
-
-fn hub_discovery_can_advance(pending: &mut HashMap<u8, PendingHubDiscovery>, now: Instant) -> bool {
-    expire_pending_hub_discoveries(pending, now);
-    pending.is_empty()
-}
-
-fn queue_hub_discovery(
-    observed_hub_addresses: &mut HashMap<String, u8>,
-    pending: &mut HashMap<u8, PendingHubDiscovery>,
-    queued: &mut VecDeque<QueuedHubDiscovery>,
-    request: QueuedHubDiscovery,
-) -> bool {
-    if !hub_requires_child_discovery(
-        observed_hub_addresses,
-        &request.gateway_id,
-        request.hub_address,
-    ) {
-        return false;
-    }
-
-    pending.retain(|address, context| {
-        *address != request.hub_address && context.gateway_id != request.gateway_id
-    });
-    queued.retain(|queued_request| {
-        queued_request.hub_address != request.hub_address
-            && queued_request.gateway_id != request.gateway_id
-    });
-    queued.push_back(request);
-    true
-}
-
-fn advance_hub_discovery(
-    port: &mut dyn serialport::SerialPort,
-    pending: &mut HashMap<u8, PendingHubDiscovery>,
-    queued: &mut VecDeque<QueuedHubDiscovery>,
-    now: Instant,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    if !hub_discovery_can_advance(pending, now) {
-        return Ok(());
-    }
-
-    let Some(request) = queued.pop_front() else {
-        return Ok(());
-    };
-    request_child_device_hello(port, request.hub_address, format)?;
-    pending.insert(
-        request.hub_address,
-        PendingHubDiscovery::with_expiry(
-            request.gateway_id,
-            request.gateway_display_name,
-            now + IMCP_CHILD_ENUMERATION_TIMEOUT,
-        ),
-    );
-    Ok(())
-}
-struct EndpointListenerChannels {
-    dispatch_sender: SyncSender<PhysicalControlEvent>,
-    display_sender: SyncSender<DisplayCommand>,
-    display_receiver: Receiver<DisplayCommand>,
-    command_receiver: Receiver<EndpointCommand>,
-}
-
-fn known_runtime_devices_for_endpoint(
-    devices: &[ManagedDeviceSummary],
-    endpoint: &DeviceEndpointConfig,
-) -> HashMap<u8, KnownRuntimeDevice> {
-    devices
-        .iter()
-        .filter(|device| {
-            device.endpoint_id == endpoint.id && device.endpoint_address == endpoint.address
-        })
-        .filter_map(|device| {
-            Some((
-                device.assigned_address?,
-                KnownRuntimeDevice {
-                    device_id: device.device_id.clone()?,
-                    control_count: device.controls?,
-                    gateway_id: device.gateway_id.clone(),
-                    gateway_display_name: device.gateway_display_name.clone(),
-                    is_root: device.connection_kind != "hub-child",
-                },
-            ))
-        })
-        .collect()
-}
-
-#[derive(Debug)]
-struct RuntimeAddressAllocator {
-    used_addresses: HashSet<u8>,
-    join_addresses: HashMap<u32, u8>,
-}
-
-impl RuntimeAddressAllocator {
-    fn from_known_devices(known_devices: &HashMap<u8, KnownRuntimeDevice>) -> Self {
-        Self {
-            used_addresses: known_devices.keys().copied().collect(),
-            join_addresses: HashMap::new(),
-        }
-    }
-
-    fn allocate_for_join(&mut self, join_id: u32) -> Result<u8, String> {
-        if let Some(&address) = self.join_addresses.get(&join_id) {
-            return Ok(address);
-        }
-
-        let address = (IMCP_FIRST_DEVICE_ADDRESS..=IMCP_LAST_DEVICE_ADDRESS)
-            .find(|address| !self.used_addresses.contains(address))
-            .ok_or_else(|| "IMCP device address pool exhausted.".to_string())?;
-        self.used_addresses.insert(address);
-        self.join_addresses.insert(join_id, address);
-        Ok(address)
-    }
-
-    fn observe_device_hello(&mut self, address: u8) {
-        self.used_addresses.insert(address);
-        self.join_addresses
-            .retain(|_, assigned_address| *assigned_address != address);
-    }
-
-    fn release_address(&mut self, address: u8) {
-        if !self
-            .join_addresses
-            .values()
-            .any(|assigned_address| *assigned_address == address)
-        {
-            self.used_addresses.remove(&address);
-        }
-    }
-}
-
-fn reconcile_known_runtime_device(
-    known_devices: &mut HashMap<u8, KnownRuntimeDevice>,
-    allocator: &mut RuntimeAddressAllocator,
-    source_address: u8,
-    probed: &ProbedImcpDevice,
-    gateway: Option<&(String, String)>,
-    is_root: bool,
-) {
-    let stale_addresses = known_devices
-        .iter()
-        .filter_map(|(&address, device)| {
-            (address != source_address && device.device_id == probed.device_id).then_some(address)
-        })
-        .collect::<Vec<_>>();
-
-    for address in stale_addresses {
-        known_devices.remove(&address);
-        allocator.release_address(address);
-    }
-
-    allocator.observe_device_hello(source_address);
-    known_devices.insert(
-        source_address,
-        KnownRuntimeDevice {
-            device_id: probed.device_id.clone(),
-            control_count: probed.controls,
-            gateway_id: gateway.map(|(id, _)| id.clone()),
-            gateway_display_name: gateway.map(|(_, display_name)| display_name.clone()),
-            is_root,
-        },
-    );
-}
-
-fn known_gateway_for_device(
-    known_devices: &HashMap<u8, KnownRuntimeDevice>,
-    device_id: &str,
-) -> Option<(String, String)> {
-    known_devices.values().find_map(|device| {
-        if device.device_id != device_id {
-            return None;
-        }
-
-        Some((
-            device.gateway_id.clone()?,
-            device.gateway_display_name.clone()?,
-        ))
-    })
-}
-
 pub struct RuntimeState {
     mcp_config: Mutex<McpConfig>,
     mcp_status: Mutex<McpStatus>,
     mcp_server: Mutex<Option<mcp::McpServerHandle>>,
+    mcp_lifecycle_lock: Mutex<()>,
     config: Mutex<DcsBiosConnectionConfig>,
     status: Mutex<DcsBiosStatus>,
     falcon_bms_config: Mutex<FalconBmsConnectionConfig>,
     falcon_bms_status: Mutex<FalconBmsStatus>,
     falcon_bms_listener: Mutex<Option<ListenerHandle>>,
+    falcon_bms_lifecycle_lock: Mutex<()>,
     adapter_catalog: AdapterCatalog,
     logs: Mutex<VecDeque<ManagerLogEntry>>,
     dcs_packet_trace: Mutex<VecDeque<DcsPacketTrace>>,
@@ -1350,10 +647,13 @@ pub struct RuntimeState {
     adapter_mappings: Mutex<Vec<AdapterMappingConfig>>,
     adapter_profiles: Mutex<Vec<AdapterProfileConfig>>,
     learn_session: Mutex<Option<ActiveLearnSession>>,
+    persistence_blocked_reason: Mutex<Option<String>>,
     log_counter: AtomicU64,
     dispatch_seq: AtomicU64,
     listener: Mutex<Option<ListenerHandle>>,
+    dcsbios_lifecycle_lock: Mutex<()>,
     endpoint_listeners: Mutex<Vec<ListenerHandle>>,
+    endpoint_lifecycle_lock: Mutex<()>,
     dispatch_worker: Mutex<Option<DispatchWorkerHandle>>,
     display_senders: Mutex<HashMap<String, SyncSender<DisplayCommand>>>,
     endpoint_senders: Mutex<HashMap<String, SyncSender<EndpointCommand>>>,
@@ -1373,11 +673,13 @@ impl RuntimeState {
             mcp_config: Mutex::new(McpConfig::default()),
             mcp_status: Mutex::new(McpStatus::default()),
             mcp_server: Mutex::new(None),
+            mcp_lifecycle_lock: Mutex::new(()),
             config: Mutex::new(DcsBiosConnectionConfig::default()),
             status: Mutex::new(DcsBiosStatus::default()),
             falcon_bms_config: Mutex::new(FalconBmsConnectionConfig::default()),
             falcon_bms_status: Mutex::new(FalconBmsStatus::default()),
             falcon_bms_listener: Mutex::new(None),
+            falcon_bms_lifecycle_lock: Mutex::new(()),
             adapter_catalog: AdapterCatalog::builtin(),
             logs: Mutex::new(VecDeque::new()),
             dcs_packet_trace: Mutex::new(VecDeque::new()),
@@ -1389,10 +691,13 @@ impl RuntimeState {
             adapter_mappings: Mutex::new(Vec::new()),
             adapter_profiles: Mutex::new(Vec::new()),
             learn_session: Mutex::new(None),
+            persistence_blocked_reason: Mutex::new(None),
             log_counter: AtomicU64::new(0),
             dispatch_seq: AtomicU64::new(0),
             listener: Mutex::new(None),
+            dcsbios_lifecycle_lock: Mutex::new(()),
             endpoint_listeners: Mutex::new(Vec::new()),
+            endpoint_lifecycle_lock: Mutex::new(()),
             dispatch_worker: Mutex::new(None),
             display_senders: Mutex::new(HashMap::new()),
             endpoint_senders: Mutex::new(HashMap::new()),
@@ -1405,7 +710,7 @@ impl RuntimeState {
         let id = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let preview = &bytes[..bytes.len().min(MAX_DCS_PACKET_PREVIEW_BYTES)];
         push_bounded(
-            &mut self.dcs_packet_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.dcs_packet_trace),
             DcsPacketTrace {
                 id,
                 received_at: now_iso8601(),
@@ -1431,7 +736,7 @@ impl RuntimeState {
             _ => (None, None),
         };
         push_bounded(
-            &mut self.imcp_frame_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.imcp_frame_trace),
             ImcpFrameTrace {
                 id,
                 observed_at: now_iso8601(),
@@ -1447,7 +752,7 @@ impl RuntimeState {
     fn record_imcp_decode_error(&self, endpoint_id: &str, error: String) {
         let id = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
         push_bounded(
-            &mut self.imcp_frame_trace.lock().unwrap(),
+            &mut lock_or_recover(&self.imcp_frame_trace),
             ImcpFrameTrace {
                 id,
                 observed_at: now_iso8601(),
@@ -1461,25 +766,22 @@ impl RuntimeState {
     }
 
     fn snapshot(&self) -> AppSnapshot {
-        let adapter_profiles = self.adapter_profiles.lock().unwrap().clone();
+        let adapter_profiles = lock_or_recover(&self.adapter_profiles).clone();
         AppSnapshot {
-            mcp_config: self.mcp_config.lock().unwrap().clone(),
-            mcp_status: self.mcp_status.lock().unwrap().clone(),
-            dcsbios_config: self.config.lock().unwrap().clone(),
-            dcsbios_status: self.status.lock().unwrap().clone(),
-            falcon_bms_config: self.falcon_bms_config.lock().unwrap().clone(),
-            falcon_bms_status: self.falcon_bms_status.lock().unwrap().clone(),
+            mcp_config: lock_or_recover(&self.mcp_config).clone(),
+            mcp_status: lock_or_recover(&self.mcp_status).clone(),
+            dcsbios_config: lock_or_recover(&self.config).clone(),
+            dcsbios_status: lock_or_recover(&self.status).clone(),
+            falcon_bms_config: lock_or_recover(&self.falcon_bms_config).clone(),
+            falcon_bms_status: lock_or_recover(&self.falcon_bms_status).clone(),
             adapter_catalog: self.adapter_catalog.with_custom_profiles(&adapter_profiles),
-            logs: self.logs.lock().unwrap().iter().cloned().collect(),
-            devices: self.devices.lock().unwrap().clone(),
-            device_endpoints: self.device_endpoints.lock().unwrap().clone(),
-            device_role_assignments: self.device_role_assignments.lock().unwrap().clone(),
-            adapter_mappings: self.adapter_mappings.lock().unwrap().clone(),
+            logs: lock_or_recover(&self.logs).iter().cloned().collect(),
+            devices: lock_or_recover(&self.devices).clone(),
+            device_endpoints: lock_or_recover(&self.device_endpoints).clone(),
+            device_role_assignments: lock_or_recover(&self.device_role_assignments).clone(),
+            adapter_mappings: lock_or_recover(&self.adapter_mappings).clone(),
             role_definitions: default_role_definitions(),
-            learn_session: self
-                .learn_session
-                .lock()
-                .unwrap()
+            learn_session: lock_or_recover(&self.learn_session)
                 .as_ref()
                 .map(|session| session.status.clone())
                 .unwrap_or_default(),
@@ -1489,18 +791,36 @@ impl RuntimeState {
     fn persisted_state(&self) -> PersistedManagerState {
         PersistedManagerState {
             schema_version: STATE_SCHEMA_VERSION,
-            dcsbios_config: self.config.lock().unwrap().clone(),
-            falcon_bms_config: self.falcon_bms_config.lock().unwrap().clone(),
-            mcp_config: self.mcp_config.lock().unwrap().clone(),
-            device_endpoints: self.device_endpoints.lock().unwrap().clone(),
-            device_role_assignments: self.device_role_assignments.lock().unwrap().clone(),
-            adapter_mappings: self.adapter_mappings.lock().unwrap().clone(),
-            adapter_profiles: self.adapter_profiles.lock().unwrap().clone(),
+            dcsbios_config: lock_or_recover(&self.config).clone(),
+            falcon_bms_config: lock_or_recover(&self.falcon_bms_config).clone(),
+            mcp_config: lock_or_recover(&self.mcp_config).clone(),
+            device_endpoints: lock_or_recover(&self.device_endpoints).clone(),
+            device_role_assignments: lock_or_recover(&self.device_role_assignments).clone(),
+            adapter_mappings: lock_or_recover(&self.adapter_mappings).clone(),
+            adapter_profiles: lock_or_recover(&self.adapter_profiles).clone(),
         }
     }
 
+    fn block_persistence(&self, reason: String) {
+        *lock_or_recover(&self.persistence_blocked_reason) = Some(reason);
+    }
+
+    fn ensure_persistence_allowed(&self) -> Result<(), String> {
+        check_persistence_not_blocked(&self.persistence_blocked_reason)
+    }
+
+    fn persist_state(
+        &self,
+        app: &AppHandle,
+        persisted: &PersistedManagerState,
+    ) -> Result<(), String> {
+        persist_state_with_guard(&self.persistence_blocked_reason, || {
+            persist_manager_state(app, persisted)
+        })
+    }
+
     fn set_mcp_status(&self, app: &AppHandle, status: McpStatus) {
-        *self.mcp_status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.mcp_status) = status.clone();
         let _ = app.emit("mcp-status-changed", status);
     }
 
@@ -1513,9 +833,13 @@ impl RuntimeState {
         if config.port == 0 {
             return Err("MCP port must be 1..65535.".to_string());
         }
-        let previous = self.mcp_config.lock().unwrap().clone();
-        if previous == config && self.mcp_server.lock().unwrap().is_some() == config.enabled {
-            if self.mcp_status.lock().unwrap().error.is_some() {
+        let _mcp_lifecycle_guard = lock_or_recover(&self.mcp_lifecycle_lock);
+        let previous = lock_or_recover(&self.mcp_config).clone();
+        let server_running = lock_or_recover(&self.mcp_server)
+            .as_ref()
+            .is_some_and(mcp::McpServerHandle::is_running);
+        if previous == config && server_running == config.enabled {
+            if lock_or_recover(&self.mcp_status).error.is_some() {
                 self.set_mcp_status(
                     app,
                     if config.enabled {
@@ -1535,11 +859,14 @@ impl RuntimeState {
             match mcp::start(app.clone(), Arc::clone(self), config.port) {
                 Ok(server) => Some(server),
                 Err(error) => {
-                    let current = self.mcp_status.lock().unwrap().clone();
+                    let current = lock_or_recover(&self.mcp_status).clone();
+                    let existing_running = lock_or_recover(&self.mcp_server)
+                        .as_ref()
+                        .is_some_and(mcp::McpServerHandle::is_running);
                     self.set_mcp_status(
                         app,
                         McpStatus {
-                            state: if self.mcp_server.lock().unwrap().is_some() {
+                            state: if existing_running {
                                 "listening"
                             } else {
                                 "error"
@@ -1556,21 +883,24 @@ impl RuntimeState {
         } else {
             None
         };
-        if persist {
-            let mut persisted = self.persisted_state();
-            persisted.mcp_config = config.clone();
-            if let Err(error) = persist_manager_state(app, &persisted) {
-                if let Some(server) = next_server {
-                    server.cancel.cancel();
-                }
-                return Err(error);
+        if let Err(error) = with_persistence_lock(|| {
+            if persist {
+                let mut persisted = self.persisted_state();
+                persisted.mcp_config = config.clone();
+                self.persist_state(app, &persisted)?;
             }
+            *lock_or_recover(&self.mcp_config) = config.clone();
+            Ok(())
+        }) {
+            if let Some(server) = next_server {
+                server.cancel.cancel();
+            }
+            return Err(error);
         }
-        let old = std::mem::replace(&mut *self.mcp_server.lock().unwrap(), next_server);
+        let old = std::mem::replace(&mut *lock_or_recover(&self.mcp_server), next_server);
         if let Some(old) = old {
             old.stop();
         }
-        *self.mcp_config.lock().unwrap() = config.clone();
         self.set_mcp_status(
             app,
             if config.enabled {
@@ -1604,9 +934,9 @@ impl RuntimeState {
     ) {
         let config = config_override
             .cloned()
-            .unwrap_or_else(|| self.config.lock().unwrap().clone());
+            .unwrap_or_else(|| lock_or_recover(&self.config).clone());
         status.diagnostics = build_diagnostics(&config, &status);
-        *self.status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.status) = status.clone();
         let _ = app.emit("dcsbios-status-changed", status);
     }
 
@@ -1614,18 +944,18 @@ impl RuntimeState {
     where
         F: FnOnce(&mut DcsBiosStatus),
     {
-        let config = self.config.lock().unwrap().clone();
-        let mut status = self.status.lock().unwrap().clone();
+        let config = lock_or_recover(&self.config).clone();
+        let mut status = lock_or_recover(&self.status).clone();
         mutator(&mut status);
         status.diagnostics = build_diagnostics(&config, &status);
-        *self.status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.status) = status.clone();
         let _ = app.emit("dcsbios-status-changed", status);
     }
 
     fn set_falcon_bms_status(&self, app: &AppHandle, mut status: FalconBmsStatus) {
-        let config = self.falcon_bms_config.lock().unwrap().clone();
+        let config = lock_or_recover(&self.falcon_bms_config).clone();
         status.diagnostics = build_falcon_bms_diagnostics(&config, &status);
-        *self.falcon_bms_status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.falcon_bms_status) = status.clone();
         let _ = app.emit("falcon-bms-status-changed", status);
     }
 
@@ -1633,18 +963,18 @@ impl RuntimeState {
     where
         F: FnOnce(&mut FalconBmsStatus),
     {
-        let config = self.falcon_bms_config.lock().unwrap().clone();
-        let mut status = self.falcon_bms_status.lock().unwrap().clone();
+        let config = lock_or_recover(&self.falcon_bms_config).clone();
+        let mut status = lock_or_recover(&self.falcon_bms_status).clone();
         mutator(&mut status);
         status.diagnostics = build_falcon_bms_diagnostics(&config, &status);
-        *self.falcon_bms_status.lock().unwrap() = status.clone();
+        *lock_or_recover(&self.falcon_bms_status) = status.clone();
         let _ = app.emit("falcon-bms-status-changed", status);
     }
 
     fn adapter_runtime_config(&self) -> AdapterRuntimeConfig {
         AdapterRuntimeConfig {
-            dcsbios: self.config.lock().unwrap().clone(),
-            falcon_bms: self.falcon_bms_config.lock().unwrap().clone(),
+            dcsbios: lock_or_recover(&self.config).clone(),
+            falcon_bms: lock_or_recover(&self.falcon_bms_config).clone(),
         }
     }
 
@@ -1658,7 +988,7 @@ impl RuntimeState {
         };
 
         {
-            let mut logs = self.logs.lock().unwrap();
+            let mut logs = lock_or_recover(&self.logs);
             logs.push_front(entry.clone());
             while logs.len() > MAX_LOG_ENTRIES {
                 logs.pop_back();
@@ -1673,14 +1003,24 @@ impl RuntimeState {
         app: &AppHandle,
         devices: Vec<ManagedDeviceSummary>,
     ) -> Vec<ManagedDeviceSummary> {
-        *self.devices.lock().unwrap() = devices.clone();
+        *lock_or_recover(&self.devices) = devices.clone();
         let _ = app.emit("devices-changed", devices.clone());
         devices
     }
 
+    fn mark_endpoint_reconnecting(&self, app: &AppHandle, endpoint: &DeviceEndpointConfig) {
+        let updated = {
+            let mut devices = lock_or_recover(&self.devices);
+            mark_endpoint_devices_reconnecting(&mut devices, endpoint).then(|| devices.clone())
+        };
+        if let Some(devices) = updated {
+            let _ = app.emit("devices-changed", devices);
+        }
+    }
+
     fn upsert_device_summary(&self, app: &AppHandle, summary: ManagedDeviceSummary) {
         let devices = {
-            let mut devices = self.devices.lock().unwrap();
+            let mut devices = lock_or_recover(&self.devices);
             let existing_index = devices.iter().position(|existing| {
                 let same_device = summary
                     .device_id
@@ -1711,7 +1051,7 @@ impl RuntimeState {
         app: &AppHandle,
         device_endpoints: Vec<DeviceEndpointConfig>,
     ) -> Vec<DeviceEndpointConfig> {
-        *self.device_endpoints.lock().unwrap() = device_endpoints.clone();
+        *lock_or_recover(&self.device_endpoints) = device_endpoints.clone();
         let _ = app.emit("device-endpoints-changed", device_endpoints.clone());
         device_endpoints
     }
@@ -1721,7 +1061,7 @@ impl RuntimeState {
         app: &AppHandle,
         device_role_assignments: Vec<DeviceRoleAssignment>,
     ) -> Vec<DeviceRoleAssignment> {
-        *self.device_role_assignments.lock().unwrap() = device_role_assignments.clone();
+        *lock_or_recover(&self.device_role_assignments) = device_role_assignments.clone();
         let _ = app.emit(
             "device-role-assignments-changed",
             device_role_assignments.clone(),
@@ -1734,7 +1074,7 @@ impl RuntimeState {
         app: &AppHandle,
         adapter_mappings: Vec<AdapterMappingConfig>,
     ) -> Vec<AdapterMappingConfig> {
-        *self.adapter_mappings.lock().unwrap() = adapter_mappings.clone();
+        *lock_or_recover(&self.adapter_mappings) = adapter_mappings.clone();
         let _ = app.emit("adapter-mappings-changed", adapter_mappings.clone());
         adapter_mappings
     }
@@ -1744,21 +1084,23 @@ impl RuntimeState {
         app: &AppHandle,
         adapter_profiles: Vec<AdapterProfileConfig>,
     ) -> Vec<AdapterProfileConfig> {
-        *self.adapter_profiles.lock().unwrap() = adapter_profiles.clone();
+        *lock_or_recover(&self.adapter_profiles) = adapter_profiles.clone();
         let _ = app.emit("adapter-profiles-changed", adapter_profiles.clone());
         adapter_profiles
     }
 
     fn effective_adapter_catalog(&self) -> AdapterCatalog {
-        let adapter_profiles = self.adapter_profiles.lock().unwrap().clone();
+        let adapter_profiles = lock_or_recover(&self.adapter_profiles).clone();
         self.adapter_catalog.with_custom_profiles(&adapter_profiles)
     }
 
     fn active_adapter_mappings(&self) -> Vec<AdapterMappingConfig> {
-        let dcs_aircraft = self.status.lock().unwrap().aircraft_name.clone();
-        let bms_aircraft = self.falcon_bms_status.lock().unwrap().aircraft_name.clone();
+        let dcs_aircraft = lock_or_recover(&self.status).aircraft_name.clone();
+        let bms_aircraft = lock_or_recover(&self.falcon_bms_status)
+            .aircraft_name
+            .clone();
         let catalog = self.effective_adapter_catalog();
-        let persisted = self.adapter_mappings.lock().unwrap().clone();
+        let persisted = lock_or_recover(&self.adapter_mappings).clone();
 
         let mut active = Vec::new();
         for (adapter_id, aircraft_name) in
@@ -1808,21 +1150,15 @@ impl RuntimeState {
     }
 
     fn register_display_sender(&self, device_id: String, sender: SyncSender<DisplayCommand>) {
-        self.display_senders
-            .lock()
-            .unwrap()
-            .insert(device_id, sender);
+        lock_or_recover(&self.display_senders).insert(device_id, sender);
     }
 
     fn clear_display_senders(&self) {
-        self.display_senders.lock().unwrap().clear();
+        lock_or_recover(&self.display_senders).clear();
     }
 
     fn send_endpoint_frame(&self, endpoint_id: &str, frame: Frame) -> Result<(), String> {
-        let sender = self
-            .endpoint_senders
-            .lock()
-            .unwrap()
+        let sender = lock_or_recover(&self.endpoint_senders)
             .get(endpoint_id)
             .cloned()
             .ok_or_else(|| format!("Endpoint '{endpoint_id}' is not listening."))?;
@@ -1845,7 +1181,7 @@ impl RuntimeState {
     }
 
     fn next_display_sequence(&self, device_id: &str) -> u16 {
-        let mut sequences = self.display_sequences.lock().unwrap();
+        let mut sequences = lock_or_recover(&self.display_sequences);
         let sequence = sequences.entry(device_id.to_string()).or_insert(0);
         *sequence = sequence.wrapping_add(1);
         *sequence
@@ -1858,7 +1194,7 @@ impl RuntimeState {
         event: &LogicalOutputEvent,
     ) {
         let dispatch_seq = self.dispatch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let senders = self.display_senders.lock().unwrap().clone();
+        let senders = lock_or_recover(&self.display_senders).clone();
         for (device_id, physical_display_id) in resolve_output_devices(assignments, event) {
             let Some(sender) = senders.get(&device_id) else {
                 self.push_log(
@@ -1916,7 +1252,7 @@ impl RuntimeState {
     fn dispatch_dcsbios_memory_update(&self, app: &AppHandle, update: &DcsBiosMemoryUpdate) {
         let adapter_mappings = self.active_adapter_mappings();
         let catalog = self.effective_adapter_catalog();
-        let assignments = self.device_role_assignments.lock().unwrap().clone();
+        let assignments = lock_or_recover(&self.device_role_assignments).clone();
         for config in adapter_mappings
             .iter()
             .filter(|config| config.adapter_id == "dcs-bios")
@@ -1992,7 +1328,7 @@ impl RuntimeState {
     ) {
         let adapter_mappings = self.active_adapter_mappings();
         let catalog = self.effective_adapter_catalog();
-        let assignments = self.device_role_assignments.lock().unwrap().clone();
+        let assignments = lock_or_recover(&self.device_role_assignments).clone();
         for config in adapter_mappings
             .iter()
             .filter(|config| config.adapter_id == "falcon-bms")
@@ -2069,6 +1405,7 @@ impl RuntimeState {
         if request.role_id.is_empty() || request.logical_control_id.is_empty() {
             return Err("Learn requires roleId and logicalControlId.".to_string());
         }
+        validate_learn_request(&request)?;
 
         let timeout_ms = request.timeout_ms.unwrap_or(10_000).clamp(500, 60_000);
         request.timeout_ms = Some(timeout_ms);
@@ -2085,7 +1422,7 @@ impl RuntimeState {
             captured_device_id: None,
             captured_physical_control_id: None,
         };
-        *self.learn_session.lock().unwrap() = Some(ActiveLearnSession {
+        *lock_or_recover(&self.learn_session) = Some(ActiveLearnSession {
             request,
             armed_at,
             status: status.clone(),
@@ -2101,7 +1438,7 @@ impl RuntimeState {
     }
 
     fn cancel_learn(&self, app: &AppHandle) {
-        let was_active = self.learn_session.lock().unwrap().take().is_some();
+        let was_active = lock_or_recover(&self.learn_session).take().is_some();
         if was_active {
             self.emit_learn_session(app, LearnSessionStatus::default());
             self.push_log(
@@ -2115,7 +1452,7 @@ impl RuntimeState {
 
     fn expire_learn(&self, app: &AppHandle) {
         let expired = {
-            let mut session = self.learn_session.lock().unwrap();
+            let mut session = lock_or_recover(&self.learn_session);
             if session.as_ref().is_some_and(|active| {
                 active.armed_at.elapsed().as_millis() >= u128::from(active.status.timeout_ms)
             }) {
@@ -2142,7 +1479,7 @@ impl RuntimeState {
         physical_event: &PhysicalControlEvent,
         event_kinds: &[EventKind],
     ) -> Result<bool, String> {
-        let Some(mut session) = self.learn_session.lock().unwrap().take() else {
+        let Some(mut session) = lock_or_recover(&self.learn_session).take() else {
             return Ok(false);
         };
 
@@ -2156,24 +1493,28 @@ impl RuntimeState {
             .expected_event_kind
             .is_none_or(|expected| event_kinds.contains(&expected));
         if !target_matches || !event_matches {
-            *self.learn_session.lock().unwrap() = Some(session);
+            *lock_or_recover(&self.learn_session) = Some(session);
             return Ok(false);
         }
 
         let request = session.request.clone();
-        let assignments = apply_learn_binding(
-            self.device_role_assignments.lock().unwrap().clone(),
-            &request,
-            &physical_event.device_id,
-            physical_event.control_event.control_id,
-        );
-        let mut persisted = self.persisted_state();
-        persisted.device_role_assignments = assignments.clone();
-        if let Err(error) = persist_manager_state(app, &persisted) {
-            *self.learn_session.lock().unwrap() = Some(session);
+        let persist_result = with_persistence_lock(|| {
+            let assignments = apply_learn_binding(
+                lock_or_recover(&self.device_role_assignments).clone(),
+                &request,
+                &physical_event.device_id,
+                physical_event.control_event.control_id,
+            );
+            let mut persisted = self.persisted_state();
+            persisted.device_role_assignments = assignments.clone();
+            self.persist_state(app, &persisted)?;
+            self.set_device_role_assignments(app, assignments);
+            Ok(())
+        });
+        if let Err(error) = persist_result {
+            *lock_or_recover(&self.learn_session) = Some(session);
             return Err(error);
         }
-        self.set_device_role_assignments(app, assignments);
 
         session.status.active = false;
         session.status.captured_device_id = Some(physical_event.device_id.clone());
@@ -2196,12 +1537,29 @@ impl RuntimeState {
     }
 
     fn stop_listener(&self, app: &AppHandle) {
-        let handle = self.listener.lock().unwrap().take();
+        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
+        self.stop_listener_locked(app);
+    }
+
+    fn take_and_join_listener_locked(&self) -> bool {
+        let handle = lock_or_recover(&self.listener).take();
         if let Some(mut handle) = handle {
             handle.stop.store(true, Ordering::Relaxed);
             if let Some(join) = handle.join.take() {
                 let _ = join.join();
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_listener_silently_locked(&self) {
+        let _ = self.take_and_join_listener_locked();
+    }
+
+    fn stop_listener_locked(&self, app: &AppHandle) {
+        if self.take_and_join_listener_locked() {
             self.push_log(app, "INFO", "dcsbios", "Stopped DCS-BIOS listener.");
         }
         self.set_status(
@@ -2221,8 +1579,13 @@ impl RuntimeState {
     }
 
     fn stop_endpoint_listeners(&self, app: &AppHandle) {
+        let _guard = lock_or_recover(&self.endpoint_lifecycle_lock);
+        self.stop_endpoint_listeners_locked(app);
+    }
+
+    fn stop_endpoint_listeners_locked(&self, app: &AppHandle) {
         let listeners = {
-            let mut listeners = self.endpoint_listeners.lock().unwrap();
+            let mut listeners = lock_or_recover(&self.endpoint_listeners);
             std::mem::take(&mut *listeners)
         };
 
@@ -2233,7 +1596,7 @@ impl RuntimeState {
             }
         }
 
-        let dispatch_worker = self.dispatch_worker.lock().unwrap().take();
+        let dispatch_worker = lock_or_recover(&self.dispatch_worker).take();
         if let Some(mut worker) = dispatch_worker {
             worker.stop.store(true, Ordering::Relaxed);
             if let Some(join) = worker.join.take() {
@@ -2241,15 +1604,20 @@ impl RuntimeState {
             }
         }
         self.clear_display_senders();
-        self.endpoint_senders.lock().unwrap().clear();
+        lock_or_recover(&self.endpoint_senders).clear();
 
         self.push_log(app, "INFO", "devices", "Stopped device endpoint listeners.");
     }
 
     fn start_endpoint_listeners(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_endpoint_listeners(&app);
+        let _guard = lock_or_recover(&self.endpoint_lifecycle_lock);
+        self.start_endpoint_listeners_locked(app)
+    }
 
-        let endpoints = sanitize_device_endpoints(self.device_endpoints.lock().unwrap().clone());
+    fn start_endpoint_listeners_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_endpoint_listeners_locked(&app);
+
+        let endpoints = sanitize_device_endpoints(lock_or_recover(&self.device_endpoints).clone());
         validate_device_endpoints(&endpoints)?;
         let (dispatch_sender, dispatch_receiver) = mpsc::sync_channel(256);
         let dispatch_stop = Arc::new(AtomicBool::new(false));
@@ -2264,7 +1632,7 @@ impl RuntimeState {
                 dispatch_stop_for_thread,
             );
         });
-        *self.dispatch_worker.lock().unwrap() = Some(DispatchWorkerHandle {
+        *lock_or_recover(&self.dispatch_worker) = Some(DispatchWorkerHandle {
             stop: dispatch_stop,
             join: Some(dispatch_join),
         });
@@ -2272,7 +1640,7 @@ impl RuntimeState {
         let mut listeners = Vec::new();
         for endpoint in endpoints.into_iter().filter(|entry| entry.enabled) {
             let initial_known_devices =
-                known_runtime_devices_for_endpoint(&self.devices.lock().unwrap(), &endpoint);
+                known_runtime_devices_for_endpoint(&lock_or_recover(&self.devices), &endpoint);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_for_thread = stop.clone();
             let app_for_thread = app.clone();
@@ -2285,10 +1653,7 @@ impl RuntimeState {
                 display_receiver,
                 command_receiver,
             };
-            self.endpoint_senders
-                .lock()
-                .unwrap()
-                .insert(endpoint.id.clone(), command_sender);
+            lock_or_recover(&self.endpoint_senders).insert(endpoint.id.clone(), command_sender);
             for device in initial_known_devices.values() {
                 self.register_display_sender(
                     device.device_id.clone(),
@@ -2316,7 +1681,7 @@ impl RuntimeState {
             });
         }
 
-        *self.endpoint_listeners.lock().unwrap() = listeners;
+        *lock_or_recover(&self.endpoint_listeners) = listeners;
         Ok(())
     }
 
@@ -2325,11 +1690,13 @@ impl RuntimeState {
     }
 
     fn start_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_listener(&app);
+        let _guard = lock_or_recover(&self.dcsbios_lifecycle_lock);
+        self.start_listener_locked(app)
+    }
 
-        let config = self.config.lock().unwrap().clone();
+    fn prepare_listener_start_locked(&self, app: &AppHandle, config: &DcsBiosConnectionConfig) {
         self.set_status(
-            &app,
+            app,
             DcsBiosStatus {
                 connection_state: "connecting".to_string(),
                 last_seen_at: None,
@@ -2340,36 +1707,27 @@ impl RuntimeState {
                 error: None,
                 diagnostics: Vec::new(),
             },
-            Some(&config),
+            Some(config),
         );
         self.push_log(
-            &app,
+            app,
             "INFO",
             "dcsbios",
             format!(
-                "Starting listener on {}:{}.",
-                config.export_host, config.export_port
+                "Starting DCS-BIOS export listener: {} for exportHost {}.",
+                export_binding_target_description(config),
+                config.export_host
             ),
         );
+    }
 
-        let socket = bind_export_socket(&config).inspect_err(|error| {
-            self.set_status(
-                &app,
-                DcsBiosStatus {
-                    connection_state: "error".to_string(),
-                    last_seen_at: None,
-                    last_packet_at: None,
-                    packets_per_second: 0,
-                    total_packets: 0,
-                    aircraft_name: None,
-                    error: Some(error.clone()),
-                    diagnostics: Vec::new(),
-                },
-                Some(&config),
-            );
-            self.push_log(&app, "ERROR", "dcsbios", error.clone());
-        })?;
-
+    fn spawn_listener_with_binding_locked(
+        self: &Arc<Self>,
+        app: AppHandle,
+        binding: BoundExportSocket,
+    ) {
+        let bind_summary = binding.description();
+        let socket = binding.socket;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = stop.clone();
         let state = Arc::clone(self);
@@ -2381,7 +1739,7 @@ impl RuntimeState {
                 &app_for_thread,
                 "INFO",
                 "dcsbios",
-                "Socket bound successfully.",
+                format!("DCS-BIOS export socket bound on {bind_summary}."),
             );
             state.update_status(&app_for_thread, |status| {
                 status.connection_state = "listening".to_string();
@@ -2430,7 +1788,6 @@ impl RuntimeState {
                             }
                         }
                         let now = now_iso8601();
-                        let preview = extract_ascii_preview(&buf[..size]);
                         state.update_status(&app_for_thread, |status| {
                             status.connection_state = "receiving".to_string();
                             status.last_seen_at = Some(now.clone());
@@ -2441,14 +1798,6 @@ impl RuntimeState {
                                 status.aircraft_name = name.clone();
                             }
                         });
-                        let _ = app_for_thread.emit(
-                            "dcsbios-frame-received",
-                            DcsBiosFrameEvent {
-                                received_at: now,
-                                size,
-                                preview,
-                            },
-                        );
 
                         if last_rate_tick.elapsed() >= Duration::from_secs(1) {
                             let packets_per_second = packets_in_window;
@@ -2465,7 +1814,7 @@ impl RuntimeState {
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) =>
                     {
-                        let status = state.status.lock().unwrap().clone();
+                        let status = lock_or_recover(&state.status).clone();
                         let stale = status
                             .last_seen_at
                             .as_ref()
@@ -2496,16 +1845,81 @@ impl RuntimeState {
             }
         });
 
-        *self.listener.lock().unwrap() = Some(ListenerHandle {
+        *lock_or_recover(&self.listener) = Some(ListenerHandle {
             stop,
             join: Some(join),
         });
+    }
 
+    fn restore_previous_export_listener_locked(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        previous: &DcsBiosConnectionConfig,
+    ) -> Result<(), String> {
+        match bind_export_socket(previous) {
+            Ok(binding) => {
+                self.prepare_listener_start_locked(app, previous);
+                self.spawn_listener_with_binding_locked(app.clone(), binding);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "Failed to restore DCS-BIOS export listener for {}:{}: {error}",
+                    previous.export_host, previous.export_port
+                );
+                self.set_status(
+                    app,
+                    DcsBiosStatus {
+                        connection_state: "error".to_string(),
+                        last_seen_at: None,
+                        last_packet_at: None,
+                        packets_per_second: 0,
+                        total_packets: 0,
+                        aircraft_name: None,
+                        error: Some(message.clone()),
+                        diagnostics: Vec::new(),
+                    },
+                    Some(previous),
+                );
+                self.push_log(app, "ERROR", "dcsbios", message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn start_listener_locked(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
+        self.stop_listener_locked(&app);
+
+        let config = lock_or_recover(&self.config).clone();
+        self.prepare_listener_start_locked(&app, &config);
+        let binding = bind_export_socket(&config).inspect_err(|error| {
+            self.set_status(
+                &app,
+                DcsBiosStatus {
+                    connection_state: "error".to_string(),
+                    last_seen_at: None,
+                    last_packet_at: None,
+                    packets_per_second: 0,
+                    total_packets: 0,
+                    aircraft_name: None,
+                    error: Some(error.clone()),
+                    diagnostics: Vec::new(),
+                },
+                Some(&config),
+            );
+            self.push_log(&app, "ERROR", "dcsbios", error.clone());
+        })?;
+        self.spawn_listener_with_binding_locked(app, binding);
         Ok(())
     }
 
     fn stop_falcon_bms_listener(&self, app: &AppHandle) {
-        let handle = self.falcon_bms_listener.lock().unwrap().take();
+        let _guard = lock_or_recover(&self.falcon_bms_lifecycle_lock);
+        self.stop_falcon_bms_listener_locked(app);
+    }
+
+    fn stop_falcon_bms_listener_locked(&self, app: &AppHandle) {
+        let handle = lock_or_recover(&self.falcon_bms_listener).take();
         if let Some(mut handle) = handle {
             handle.stop.store(true, Ordering::Relaxed);
             if let Some(join) = handle.join.take() {
@@ -2522,7 +1936,8 @@ impl RuntimeState {
     }
 
     fn start_falcon_bms_listener(self: &Arc<Self>, app: AppHandle) -> Result<(), String> {
-        self.stop_falcon_bms_listener(&app);
+        let _guard = lock_or_recover(&self.falcon_bms_lifecycle_lock);
+        self.stop_falcon_bms_listener_locked(&app);
 
         if !cfg!(windows) {
             let message = "Falcon BMS shared memory is only available on Windows.".to_string();
@@ -2538,7 +1953,7 @@ impl RuntimeState {
             return Ok(());
         }
 
-        let config = self.falcon_bms_config.lock().unwrap().clone();
+        let config = lock_or_recover(&self.falcon_bms_config).clone();
         self.set_falcon_bms_status(
             &app,
             FalconBmsStatus {
@@ -2671,7 +2086,7 @@ impl RuntimeState {
                     let reads_per_second = reads_in_window;
                     reads_in_window = 0;
                     let receiving =
-                        state.falcon_bms_status.lock().unwrap().connection_state == "receiving";
+                        lock_or_recover(&state.falcon_bms_status).connection_state == "receiving";
                     if receiving {
                         state.update_falcon_bms_status(&app_for_thread, |status| {
                             status.updates_per_second = reads_per_second;
@@ -2688,7 +2103,7 @@ impl RuntimeState {
             }
         });
 
-        *self.falcon_bms_listener.lock().unwrap() = Some(ListenerHandle {
+        *lock_or_recover(&self.falcon_bms_listener) = Some(ListenerHandle {
             stop,
             join: Some(join),
         });
@@ -2734,44 +2149,6 @@ fn update_dcsbios_config(
     Ok(state.inner.snapshot())
 }
 
-fn validate_dcsbios_config(config: &DcsBiosConnectionConfig) -> Result<(), String> {
-    if config.export_host.trim().is_empty() || config.command_host.trim().is_empty() {
-        return Err("DCS-BIOS host must not be empty.".to_string());
-    }
-    if config.export_port == 0 || config.command_port == 0 {
-        return Err("DCS-BIOS port must be 1..65535.".to_string());
-    }
-    Ok(())
-}
-
-fn update_dcsbios_config_inner(
-    app: &AppHandle,
-    state: &Arc<RuntimeState>,
-    config: DcsBiosConnectionConfig,
-) -> Result<(), String> {
-    validate_dcsbios_config(&config)?;
-    let mut persisted = state.persisted_state();
-    persisted.dcsbios_config = config.clone();
-    persist_manager_state(app, &persisted)?;
-    *state.config.lock().unwrap() = config.clone();
-    state.restart_endpoint_listeners(app)?;
-    state.update_status(app, |_| {});
-    state.push_log(
-        app,
-        "INFO",
-        "settings",
-        format!(
-            "Updated DCS-BIOS config: export {}:{}, command {}:{} ({:?}).",
-            config.export_host,
-            config.export_port,
-            config.command_host,
-            config.command_port,
-            config.command_transport
-        ),
-    );
-    Ok(())
-}
-
 #[tauri::command]
 fn start_dcsbios(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.inner.start_listener(app)?;
@@ -2800,10 +2177,13 @@ fn update_falcon_bms_config_inner(
     config: FalconBmsConnectionConfig,
 ) -> Result<(), String> {
     validate_falcon_bms_config(&config)?;
-    let mut persisted = state.persisted_state();
-    persisted.falcon_bms_config = config.clone();
-    persist_manager_state(app, &persisted)?;
-    *state.falcon_bms_config.lock().unwrap() = config.clone();
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.falcon_bms_config = config.clone();
+        state.persist_state(app, &persisted)?;
+        *lock_or_recover(&state.falcon_bms_config) = config.clone();
+        Ok(())
+    })?;
     state.update_falcon_bms_status(app, |_| {});
     state.push_log(
         app,
@@ -2835,7 +2215,7 @@ fn send_falcon_bms_callback_inner(
     state: &Arc<RuntimeState>,
     callback: String,
 ) -> Result<String, String> {
-    let config = state.falcon_bms_config.lock().unwrap().clone();
+    let config = lock_or_recover(&state.falcon_bms_config).clone();
     let callback = callback.trim().to_string();
     send_falcon_bms_callback(&config, &callback)?;
     state.push_log(
@@ -2859,29 +2239,6 @@ fn send_dcsbios_command(
     request: DcsBiosCommandRequest,
 ) -> Result<(), String> {
     send_dcsbios_command_inner(&app, &state.inner, request).map(|_| ())
-}
-
-fn send_dcsbios_command_inner(
-    app: &AppHandle,
-    state: &Arc<RuntimeState>,
-    request: DcsBiosCommandRequest,
-) -> Result<CommandTransport, String> {
-    let config = state.config.lock().unwrap().clone();
-    let payload = normalize_command_request(request)?;
-    send_command_to_dcsbios(&config, &payload)?;
-    state.push_log(
-        app,
-        "SUCCESS",
-        "dcsbios",
-        format!(
-            "Sent DCS-BIOS command to {}:{} via {:?}: {}",
-            config.command_host,
-            config.command_port,
-            config.command_transport,
-            payload.trim_end()
-        ),
-    );
-    Ok(config.command_transport)
 }
 
 #[tauri::command]
@@ -2988,11 +2345,13 @@ fn save_device_endpoints_inner(
 ) -> Result<(), String> {
     let device_endpoints = sanitize_device_endpoints(device_endpoints);
     validate_device_endpoints(&device_endpoints)?;
-    let mut persisted = state.persisted_state();
-    persisted.device_endpoints = device_endpoints.clone();
-    persist_manager_state(app, &persisted)?;
-    state.stop_endpoint_listeners(app);
-    state.set_device_endpoints(app, device_endpoints);
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.device_endpoints = device_endpoints.clone();
+        state.persist_state(app, &persisted)?;
+        state.set_device_endpoints(app, device_endpoints.clone());
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.push_log(
         app,
@@ -3011,10 +2370,7 @@ async fn scan_serial_ports(state: State<'_, AppState>) -> Result<Vec<SerialPortC
 async fn scan_serial_ports_inner(
     state: Arc<RuntimeState>,
 ) -> Result<Vec<SerialPortCandidate>, String> {
-    let configured = state
-        .device_endpoints
-        .lock()
-        .unwrap()
+    let configured = lock_or_recover(&state.device_endpoints)
         .iter()
         .map(|endpoint| endpoint.address.clone())
         .collect::<HashSet<_>>();
@@ -3038,60 +2394,45 @@ async fn scan_serial_ports_inner(
     .map_err(|error| format!("Failed to join serial port scan task: {error}"))?
 }
 
-fn scan_serial_port_candidates(
-    mut ports: Vec<serialport::SerialPortInfo>,
-    configured: &HashSet<String>,
-    mut probe: impl FnMut(&str) -> Result<ProbedImcpDevice, String>,
-) -> Vec<SerialPortCandidate> {
-    ports.sort_by(|left, right| left.port_name.cmp(&right.port_name));
-    ports
-        .into_iter()
-        .filter(|port| !configured.contains(&port.port_name))
-        .filter_map(|port| {
-            let device = probe(&port.port_name).ok()?;
-            let (manufacturer, product, vid, pid, serial_number) = match port.port_type {
-                serialport::SerialPortType::UsbPort(usb) => (
-                    usb.manufacturer,
-                    usb.product,
-                    Some(usb.vid),
-                    Some(usb.pid),
-                    usb.serial_number,
-                ),
-                _ => (None, None, None, None, None),
-            };
-            Some(SerialPortCandidate {
-                port_name: port.port_name,
-                device_name: device.display_name,
-                device_kind: format_device_kind(device.device_kind).to_string(),
-                device_kind_id: format_device_kind_id(device.device_kind).to_string(),
-                firmware_version: device.firmware_version,
-                manufacturer,
-                product,
-                vid,
-                pid,
-                serial_number,
-            })
-        })
-        .collect()
-}
-
 async fn refresh_devices(
     app: AppHandle,
     runtime: Arc<RuntimeState>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
-    runtime.stop_endpoint_listeners(&app);
-    let endpoints = runtime.device_endpoints.lock().unwrap().clone();
+    {
+        let stop_runtime = runtime.clone();
+        let stop_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            stop_runtime.stop_endpoint_listeners(&stop_app)
+        })
+        .await
+        .map_err(|error| format!("Failed to join endpoint stop task: {error}"))?;
+    }
+    let endpoints = lock_or_recover(&runtime.device_endpoints).clone();
     let endpoints = sanitize_device_endpoints(endpoints);
     let count_endpoints = endpoints.len();
-    let result =
-        tauri::async_runtime::spawn_blocking(move || list_devices_for_endpoints(&endpoints))
-            .await
-            .map_err(|error| format!("Failed to join device scan task: {error}"))?;
+    let (result, warnings) = tauri::async_runtime::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        let result = list_devices_for_endpoints(&endpoints, &mut warnings);
+        (result, warnings)
+    })
+    .await
+    .map_err(|error| format!("Failed to join device scan task: {error}"))?;
+    for warning in warnings {
+        runtime.push_log(&app, "WARN", "devices", warning);
+    }
     let devices = result?;
 
     let count_devices = devices.len();
     let devices = runtime.set_devices(&app, devices);
-    runtime.restart_endpoint_listeners(&app)?;
+    {
+        let restart_runtime = runtime.clone();
+        let restart_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            restart_runtime.restart_endpoint_listeners(&restart_app)
+        })
+        .await
+        .map_err(|error| format!("Failed to join endpoint restart task: {error}"))??;
+    }
     runtime.push_log(
         &app,
         "INFO",
@@ -3119,10 +2460,13 @@ fn save_device_role_assignments_inner(
     device_role_assignments: Vec<DeviceRoleAssignment>,
 ) -> Result<(), String> {
     let device_role_assignments = sanitize_device_role_assignments(device_role_assignments);
-    let mut persisted = state.persisted_state();
-    persisted.device_role_assignments = device_role_assignments.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_device_role_assignments(app, device_role_assignments);
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.device_role_assignments = device_role_assignments.clone();
+        state.persist_state(app, &persisted)?;
+        state.set_device_role_assignments(app, device_role_assignments.clone());
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.push_log(app, "INFO", "devices", "Saved device role assignments.");
     Ok(())
@@ -3144,10 +2488,13 @@ fn save_adapter_mappings_inner(
     adapter_mappings: Vec<AdapterMappingConfig>,
 ) -> Result<(), String> {
     let adapter_mappings = sanitize_adapter_mappings(adapter_mappings);
-    let mut persisted = state.persisted_state();
-    persisted.adapter_mappings = adapter_mappings.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_adapter_mappings(app, adapter_mappings);
+    with_persistence_lock(|| {
+        let mut persisted = state.persisted_state();
+        persisted.adapter_mappings = adapter_mappings.clone();
+        state.persist_state(app, &persisted)?;
+        state.set_adapter_mappings(app, adapter_mappings.clone());
+        Ok(())
+    })?;
     state.restart_endpoint_listeners(app)?;
     state.push_log(app, "INFO", "mapping", "Saved adapter control mappings.");
     Ok(())
@@ -3213,20 +2560,23 @@ fn save_adapter_profile_inner(
     request: AdapterProfileImportRequest,
 ) -> Result<(), String> {
     let profile = parse_adapter_profile_request(request)?;
-    let mut adapter_profiles = state.adapter_profiles.lock().unwrap().clone();
-    if let Some(existing) = adapter_profiles.iter_mut().find(|existing| {
-        existing.adapter_id == profile.adapter_id
-            && existing.profile.profile_id == profile.profile.profile_id
-    }) {
-        *existing = profile;
-    } else {
-        adapter_profiles.push(profile);
-    }
-    let adapter_profiles = sanitize_adapter_profiles(adapter_profiles);
-    let mut persisted = state.persisted_state();
-    persisted.adapter_profiles = adapter_profiles.clone();
-    persist_manager_state(app, &persisted)?;
-    state.set_adapter_profiles(app, adapter_profiles);
+    with_persistence_lock(|| {
+        let mut adapter_profiles = lock_or_recover(&state.adapter_profiles).clone();
+        if let Some(existing) = adapter_profiles.iter_mut().find(|existing| {
+            existing.adapter_id == profile.adapter_id
+                && existing.profile.profile_id == profile.profile.profile_id
+        }) {
+            *existing = profile;
+        } else {
+            adapter_profiles.push(profile);
+        }
+        let adapter_profiles = sanitize_adapter_profiles(adapter_profiles);
+        let mut persisted = state.persisted_state();
+        persisted.adapter_profiles = adapter_profiles.clone();
+        state.persist_state(app, &persisted)?;
+        state.set_adapter_profiles(app, adapter_profiles);
+        Ok(())
+    })?;
     state.push_log(app, "INFO", "adapter", "Saved adapter aircraft profile.");
     Ok(())
 }
@@ -3253,203 +2603,6 @@ async fn list_devices(
     state: State<'_, AppState>,
 ) -> Result<Vec<ManagedDeviceSummary>, String> {
     refresh_devices(app, state.inner.clone()).await
-}
-
-fn sanitize_device_endpoints(
-    device_endpoints: Vec<DeviceEndpointConfig>,
-) -> Vec<DeviceEndpointConfig> {
-    device_endpoints
-        .into_iter()
-        .map(|mut endpoint| {
-            if endpoint.baud_rate == 0 {
-                endpoint.baud_rate = DEFAULT_DEVICE_ENDPOINT_BAUD_RATE;
-            }
-            endpoint
-        })
-        .collect()
-}
-
-fn validate_device_endpoints(device_endpoints: &[DeviceEndpointConfig]) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for endpoint in device_endpoints {
-        let id = endpoint.id.trim();
-        if id.is_empty() {
-            return Err("Device endpoint id must not be empty.".into());
-        }
-        if !seen.insert(endpoint.id.clone()) {
-            return Err(format!("Duplicate device endpoint id '{}'.", endpoint.id));
-        }
-    }
-    Ok(())
-}
-
-trait DeviceEndpointProvider {
-    fn supports(&self, endpoint: &DeviceEndpointConfig) -> bool;
-    fn list_devices(
-        &self,
-        endpoint: &DeviceEndpointConfig,
-    ) -> Result<Vec<ManagedDeviceSummary>, String>;
-}
-
-struct SerialImcpEndpointProvider;
-
-impl DeviceEndpointProvider for SerialImcpEndpointProvider {
-    fn supports(&self, endpoint: &DeviceEndpointConfig) -> bool {
-        matches!(endpoint.transport, DeviceEndpointTransport::Serial)
-    }
-
-    fn list_devices(
-        &self,
-        endpoint: &DeviceEndpointConfig,
-    ) -> Result<Vec<ManagedDeviceSummary>, String> {
-        enumerate_serial_endpoint(endpoint)
-    }
-}
-
-fn list_devices_for_endpoints(
-    device_endpoints: &[DeviceEndpointConfig],
-) -> Result<Vec<ManagedDeviceSummary>, String> {
-    let providers: [&dyn DeviceEndpointProvider; 1] = [&SerialImcpEndpointProvider];
-    let mut devices = Vec::new();
-
-    for endpoint in device_endpoints {
-        if !endpoint.enabled {
-            continue;
-        }
-
-        let provider = providers
-            .iter()
-            .find(|provider| provider.supports(endpoint))
-            .ok_or_else(|| format!("No provider found for endpoint '{}'.", endpoint.name))?;
-
-        match provider.list_devices(endpoint) {
-            Ok(mut discovered) => devices.append(&mut discovered),
-            Err(error) => {
-                devices.push(unavailable_device_summary(endpoint, error));
-            }
-        }
-    }
-
-    Ok(devices)
-}
-
-fn enumerate_serial_endpoint(
-    endpoint: &DeviceEndpointConfig,
-) -> Result<Vec<ManagedDeviceSummary>, String> {
-    let probe = probe_endpoint_root_device(endpoint)?;
-    let root_connection_kind = if probe.root.device_kind == DeviceKind::ImcpHub {
-        "hub"
-    } else {
-        "direct"
-    };
-
-    let root_summary = probed_device_to_summary(endpoint, &probe.root, root_connection_kind, None);
-    let mut devices = vec![root_summary.clone()];
-
-    let should_enumerate_children = match endpoint.role_hint {
-        EndpointRoleHint::DirectDevice => false,
-        EndpointRoleHint::ImcpHub => true,
-        EndpointRoleHint::Auto => probe.root.device_kind == DeviceKind::ImcpHub,
-    };
-
-    if should_enumerate_children {
-        let mut probe = probe;
-        let children =
-            enumerate_children_via_hub(&mut *probe.port, endpoint, &probe.root, probe.wire_format)?;
-        devices.extend(children.into_iter().map(|child| {
-            probed_device_to_summary(
-                endpoint,
-                &child,
-                "hub-child",
-                Some((&root_summary.id, root_summary.display_name.as_str())),
-            )
-        }));
-    }
-
-    Ok(devices)
-}
-
-fn open_serial_endpoint(
-    endpoint: &DeviceEndpointConfig,
-) -> serialport::Result<Box<dyn serialport::SerialPort>> {
-    serialport::new(&endpoint.address, serial_endpoint_open_baud_rate(endpoint))
-        .timeout(IMCP_READ_TIMEOUT)
-        .open()
-}
-
-fn serial_endpoint_open_baud_rate(endpoint: &DeviceEndpointConfig) -> u32 {
-    #[cfg(target_os = "macos")]
-    if is_macos_pty_path(&endpoint.address) {
-        // serialport uses IOSSIOSPEED for every non-zero baud rate on macOS.
-        // That ioctl is unsupported by PTYs and fails with ENOTTY. A zero baud
-        // rate is the crate's documented way to leave a PTY's speed unchanged.
-        return 0;
-    }
-
-    endpoint.baud_rate
-}
-
-#[cfg(target_os = "macos")]
-fn is_macos_pty_path(path: &str) -> bool {
-    path.strip_prefix("/dev/ttys").is_some_and(|suffix| {
-        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-    })
-}
-
-struct EndpointProbe {
-    port: Box<dyn serialport::SerialPort>,
-    root: ProbedImcpDevice,
-    wire_format: ImcpWireFormat,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProbedImcpDevice {
-    display_name: String,
-    firmware_version: String,
-    assigned_address: Option<u8>,
-    device_kind: DeviceKind,
-    protocol_version: u8,
-    device_id: String,
-    displays: u8,
-    controls: u16,
-    features: String,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DeviceHelloRetryState {
-    attempts_sent: usize,
-    next_attempt_at: Instant,
-    completed: bool,
-}
-
-impl DeviceHelloRetryState {
-    fn new(now: Instant) -> Self {
-        Self {
-            attempts_sent: 0,
-            next_attempt_at: now,
-            completed: false,
-        }
-    }
-
-    fn should_send(&self, now: Instant) -> bool {
-        !self.completed
-            && self.attempts_sent < IMCP_DEVICE_HELLO_MAX_ATTEMPTS
-            && now >= self.next_attempt_at
-    }
-
-    fn record_sent(&mut self, sent_at: Instant) {
-        self.attempts_sent += 1;
-        self.next_attempt_at = sent_at + IMCP_DEVICE_HELLO_RETRY_INTERVAL;
-    }
-
-    fn complete(&mut self) {
-        self.completed = true;
-    }
-}
-
-struct ObservedRuntimeDevice {
-    is_root: bool,
-    is_duplicate: bool,
 }
 
 fn observe_runtime_device_hello(
@@ -3479,500 +2632,6 @@ fn observe_runtime_device_hello(
     ObservedRuntimeDevice {
         is_root,
         is_duplicate,
-    }
-}
-
-fn request_device_hello_if_due(
-    port: &mut dyn serialport::SerialPort,
-    retry: &mut DeviceHelloRetryState,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let now = Instant::now();
-    if retry.should_send(now) {
-        request_device_hello(port, format)?;
-        retry.record_sent(Instant::now());
-    }
-    Ok(())
-}
-
-fn request_child_device_hello_if_due(
-    port: &mut dyn serialport::SerialPort,
-    hub_address: u8,
-    retry: &mut DeviceHelloRetryState,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let now = Instant::now();
-    if retry.should_send(now) {
-        request_child_device_hello(port, hub_address, format)?;
-        retry.record_sent(Instant::now());
-    }
-    Ok(())
-}
-
-fn request_due_child_device_hellos(
-    port: &mut dyn serialport::SerialPort,
-    retries: &mut HashMap<u8, DeviceHelloRetryState>,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let now = Instant::now();
-    let due_addresses = retries
-        .iter()
-        .filter_map(|(&address, retry)| retry.should_send(now).then_some(address))
-        .collect::<Vec<_>>();
-
-    for address in due_addresses {
-        request_child_device_hello(port, address, format)?;
-        if let Some(retry) = retries.get_mut(&address) {
-            retry.record_sent(Instant::now());
-        }
-    }
-
-    Ok(())
-}
-
-fn probe_endpoint_root_device(endpoint: &DeviceEndpointConfig) -> Result<EndpointProbe, String> {
-    let port = open_serial_endpoint(endpoint)
-        .map_err(|error| format!("Failed to open {}: {error}", endpoint.address))?;
-    probe_endpoint_root_device_on_port(port, endpoint)
-}
-
-fn probe_endpoint_root_device_on_port(
-    mut port: Box<dyn serialport::SerialPort>,
-    endpoint: &DeviceEndpointConfig,
-) -> Result<EndpointProbe, String> {
-    let _ = port.clear(serialport::ClearBuffer::All);
-
-    let started_at = Instant::now();
-    let mut serial_buffer = [0u8; 64];
-    let mut parser = CompatFrameParser::new();
-    let mut assigned_address: Option<u8> = None;
-    let mut wire_format: Option<ImcpWireFormat> = None;
-    let mut hello_retry: Option<DeviceHelloRetryState> = None;
-    let mut next_unknown_request_at = started_at;
-    let mut unknown_request_uses_legacy = false;
-
-    while started_at.elapsed() < IMCP_ROOT_PROBE_TIMEOUT {
-        if let Some(format) = wire_format {
-            let retry =
-                hello_retry.get_or_insert_with(|| DeviceHelloRetryState::new(Instant::now()));
-            request_device_hello_if_due(&mut *port, retry, format)?;
-        } else if Instant::now() >= next_unknown_request_at {
-            let format = if unknown_request_uses_legacy {
-                ImcpWireFormat::Legacy
-            } else {
-                ImcpWireFormat::Modern
-            };
-            request_device_hello(&mut *port, format)?;
-            unknown_request_uses_legacy = !unknown_request_uses_legacy;
-            next_unknown_request_at = Instant::now() + Duration::from_millis(150);
-        }
-
-        match port.read(&mut serial_buffer) {
-            Ok(bytes_read) if bytes_read > 0 => {
-                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
-                    let (frame_format, frame) = match parsed {
-                        Ok(parsed) => parsed,
-                        Err(_) => continue,
-                    };
-                    if wire_format.is_none() {
-                        wire_format = Some(frame_format);
-                    }
-
-                    match frame.payload() {
-                        FramePayload::Join(id) => {
-                            let next_address = assigned_address.unwrap_or(0x02);
-                            assigned_address = Some(next_address);
-                            write_frame_with_format(
-                                &mut *port,
-                                &new_frame(
-                                    Address::Unicast(0x00),
-                                    IMCP_MASTER_ADDRESS,
-                                    FramePayload::SetAddress {
-                                        address: next_address,
-                                        id: *id,
-                                    },
-                                ),
-                                frame_format,
-                            )?;
-                        }
-                        FramePayload::Set(payload) => {
-                            if let Some(probed) = decode_device_hello(
-                                payload.as_slice(),
-                                assigned_address,
-                                frame.from_address(),
-                            )? {
-                                write_frame_with_format(
-                                    &mut *port,
-                                    &new_frame(
-                                        Address::Unicast(frame.from_address()),
-                                        IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.sequence()),
-                                    ),
-                                    frame_format,
-                                )?;
-                                return Ok(EndpointProbe {
-                                    port,
-                                    root: probed,
-                                    wire_format: frame_format,
-                                });
-                            }
-                            // A device may already have a pending button/control
-                            // frame while we probe. ACK it so legacy firmware can
-                            // clear its pending frame and answer our request.
-                            write_frame_with_format(
-                                &mut *port,
-                                &new_frame(
-                                    Address::Unicast(frame.from_address()),
-                                    IMCP_MASTER_ADDRESS,
-                                    FramePayload::Ack(frame.sequence()),
-                                ),
-                                frame_format,
-                            )?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(error) => return Err(format!("Failed to read {}: {error}", endpoint.address)),
-        }
-    }
-
-    Err(format!(
-        "No IMCP/HCP device responded on configured endpoint {}.",
-        endpoint.address
-    ))
-}
-
-fn enumerate_children_via_hub(
-    port: &mut dyn serialport::SerialPort,
-    _endpoint: &DeviceEndpointConfig,
-    hub: &ProbedImcpDevice,
-    format: ImcpWireFormat,
-) -> Result<Vec<ProbedImcpDevice>, String> {
-    let started_at = Instant::now();
-    let mut serial_buffer = [0u8; 64];
-    let mut parser = CompatFrameParser::new();
-    let mut children = Vec::new();
-    let mut seen_device_ids = HashSet::new();
-    let mut hello_retry = DeviceHelloRetryState::new(started_at);
-    let hub_address = hub
-        .assigned_address
-        .ok_or_else(|| "Hub IMCP address is missing.".to_string())?;
-
-    while started_at.elapsed() < IMCP_CHILD_ENUMERATION_TIMEOUT {
-        request_child_device_hello_if_due(port, hub_address, &mut hello_retry, format)?;
-        match port.read(&mut serial_buffer) {
-            Ok(bytes_read) if bytes_read > 0 => {
-                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
-                    let (frame_format, frame) = match parsed {
-                        Ok(parsed) => parsed,
-                        Err(_) => continue,
-                    };
-
-                    if let FramePayload::Set(payload) = frame.payload() {
-                        if let Some(probed) = decode_device_hello(
-                            payload.as_slice(),
-                            Some(frame.from_address()),
-                            frame.from_address(),
-                        )? {
-                            write_frame_with_format(
-                                port,
-                                &new_frame(
-                                    Address::Unicast(frame.from_address()),
-                                    IMCP_MASTER_ADDRESS,
-                                    FramePayload::Ack(frame.sequence()),
-                                ),
-                                frame_format,
-                            )?;
-
-                            if probed.device_id != hub.device_id
-                                && seen_device_ids.insert(probed.device_id.clone())
-                            {
-                                children.push(probed);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(error) => return Err(format!("Failed to enumerate hub children: {error}")),
-        }
-    }
-
-    Ok(children)
-}
-
-fn unavailable_device_summary(
-    endpoint: &DeviceEndpointConfig,
-    error: String,
-) -> ManagedDeviceSummary {
-    ManagedDeviceSummary {
-        id: format!("endpoint-error:{}", endpoint.id),
-        connection_kind: "direct".to_string(),
-        gateway_id: None,
-        gateway_display_name: None,
-        endpoint_id: endpoint.id.clone(),
-        endpoint_name: endpoint.name.clone(),
-        endpoint_transport: format_endpoint_transport(endpoint.transport).to_string(),
-        endpoint_address: endpoint.address.clone(),
-        display_name: endpoint.name.clone(),
-        firmware_version: None,
-        state: "error".to_string(),
-        protocol: "imcp+hcp".to_string(),
-        assigned_address: None,
-        device_kind: None,
-        device_kind_id: None,
-        protocol_version: None,
-        device_id: None,
-        displays: None,
-        controls: None,
-        features: Some(error),
-    }
-}
-
-fn probed_device_to_summary(
-    endpoint: &DeviceEndpointConfig,
-    device: &ProbedImcpDevice,
-    connection_kind: &str,
-    gateway: Option<(&str, &str)>,
-) -> ManagedDeviceSummary {
-    let stable_id = match connection_kind {
-        "hub" => format!("hub:{}:{}", endpoint.id, device.device_id),
-        "hub-child" => {
-            let gateway_id = gateway.map(|(id, _)| id).unwrap_or("unknown");
-            format!("hub-child:{gateway_id}:{}", device.device_id)
-        }
-        _ => format!("direct:{}:{}", endpoint.id, device.device_id),
-    };
-
-    ManagedDeviceSummary {
-        id: stable_id,
-        connection_kind: connection_kind.to_string(),
-        gateway_id: gateway.map(|(id, _)| id.to_string()),
-        gateway_display_name: gateway.map(|(_, display_name)| display_name.to_string()),
-        endpoint_id: endpoint.id.clone(),
-        endpoint_name: endpoint.name.clone(),
-        endpoint_transport: format_endpoint_transport(endpoint.transport).to_string(),
-        endpoint_address: endpoint.address.clone(),
-        display_name: device.display_name.clone(),
-        firmware_version: Some(device.firmware_version.clone()),
-        state: "connected".to_string(),
-        protocol: "imcp+hcp".to_string(),
-        assigned_address: device.assigned_address,
-        device_kind: Some(format_device_kind(device.device_kind).to_string()),
-        device_kind_id: Some(format_device_kind_id(device.device_kind).to_string()),
-        protocol_version: Some(device.protocol_version),
-        device_id: Some(device.device_id.clone()),
-        displays: Some(device.displays),
-        controls: Some(device.controls),
-        features: Some(device.features.clone()),
-    }
-}
-
-fn persist_manager_state(
-    app: &AppHandle,
-    manager_state: &PersistedManagerState,
-) -> Result<(), String> {
-    let file_path = manager_state_file_path(app)?;
-    if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create config directory: {error}"))?;
-    }
-
-    let body = serde_json::to_string_pretty(manager_state)
-        .map_err(|error| format!("Failed to serialize manager state: {error}"))?;
-
-    fs::write(file_path, body).map_err(|error| format!("Failed to write manager state: {error}"))
-}
-
-fn load_manager_state(app: &AppHandle) -> Result<PersistedManagerState, String> {
-    let file_path = manager_state_file_path(app)?;
-    match fs::read_to_string(file_path) {
-        Ok(contents) => {
-            let (persisted, migrated) = normalize_manager_state_json(&contents)?;
-            if migrated {
-                persist_manager_state(app, &persisted)?;
-            }
-            Ok(persisted)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(PersistedManagerState::default())
-        }
-        Err(error) => Err(format!("Failed to read manager state: {error}")),
-    }
-}
-
-fn normalize_manager_state_json(contents: &str) -> Result<(PersistedManagerState, bool), String> {
-    let value: serde_json::Value = serde_json::from_str(contents)
-        .map_err(|error| format!("Failed to parse manager state: {error}"))?;
-    let schema_version = value
-        .get("schemaVersion")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
-
-    if schema_version == STATE_SCHEMA_VERSION as u64 {
-        let persisted: PersistedManagerState = serde_json::from_value(value)
-            .map_err(|error| format!("Failed to parse manager state v2: {error}"))?;
-        return Ok((normalize_persisted_state(persisted), false));
-    }
-
-    let legacy: LegacyPersistedManagerState = serde_json::from_value(value)
-        .map_err(|error| format!("Failed to parse legacy manager state: {error}"))?;
-    Ok((migrate_legacy_state(legacy), true))
-}
-
-fn normalize_persisted_state(mut persisted: PersistedManagerState) -> PersistedManagerState {
-    persisted.schema_version = STATE_SCHEMA_VERSION;
-    persisted.device_endpoints = sanitize_device_endpoints(persisted.device_endpoints);
-    persisted.device_role_assignments =
-        sanitize_device_role_assignments(persisted.device_role_assignments);
-    persisted.adapter_mappings = sanitize_adapter_mappings(persisted.adapter_mappings);
-    persisted.adapter_profiles = sanitize_adapter_profiles(persisted.adapter_profiles);
-    persisted
-}
-
-fn sanitize_adapter_profiles(
-    adapter_profiles: Vec<AdapterProfileConfig>,
-) -> Vec<AdapterProfileConfig> {
-    let mut sanitized = Vec::new();
-    for mut config in adapter_profiles {
-        config.adapter_id = config.adapter_id.trim().to_string();
-        config.profile.profile_id = config.profile.profile_id.trim().to_string();
-        config.profile.label = config.profile.label.trim().to_string();
-        config.profile.aircraft_names = config
-            .profile
-            .aircraft_names
-            .into_iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect();
-        config.profile.role_bindings = config
-            .profile
-            .role_bindings
-            .into_iter()
-            .map(|mut binding| {
-                binding.role_id = binding.role_id.trim().to_string();
-                binding.category = binding.category.trim().to_string();
-                binding
-            })
-            .filter(|binding| !binding.role_id.is_empty() && !binding.category.is_empty())
-            .collect();
-        if config.adapter_id.is_empty()
-            || config.profile.profile_id.is_empty()
-            || config.profile.label.is_empty()
-            || config.profile.aircraft_names.is_empty()
-        {
-            continue;
-        }
-        if let Some(existing) = sanitized
-            .iter_mut()
-            .find(|existing: &&mut AdapterProfileConfig| {
-                existing.adapter_id == config.adapter_id
-                    && existing.profile.profile_id == config.profile.profile_id
-            })
-        {
-            *existing = config;
-        } else {
-            sanitized.push(config);
-        }
-    }
-    sanitized
-}
-
-fn migrate_legacy_state(legacy: LegacyPersistedManagerState) -> PersistedManagerState {
-    let mut assignments = legacy
-        .device_role_assignments
-        .into_iter()
-        .filter_map(|assignment| {
-            let device_id = assignment.device_id.trim().to_string();
-            let role_id = normalize_legacy_role_id(&assignment.role);
-            if device_id.is_empty() || role_id.is_empty() {
-                return None;
-            }
-
-            Some(DeviceRoleAssignment {
-                device_id,
-                role_id,
-                bindings: Vec::new(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut dcsbios_mappings = Vec::new();
-
-    for role_config in legacy.role_mappings {
-        let role_id = normalize_legacy_role_id(&role_config.role);
-        if role_id.is_empty() {
-            continue;
-        }
-
-        for mapping in role_config.mappings {
-            let Some(event_kind) = parse_legacy_event_kind(&mapping.input_event) else {
-                continue;
-            };
-            let logical_control_id = format!("button-{}", mapping.control_id);
-            let identifier = mapping.action.identifier.trim().to_string();
-            let argument = mapping.action.argument.trim().to_string();
-            if identifier.is_empty() || argument.is_empty() {
-                continue;
-            }
-
-            for assignment in assignments
-                .iter_mut()
-                .filter(|assignment| assignment.role_id == role_id)
-            {
-                assignment.bindings.push(PhysicalToLogicalBinding {
-                    physical_control_id: mapping.control_id,
-                    logical_control_id: logical_control_id.clone(),
-                });
-            }
-
-            let mut parameters = HashMap::new();
-            parameters.insert("identifier".to_string(), identifier);
-            parameters.insert("argument".to_string(), argument);
-            dcsbios_mappings.push(AdapterControlMapping {
-                role_id: role_id.clone(),
-                logical_control_id,
-                event_kind,
-                action: AdapterActionConfig {
-                    action_id: "control-command".to_string(),
-                    parameters,
-                },
-            });
-        }
-    }
-
-    normalize_persisted_state(PersistedManagerState {
-        schema_version: STATE_SCHEMA_VERSION,
-        dcsbios_config: DcsBiosConnectionConfig::default(),
-        falcon_bms_config: FalconBmsConnectionConfig::default(),
-        mcp_config: McpConfig::default(),
-        device_endpoints: legacy.device_endpoints,
-        device_role_assignments: assignments,
-        adapter_mappings: if dcsbios_mappings.is_empty() {
-            Vec::new()
-        } else {
-            vec![AdapterMappingConfig {
-                adapter_id: "dcs-bios".to_string(),
-                profile_id: "default".to_string(),
-                aircraft_name: None,
-                profile_label: None,
-                output_mappings: Vec::new(),
-                mappings: dcsbios_mappings,
-            }]
-        },
-        adapter_profiles: Vec::new(),
-    })
-}
-
-fn normalize_legacy_role_id(value: &str) -> String {
-    let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
-    match normalized.as_str() {
-        "leftddi" | "left-d-d-i" => "left-ddi".to_string(),
-        "rightddi" | "right-d-d-i" => "right-ddi".to_string(),
-        _ => normalized,
     }
 }
 
@@ -4022,1218 +2681,48 @@ fn apply_learn_binding(
     sanitize_device_role_assignments(assignments)
 }
 
-fn parse_legacy_event_kind(value: &str) -> Option<EventKind> {
-    match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "button-down" => Some(EventKind::ButtonDown),
-        "button-up" => Some(EventKind::ButtonUp),
-        "button-pushed" => Some(EventKind::ButtonPushed),
-        "encoder-delta" => Some(EventKind::EncoderDelta),
-        "absolute-changed" => Some(EventKind::AbsoluteChanged),
-        "toggle-on" => Some(EventKind::ToggleOn),
-        "toggle-off" => Some(EventKind::ToggleOff),
-        _ => None,
-    }
-}
-
-fn manager_state_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| format!("Failed to resolve app config directory: {error}"))?;
-    dir.push(SETTINGS_FILE_NAME);
-    Ok(dir)
-}
-
-fn write_frame_with_format(
-    port: &mut dyn serialport::SerialPort,
-    frame: &Frame,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let encoded = imcp_compat::encode_frame(frame, format)?;
-    port.write_all(&encoded)
-        .map_err(|error| format!("Failed to write IMCP frame: {error}"))?;
-    port.flush()
-        .map_err(|error| format!("Failed to flush IMCP frame: {error}"))?;
-    Ok(())
-}
-
-fn device_hello_request_frame() -> Result<Frame, String> {
-    let request = encode_set_packet(&AppPacketKind::ControlEvent(ControlEvent {
-        seq: 0,
-        control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
-        event: ControlValue::RequestDeviceHello,
-    }))
-    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
-
-    Ok(new_frame(
-        Address::Broadcast,
-        IMCP_MASTER_ADDRESS,
-        FramePayload::Set(request),
-    ))
-}
-
-fn request_device_hello(
-    port: &mut dyn serialport::SerialPort,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let frame = device_hello_request_frame()?;
-    write_frame_with_format(port, &frame, format)
-}
-
-fn decode_device_hello(
-    payload: &[u8],
-    assigned_address: Option<u8>,
-    source_address: u8,
-) -> Result<Option<ProbedImcpDevice>, String> {
-    let kind = match decode_set_packet(payload) {
-        Ok(kind) => kind,
-        Err(_) => return Ok(None),
-    };
-
-    let AppPacketKind::DeviceHello(hello) = kind else {
-        return Ok(None);
-    };
-
-    let assigned_address = assigned_address
-        .or_else(|| {
-            (0x02..=0xFE)
-                .contains(&source_address)
-                .then_some(source_address)
-        })
-        .ok_or_else(|| "Received DeviceHello before IMCP address assignment.".to_string())?;
-
-    Ok(Some(ProbedImcpDevice {
-        display_name: format_device_kind(hello.device_kind).to_string(),
-        firmware_version: format!(
-            "{}.{}.{}",
-            hello.firmware_version.major,
-            hello.firmware_version.minor,
-            hello.firmware_version.patch
-        ),
-        assigned_address: Some(assigned_address),
-        device_kind: hello.device_kind,
-        protocol_version: hello.protocol_version,
-        device_id: format!("{:016X}", hello.device_id),
-        displays: hello.capabilities.displays,
-        controls: hello.capabilities.controls,
-        features: format_capability_flags(hello.capabilities.features),
-    }))
-}
-
-fn format_device_kind(kind: DeviceKind) -> &'static str {
-    match kind {
-        DeviceKind::UpperPanelDdi => "Upper Panel DDI",
-        DeviceKind::ButtonPanel => "Button Panel",
-        DeviceKind::ImcpHub => "IMCP Hub",
-        DeviceKind::Unknown(_) => "Unknown Device",
-    }
-}
-
-fn format_device_kind_id(kind: DeviceKind) -> &'static str {
-    match kind {
-        DeviceKind::UpperPanelDdi => "upper-panel-ddi",
-        DeviceKind::ButtonPanel => "button-panel",
-        DeviceKind::ImcpHub => "imcp-hub",
-        DeviceKind::Unknown(_) => "unknown",
-    }
-}
-
-fn format_endpoint_transport(transport: DeviceEndpointTransport) -> &'static str {
-    match transport {
-        DeviceEndpointTransport::Serial => "serial",
-    }
-}
-
-fn format_capability_flags(features: u32) -> String {
-    if features == 0 {
-        return "none".to_string();
-    }
-
-    let mut flags = Vec::new();
-    if features & (1 << 0) != 0 {
-        flags.push("control-events");
-    }
-
-    if flags.is_empty() {
-        format!("0x{features:08X}")
-    } else {
-        flags.join(", ")
-    }
-}
-
-fn bind_export_socket(config: &DcsBiosConnectionConfig) -> Result<UdpSocket, String> {
-    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.export_port));
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|error| format!("Failed to create UDP socket: {error}"))?;
-    socket
-        .set_reuse_address(true)
-        .map_err(|error| format!("Failed to set SO_REUSEADDR: {error}"))?;
-    socket
-        .bind(&bind_addr.into())
-        .map_err(|error| format!("Failed to bind UDP socket on {}: {error}", bind_addr))?;
-
-    if let Ok(multicast_addr) = config.export_host.parse::<Ipv4Addr>() {
-        if multicast_addr.is_multicast() {
-            socket
-                .join_multicast_v4(&multicast_addr, &Ipv4Addr::UNSPECIFIED)
-                .map_err(|error| {
-                    format!(
-                        "Failed to join multicast group {}:{}: {error}",
-                        config.export_host, config.export_port
-                    )
-                })?;
-        }
-    }
-
-    let udp = UdpSocket::from(socket);
-    udp.set_read_timeout(Some(Duration::from_millis(500)))
-        .map_err(|error| format!("Failed to set read timeout: {error}"))?;
-    Ok(udp)
-}
-
-fn send_command_to_dcsbios(config: &DcsBiosConnectionConfig, payload: &str) -> Result<(), String> {
-    let target = format!("{}:{}", config.command_host, config.command_port);
-    match config.command_transport {
-        CommandTransport::Udp => {
-            let socket = UdpSocket::bind("0.0.0.0:0")
-                .map_err(|error| format!("UDP bind failed: {error}"))?;
-            socket
-                .send_to(payload.as_bytes(), &target)
-                .map_err(|error| format!("UDP send failed: {error}"))?;
-            Ok(())
-        }
-        CommandTransport::Tcp => {
-            let mut stream = TcpStream::connect(&target)
-                .map_err(|error| format!("TCP connect failed: {error}"))?;
-            stream
-                .write_all(payload.as_bytes())
-                .map_err(|error| format!("TCP send failed: {error}"))?;
-            stream
-                .flush()
-                .map_err(|error| format!("TCP flush failed: {error}"))?;
-            Ok(())
-        }
-    }
-}
-
-fn encode_import_command(identifier: &str, argument: &str) -> Result<String, String> {
-    ImportCommand::new(identifier.trim(), argument.trim())
-        .map(|command| command.encode())
-        .map_err(|error| format!("Invalid DCS-BIOS command: {error:?}"))
-}
-
-fn build_profile_adapter_mapping(
-    adapter_id: &str,
-    profile: &AdapterProfile,
-) -> AdapterMappingConfig {
-    let mut mappings = Vec::new();
-    for binding in &profile.role_bindings {
-        for (index, control) in profile
-            .controls
-            .iter()
-            .filter(|control| control.category == binding.category)
-            .enumerate()
-        {
-            let momentary_input = control.inputs.iter().find(|input| {
-                input.interface == "set_state"
-                    && input.max_value == Some(1)
-                    && input
-                        .argument_options
-                        .iter()
-                        .any(|option| option.value == "0")
-                    && input
-                        .argument_options
-                        .iter()
-                        .any(|option| option.value == "1")
-            });
-            let input = momentary_input.or_else(|| {
-                control
-                    .inputs
-                    .iter()
-                    .find(|input| input.interface == "action" && !input.argument_options.is_empty())
-                    .or_else(|| {
-                        control
-                            .inputs
-                            .iter()
-                            .find(|input| !input.argument_options.is_empty())
-                    })
-            });
-            let Some(input) = input else {
-                continue;
-            };
-            let logical_control_id = format!("button-{index}");
-            let event_arguments: Vec<(EventKind, &str, String)> = if momentary_input.is_some() {
-                vec![(EventKind::ButtonPushed, "control-pulse", "1".to_string())]
-            } else if let Some(argument) = input.argument_options.first() {
-                vec![(
-                    EventKind::ButtonPushed,
-                    "control-command",
-                    argument.value.clone(),
-                )]
-            } else {
-                continue;
-            };
-
-            for (event_kind, action_id, argument) in event_arguments {
-                let mut parameters = HashMap::new();
-                parameters.insert("identifier".to_string(), control.control_id.clone());
-                parameters.insert("argument".to_string(), argument);
-                parameters.insert("argumentMode".to_string(), "fixed".to_string());
-                parameters.insert("referenceAdapter".to_string(), adapter_id.to_string());
-                parameters.insert("referenceProfile".to_string(), profile.profile_id.clone());
-                parameters.insert("referenceCategory".to_string(), control.category.clone());
-                parameters.insert("referenceControl".to_string(), control.control_id.clone());
-                parameters.insert("referenceInput".to_string(), input.input_id.clone());
-                parameters.insert("referenceInterface".to_string(), input.interface.clone());
-                if let Some(max_value) = input.max_value {
-                    parameters.insert("maxValue".to_string(), max_value.to_string());
-                }
-                if let Some(suggested_step) = input.suggested_step {
-                    parameters.insert("suggestedStep".to_string(), suggested_step.to_string());
-                }
-                if action_id == "control-pulse" {
-                    parameters.insert("releaseArgument".to_string(), "0".to_string());
-                }
-
-                mappings.push(AdapterControlMapping {
-                    role_id: binding.role_id.clone(),
-                    logical_control_id: logical_control_id.clone(),
-                    event_kind,
-                    action: AdapterActionConfig {
-                        action_id: action_id.to_string(),
-                        parameters,
-                    },
-                });
-            }
-        }
-    }
-
-    AdapterMappingConfig {
-        adapter_id: adapter_id.to_string(),
-        profile_id: profile.profile_id.clone(),
-        aircraft_name: profile.aircraft_names.first().cloned(),
-        profile_label: Some(profile.label.clone()),
-        mappings,
-        output_mappings: Vec::new(),
-    }
-}
-
-fn resolve_dcsbios_argument(
-    action: &AdapterActionConfig,
-    event: &LogicalInputEvent,
-) -> Result<String, String> {
-    let argument = action
-        .parameters
-        .get("argument")
-        .ok_or_else(|| "DCS-BIOS action is missing argument parameter.".to_string())?;
-    let argument_mode = action
-        .parameters
-        .get("argumentMode")
-        .map(String::as_str)
-        .unwrap_or("fixed");
-
-    if argument_mode != "event-value" && argument != "$event-value" {
-        return Ok(argument.clone());
-    }
-
-    let max_value = action
-        .parameters
-        .get("maxValue")
-        .and_then(|value| value.parse::<i32>().ok());
-    let suggested_step = action
-        .parameters
-        .get("suggestedStep")
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or(3200)
-        .abs();
-
-    match (&event.value, event.event_kind) {
-        (ControlValue::Absolute { value }, EventKind::AbsoluteChanged) => {
-            let value = i32::from(*value).max(0);
-            Ok(max_value
-                .map(|max_value| value.min(max_value))
-                .unwrap_or(value)
-                .to_string())
-        }
-        (ControlValue::EncoderDelta { steps }, EventKind::EncoderDelta) => {
-            let value = i32::from(*steps) * suggested_step;
-            if value == 0 {
-                return Err("DCS-BIOS variable-step input received a zero delta.".to_string());
-            }
-            Ok(format!("{value:+}"))
-        }
-        (ControlValue::Toggle { state }, EventKind::ToggleOn | EventKind::ToggleOff) => {
-            Ok(if *state { "1" } else { "0" }.to_string())
-        }
-        (ControlValue::Button { pressed }, EventKind::ButtonDown | EventKind::ButtonUp) => {
-            Ok(if *pressed { "1" } else { "0" }.to_string())
-        }
-        _ => Err(format!(
-            "DCS-BIOS event-value input is incompatible with {:?}.",
-            event.event_kind
-        )),
-    }
-}
-
-fn apply_dcsbios_memory_updates(
-    memory_map: Arc<Mutex<DcsBiosMemoryStore>>,
-    updates: &[DcsBiosMemoryUpdate],
-) -> Result<(), String> {
-    let mut memory_map = memory_map
-        .lock()
-        .map_err(|_| "DCS-BIOS memory map lock is poisoned.".to_string())?;
-    for update in updates {
-        memory_map.write_update(update)?;
-    }
-    Ok(())
-}
-
-fn parse_u16_value(value: &str) -> Option<u16> {
-    let value = value.trim();
-    if let Some(hex) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        u16::from_str_radix(hex, 16).ok()
-    } else {
-        value.parse::<u16>().ok()
-    }
-}
-
-fn resolve_adapter_output_range(
-    catalog: &AdapterCatalog,
-    config: &AdapterMappingConfig,
-    mapping: &AdapterOutputMapping,
-) -> Option<(u16, Option<usize>)> {
-    if mapping.source_id == "control-output" {
-        let profile_id = mapping
-            .parameters
-            .get("referenceProfile")
-            .or_else(|| mapping.parameters.get("referenceModule"));
-        let identifier = mapping
-            .parameters
-            .get("referenceControl")
-            .or_else(|| mapping.parameters.get("identifier"));
-        let output_id = mapping.parameters.get("referenceOutput");
-        return profile_id.zip(identifier).zip(output_id).and_then(
-            |((profile_id, identifier), output_id)| {
-                catalog
-                    .find_output(&config.adapter_id, profile_id, identifier, output_id)
-                    .map(|output| (output.address, output.length.map(usize::from)))
-            },
-        );
-    }
-
-    mapping
-        .parameters
-        .get("address")
-        .and_then(|value| parse_u16_value(value))
-        .map(|address| {
-            (
-                address,
-                mapping
-                    .parameters
-                    .get("length")
-                    .and_then(|value| value.parse::<usize>().ok()),
-            )
-        })
-}
-
-fn resolve_falcon_bms_output_encoding(
-    catalog: &AdapterCatalog,
-    config: &AdapterMappingConfig,
-    mapping: &AdapterOutputMapping,
-) -> ByteEncoding {
-    if let Some(encoding) = mapping
-        .parameters
-        .get("encoding")
-        .map(|value| value.trim().to_ascii_lowercase())
-    {
-        return match encoding.as_str() {
-            "segment-map" => ByteEncoding::SegmentMap,
-            "utf8-text" | "utf8" => ByteEncoding::Utf8Text,
-            _ => ByteEncoding::MonoBitmap1bpp,
-        };
-    }
-
-    let output_type = mapping
-        .parameters
-        .get("referenceProfile")
-        .or_else(|| mapping.parameters.get("referenceModule"))
-        .zip(
-            mapping
-                .parameters
-                .get("referenceControl")
-                .or_else(|| mapping.parameters.get("identifier")),
-        )
-        .zip(mapping.parameters.get("referenceOutput"))
-        .and_then(|((profile_id, control_id), output_id)| {
-            catalog.find_output(&config.adapter_id, profile_id, control_id, output_id)
-        })
-        .map(|output| output.output_type.as_str());
-    if output_type == Some("string") {
-        ByteEncoding::Utf8Text
-    } else {
-        ByteEncoding::MonoBitmap1bpp
-    }
-}
-
-fn request_child_device_hello(
-    port: &mut dyn serialport::SerialPort,
-    hub_address: u8,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    let request = encode_set_packet(&AppPacketKind::ControlEvent(ControlEvent {
-        seq: 0,
-        control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
-        event: ControlValue::RequestDeviceHello,
-    }))
-    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
-
-    write_frame_with_format(
-        port,
-        &new_frame(
-            Address::Unicast(hub_address),
-            IMCP_MASTER_ADDRESS,
-            FramePayload::Set(request),
-        ),
-        format,
-    )
-}
-
-struct ControlEventContext<'a> {
-    state: &'a RuntimeState,
-    app: &'a AppHandle,
-    config: &'a AdapterRuntimeConfig,
-    device_role_assignments: &'a [DeviceRoleAssignment],
-    adapter_mappings: &'a [AdapterMappingConfig],
-    adapter_registry: &'a AdapterRegistry,
-}
-
-fn process_control_event(
-    context: &ControlEventContext<'_>,
-    pressed_buttons: &mut HashSet<(String, u16)>,
-    physical_event: &PhysicalControlEvent,
-) {
-    if physical_event.control_event.control_id >= physical_event.control_count {
-        context.state.push_log(
-            context.app,
-            "WARN",
-            "devices",
-            format!(
-                "Ignoring control {} from device {} because the device advertises only {} controls.",
-                physical_event.control_event.control_id,
-                physical_event.device_id,
-                physical_event.control_count
-            ),
-        );
-        return;
-    }
-
-    let was_pressed = match &physical_event.control_event.event {
-        ControlValue::Button { pressed: true } => {
-            let key = (
-                physical_event.device_id.clone(),
-                physical_event.control_event.control_id,
-            );
-            let was_pressed = pressed_buttons.contains(&key);
-            pressed_buttons.insert(key);
-            was_pressed
-        }
-        ControlValue::Button { pressed: false } => pressed_buttons.remove(&(
-            physical_event.device_id.clone(),
-            physical_event.control_event.control_id,
-        )),
-        _ => false,
-    };
-
-    let event_kinds = control_event_kinds(&physical_event.control_event.event, was_pressed);
-    match context
-        .state
-        .capture_learn(context.app, physical_event, &event_kinds)
-    {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => {
-            context.state.push_log(
-                context.app,
-                "ERROR",
-                "mapping",
-                format!("Failed to persist learned physical control: {error}"),
-            );
-            return;
-        }
-    }
-
-    let mut matched_logical_event = false;
-    for input_event in event_kinds {
-        let logical_events = resolve_logical_input_events(
-            context.device_role_assignments,
-            &physical_event.device_id,
-            physical_event.control_event.control_id,
-            input_event,
-            &physical_event.control_event.event,
-        );
-
-        for logical_event in logical_events {
-            matched_logical_event = true;
-            for action in resolve_adapter_actions(context.adapter_mappings, &logical_event) {
-                dispatch_adapter_action(context, &action);
-            }
-        }
-    }
-
-    if !matched_logical_event {
-        context.state.push_log(
-            context.app,
-            "DEBUG",
-            "mapping",
-            format!(
-                "No logical binding for device={} control={} endpoint={} address={}",
-                physical_event.device_id,
-                physical_event.control_event.control_id,
-                physical_event.endpoint_id,
-                physical_event.source_address
-            ),
-        );
-    }
-}
-
-fn dispatch_adapter_action(context: &ControlEventContext<'_>, resolved: &ResolvedAdapterAction) {
-    let dispatch_seq = context.state.dispatch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    match context
-        .adapter_registry
-        .get(&resolved.adapter_id)
-        .ok_or_else(|| format!("Adapter '{}' is not registered.", resolved.adapter_id))
-        .and_then(|adapter| {
-            adapter.dispatch_input(context.config, &resolved.action, &resolved.event)
-        }) {
-        Ok(()) => context.state.push_log(
-            context.app,
-            "SUCCESS",
-            "mapping",
-            format!(
-                "dispatchSeq={dispatch_seq} mapped {}:{} {:?} -> {}:{}.",
-                resolved.event.role_id,
-                resolved.event.logical_control_id,
-                resolved.event.event_kind,
-                resolved.adapter_id,
-                resolved.profile_id
-            ),
-        ),
-        Err(error) => context.state.push_log(
-            context.app,
-            "ERROR",
-            "mapping",
-            format!(
-                "dispatchSeq={dispatch_seq} failed adapter dispatch for {}:{}: {error}.",
-                resolved.event.role_id, resolved.event.logical_control_id
-            ),
-        ),
-    }
-}
-
-fn run_dispatch_worker(
-    state: Arc<RuntimeState>,
-    app: AppHandle,
-    receiver: Receiver<PhysicalControlEvent>,
-    stop: Arc<AtomicBool>,
-) {
-    let registry = AdapterRegistry::new();
-    let mut pressed_buttons: HashSet<(String, u16)> = HashSet::new();
-
-    state.push_log(
-        &app,
-        "INFO",
-        "mapping",
-        "Started common input dispatch worker.",
-    );
-
-    while !stop.load(Ordering::Relaxed) {
-        match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(physical_event) => {
-                let config = state.adapter_runtime_config();
-                let assignments = state.device_role_assignments.lock().unwrap().clone();
-                let adapter_mappings = state.active_adapter_mappings();
-                let context = ControlEventContext {
-                    state: state.as_ref(),
-                    app: &app,
-                    config: &config,
-                    device_role_assignments: &assignments,
-                    adapter_mappings: &adapter_mappings,
-                    adapter_registry: &registry,
-                };
-                process_control_event(&context, &mut pressed_buttons, &physical_event);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => state.expire_learn(&app),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    state.push_log(
-        &app,
-        "INFO",
-        "mapping",
-        "Stopped common input dispatch worker.",
-    );
-}
-
-fn drain_display_commands(
-    port: &mut dyn serialport::SerialPort,
-    receiver: &Receiver<DisplayCommand>,
-    known_devices: &HashMap<u8, KnownRuntimeDevice>,
-    state: &RuntimeState,
-    app: &AppHandle,
-    format: ImcpWireFormat,
-) -> Result<(), String> {
-    loop {
-        let command = match receiver.try_recv() {
-            Ok(command) => command,
-            Err(mpsc::TryRecvError::Empty) => return Ok(()),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err("Display dispatch queue disconnected.".to_string())
-            }
-        };
-        let Some((&address, _)) = known_devices
-            .iter()
-            .find(|(_, device)| device.device_id == command.device_id)
-        else {
-            state.push_log(
-                app,
-                "DEBUG",
-                "display",
-                format!(
-                    "Skipping display update for unknown device {}.",
-                    command.device_id
-                ),
-            );
-            continue;
-        };
-        let payload = encode_data_packet(&command.data)
-            .map_err(|error| format!("Failed to encode HCP DisplayData: {error:?}"))?;
-        write_frame_with_format(
-            port,
-            &new_frame(
-                Address::Unicast(address),
-                IMCP_MASTER_ADDRESS,
-                FramePayload::Data(payload),
-            ),
-            format,
-        )?;
-    }
-}
-
-fn run_endpoint_listener(
-    state: Arc<RuntimeState>,
-    app: AppHandle,
-    endpoint: DeviceEndpointConfig,
-    channels: EndpointListenerChannels,
-    mut known_devices: HashMap<u8, KnownRuntimeDevice>,
-    stop: Arc<AtomicBool>,
-) -> Result<(), String> {
-    let mut failure_logged = false;
-    while !stop.load(Ordering::Relaxed) {
-        match run_endpoint_listener_session(
-            &state,
-            &app,
-            &endpoint,
-            &channels,
-            &mut known_devices,
-            &stop,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                if !failure_logged {
-                    state.push_log(
-                        &app,
-                        "WARN",
-                        "devices",
-                        format!(
-                            "Endpoint {} is unavailable: {error}. Retrying automatically.",
-                            endpoint.address
-                        ),
-                    );
-                    failure_logged = true;
-                }
-                wait_for_endpoint_reconnect(&stop);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn wait_for_endpoint_reconnect(stop: &AtomicBool) {
-    let started_at = Instant::now();
-    while started_at.elapsed() < IMCP_ENDPOINT_RECONNECT_DELAY {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn run_endpoint_listener_session(
-    state: &RuntimeState,
-    app: &AppHandle,
-    endpoint: &DeviceEndpointConfig,
-    channels: &EndpointListenerChannels,
-    known_devices: &mut HashMap<u8, KnownRuntimeDevice>,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let mut port = open_serial_endpoint(endpoint).map_err(|error| {
-        format!(
-            "Failed to open endpoint listener {}: {error}",
-            endpoint.address
-        )
-    })?;
-    let _ = port.clear(serialport::ClearBuffer::All);
-
-    let mut serial_buffer = [0u8; 64];
-    let mut parser = CompatFrameParser::new();
-    let mut address_allocator = RuntimeAddressAllocator::from_known_devices(known_devices);
-    let mut observed_hub_addresses: HashMap<String, u8> = HashMap::new();
-    let mut pending_hub_discoveries: HashMap<u8, PendingHubDiscovery> = HashMap::new();
-    let mut queued_hub_discoveries: VecDeque<QueuedHubDiscovery> = VecDeque::new();
-    let session_started_at = Instant::now();
-    let mut root_hello_retry = DeviceHelloRetryState::new(session_started_at);
-    root_hello_retry.complete();
-    let mut wire_format: Option<ImcpWireFormat> = None;
-    let mut next_unknown_request_at = session_started_at;
-    let mut unknown_request_uses_legacy = false;
-    let mut child_hello_retries: HashMap<u8, DeviceHelloRetryState> = HashMap::new();
-
-    state.push_log(
-        app,
-        "INFO",
-        "devices",
-        format!("Listening for HCP events on {}.", endpoint.address),
-    );
-
-    while !stop.load(Ordering::Relaxed) {
-        while let Ok(command) = channels.command_receiver.try_recv() {
-            if command.cancelled.load(Ordering::Relaxed) {
-                let _ = command
-                    .reply
-                    .send(Err("Endpoint write was cancelled after timeout.".into()));
-                continue;
-            }
-            let result = write_frame_with_format(
-                &mut *port,
-                &command.frame,
-                wire_format.unwrap_or(ImcpWireFormat::Modern),
-            );
-            if result.is_ok() {
-                state.record_imcp_frame(&endpoint.id, "tx", &command.frame);
-            }
-            let _ = command.reply.send(result.clone());
-            result?;
-        }
-        if let Some(format) = wire_format {
-            request_device_hello_if_due(&mut *port, &mut root_hello_retry, format)?;
-        } else if Instant::now() >= next_unknown_request_at {
-            let format = if unknown_request_uses_legacy {
-                ImcpWireFormat::Legacy
-            } else {
-                ImcpWireFormat::Modern
-            };
-            request_device_hello(&mut *port, format)?;
-            unknown_request_uses_legacy = !unknown_request_uses_legacy;
-            next_unknown_request_at = Instant::now() + Duration::from_millis(150);
-        }
-        let active_format = wire_format.unwrap_or(ImcpWireFormat::Modern);
-        request_due_child_device_hellos(&mut *port, &mut child_hello_retries, active_format)?;
-        advance_hub_discovery(
-            &mut *port,
-            &mut pending_hub_discoveries,
-            &mut queued_hub_discoveries,
-            Instant::now(),
-            active_format,
-        )?;
-        drain_display_commands(
-            &mut *port,
-            &channels.display_receiver,
-            known_devices,
-            state,
-            app,
-            active_format,
-        )?;
-
-        match port.read(&mut serial_buffer) {
-            Ok(bytes_read) if bytes_read > 0 => {
-                for parsed in parser.feed(&serial_buffer[..bytes_read]) {
-                    let (frame_format, frame) = match parsed {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            state.record_imcp_decode_error(&endpoint.id, error);
-                            continue;
-                        }
-                    };
-                    if wire_format.is_none() {
-                        wire_format = Some(frame_format);
-                        root_hello_retry = DeviceHelloRetryState::new(Instant::now());
-                    }
-                    state.record_imcp_frame(&endpoint.id, "rx", &frame);
-
-                    let frame_received_at = Instant::now();
-                    expire_pending_hub_discoveries(&mut pending_hub_discoveries, frame_received_at);
-
-                    match frame.payload() {
-                        FramePayload::Join(join_id) => {
-                            if frame.from_address() != 0x00 {
-                                continue;
-                            }
-                            let address = address_allocator.allocate_for_join(*join_id)?;
-                            write_frame_with_format(
-                                &mut *port,
-                                &new_frame(
-                                    Address::Unicast(0x00),
-                                    IMCP_MASTER_ADDRESS,
-                                    FramePayload::SetAddress {
-                                        address,
-                                        id: *join_id,
-                                    },
-                                ),
-                                frame_format,
-                            )?;
-                            record_pending_child_join(
-                                &mut pending_hub_discoveries,
-                                frame.from_address(),
-                                *join_id,
-                                address,
-                                frame_received_at,
-                            );
-                        }
-                        FramePayload::Set(payload) => {
-                            if let Some(probed) = decode_device_hello(
-                                payload.as_slice(),
-                                Some(frame.from_address()),
-                                frame.from_address(),
-                            )? {
-                                write_frame_with_format(
-                                    &mut *port,
-                                    &new_frame(
-                                        Address::Unicast(frame.from_address()),
-                                        IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.sequence()),
-                                    ),
-                                    frame_format,
-                                )?;
-
-                                let source_address = frame.from_address();
-                                let pending_gateway = if probed.device_kind == DeviceKind::ImcpHub {
-                                    None
-                                } else {
-                                    let previous_gateway =
-                                        known_gateway_for_device(known_devices, &probed.device_id);
-                                    gateway_for_device_hello(
-                                        &pending_hub_discoveries,
-                                        previous_gateway.as_ref(),
-                                        source_address,
-                                        frame_received_at,
-                                    )
-                                };
-                                let observed = observe_runtime_device_hello(
-                                    known_devices,
-                                    &mut root_hello_retry,
-                                    source_address,
-                                    &probed,
-                                    pending_gateway.is_some(),
-                                );
-                                let connection_kind = if probed.device_kind == DeviceKind::ImcpHub {
-                                    "hub"
-                                } else if pending_gateway.is_some() {
-                                    "hub-child"
-                                } else {
-                                    "direct"
-                                };
-                                let summary = probed_device_to_summary(
-                                    endpoint,
-                                    &probed,
-                                    connection_kind,
-                                    pending_gateway.as_ref().map(|(id, display_name)| {
-                                        (id.as_str(), display_name.as_str())
-                                    }),
-                                );
-                                state.upsert_device_summary(app, summary.clone());
-                                reconcile_known_runtime_device(
-                                    known_devices,
-                                    &mut address_allocator,
-                                    source_address,
-                                    &probed,
-                                    pending_gateway.as_ref(),
-                                    observed.is_root,
-                                );
-                                if !observed.is_duplicate {
-                                    state.register_display_sender(
-                                        probed.device_id.clone(),
-                                        channels.display_sender.clone(),
-                                    );
-                                }
-
-                                if observed.is_root && probed.device_kind == DeviceKind::ImcpHub {
-                                    let retry =
-                                        child_hello_retries.entry(source_address).or_insert_with(
-                                            || DeviceHelloRetryState::new(Instant::now()),
-                                        );
-                                    request_child_device_hello_if_due(
-                                        &mut *port,
-                                        source_address,
-                                        retry,
-                                        frame_format,
-                                    )?;
-                                    let request = QueuedHubDiscovery::new(
-                                        source_address,
-                                        summary.id,
-                                        summary.display_name,
-                                    );
-                                    if queue_hub_discovery(
-                                        &mut observed_hub_addresses,
-                                        &mut pending_hub_discoveries,
-                                        &mut queued_hub_discoveries,
-                                        request,
-                                    ) {
-                                        advance_hub_discovery(
-                                            &mut *port,
-                                            &mut pending_hub_discoveries,
-                                            &mut queued_hub_discoveries,
-                                            frame_received_at,
-                                            frame_format,
-                                        )?;
-                                    }
-                                }
-
-                                continue;
-                            }
-
-                            let kind = match decode_set_packet(payload.as_slice()) {
-                                Ok(kind) => kind,
-                                Err(_) => continue,
-                            };
-
-                            if let AppPacketKind::ControlEvent(control_event) = kind {
-                                write_frame_with_format(
-                                    &mut *port,
-                                    &new_frame(
-                                        Address::Unicast(frame.from_address()),
-                                        IMCP_MASTER_ADDRESS,
-                                        FramePayload::Ack(frame.sequence()),
-                                    ),
-                                    frame_format,
-                                )?;
-                                let source_address = frame.from_address();
-                                let Some(device) = known_devices.get(&source_address) else {
-                                    state.push_log(
-                                        app,
-                                        "WARN",
-                                        "devices",
-                                        format!(
-                                            "Ignoring control event from unknown IMCP address {source_address}."
-                                        ),
-                                    );
-                                    continue;
-                                };
-                                let physical_event = PhysicalControlEvent {
-                                    endpoint_id: endpoint.id.clone(),
-                                    source_address,
-                                    device_id: device.device_id.clone(),
-                                    control_count: device.control_count,
-                                    control_event,
-                                };
-                                match channels.dispatch_sender.try_send(physical_event) {
-                                    Ok(()) => {}
-                                    Err(TrySendError::Full(_)) => state.push_log(
-                                        app,
-                                        "WARN",
-                                        "mapping",
-                                        format!(
-                                            "Input dispatch queue is full; dropping control event from {}.",
-                                            device.device_id
-                                        ),
-                                    ),
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        return Err("Input dispatch worker disconnected.".to_string())
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                advance_hub_discovery(
-                    &mut *port,
-                    &mut pending_hub_discoveries,
-                    &mut queued_hub_discoveries,
-                    Instant::now(),
-                    active_format,
-                )?;
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Failed to read endpoint {} for control events: {error}",
-                    endpoint.address
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn normalize_command_request(request: DcsBiosCommandRequest) -> Result<String, String> {
-    let raw = request.raw_command.unwrap_or_default().trim().to_string();
-    if !raw.is_empty() {
-        return Ok(format!("{}\n", raw.trim_end_matches('\n')));
-    }
-
-    let control_id = request.control_id.unwrap_or_default().trim().to_string();
-    let argument = request.argument.unwrap_or_default().trim().to_string();
-
-    if control_id.is_empty() || argument.is_empty() {
-        return Err("Provide either rawCommand or both controlId and argument.".to_string());
-    }
-
-    encode_import_command(&control_id, &argument)
-}
-
-fn build_diagnostics(config: &DcsBiosConnectionConfig, status: &DcsBiosStatus) -> Vec<String> {
-    match status.connection_state.as_str() {
-        "stopped" => vec!["DCS-BIOS listener is stopped.".to_string()],
-        "connecting" => vec![format!(
-            "Binding local UDP listener for {}:{}.",
-            config.export_host, config.export_port
-        )],
-        "listening" => vec![
-            format!(
-                "Listening on UDP {}:{} but no fresh export packets are arriving.",
-                config.export_host, config.export_port
-            ),
-            "Check Export.lua / DCS-BIOS installation, firewall rules, and ProtocolIO.lua export target."
-                .to_string(),
-        ],
-        "receiving" => {
-            let mut diagnostics = vec![format!(
-                "Receiving export packets on {}:{}.",
-                config.export_host, config.export_port
-            )];
-            diagnostics.push(format!(
-                "Commands will be sent to {}:{} via {:?}.",
-                config.command_host, config.command_port, config.command_transport
-            ));
-            diagnostics
-        }
-        "error" => vec![
-            status
-                .error
-                .clone()
-                .unwrap_or_else(|| "Unknown DCS-BIOS error.".to_string()),
-            "If DCS runs on another PC, confirm multicast routing or switch DCS-BIOS to a reachable unicast address."
-                .to_string(),
-        ],
-        _ => Vec::new(),
-    }
-}
-
-fn build_falcon_bms_diagnostics(
-    config: &FalconBmsConnectionConfig,
-    status: &FalconBmsStatus,
-) -> Vec<String> {
-    match status.connection_state.as_str() {
-        "stopped" => vec!["Falcon BMS shared memory listener is stopped.".to_string()],
-        "connecting" => vec![
-            "Waiting for Falcon BMS shared memory (FalconSharedMemoryArea).".to_string(),
-            "Start Falcon BMS 4.38 on this Windows PC; shared memory is read-only and local to this machine."
-                .to_string(),
-        ],
-        "receiving" => {
-            let flight_data_version = status
-                .flight_data_version
-                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
-            let flight_data2_version = status
-                .flight_data2_version
-                .map_or_else(|| "unknown".to_string(), |version| version.to_string());
-            let mut diagnostics = vec![format!(
-                "Receiving Falcon BMS shared memory (FlightData v{flight_data_version}, FlightData2 v{flight_data2_version})."
-            )];
-            diagnostics.push(format!(
-                "Buttons invoke BMS callbacks via UDP {}:{} (falcon-bms-callbacker).",
-                config.callback_host.trim(),
-                config.callback_port
-            ));
-            if let Some(name) = &status.aircraft_name {
-                diagnostics.push(format!("Current aircraft: {name}."));
-            } else {
-                diagnostics.push(
-                    "Aircraft name is not available yet (FalconSharedMemoryAreaString / AcName)."
-                        .to_string(),
-                );
-            }
-            diagnostics
-        }
-        "error" => vec![status
-            .error
-            .clone()
-            .unwrap_or_else(|| "Unknown Falcon BMS error.".to_string())],
-        _ => Vec::new(),
-    }
-}
-
-fn extract_ascii_preview(buf: &[u8]) -> Option<String> {
-    let mut current = String::new();
-    let mut segments = Vec::new();
-
-    for byte in buf {
-        let ch = *byte as char;
-        if ch.is_ascii_graphic() || ch == ' ' || ch == '_' || ch == '-' {
-            current.push(ch);
-        } else if current.len() >= 4 {
-            segments.push(current.clone());
-            current.clear();
-        } else {
-            current.clear();
-        }
-    }
-
-    if current.len() >= 4 {
-        segments.push(current);
-    }
-
-    segments.into_iter().max_by_key(|segment| segment.len())
-}
-
-fn update_overlaps_aircraft_name(update: &DcsBiosMemoryUpdate) -> bool {
-    let update_start = usize::from(update.address);
-    let update_end = update_start.saturating_add(update.data.len());
-    let aircraft_start = usize::from(DCS_BIOS_AIRCRAFT_NAME_ADDRESS);
-    let aircraft_end = aircraft_start + DCS_BIOS_AIRCRAFT_NAME_LENGTH;
-    update_start < aircraft_end && update_end > aircraft_start
-}
-
-fn extract_aircraft_name_from_memory(
-    memory_map: &Arc<Mutex<DcsBiosMemoryStore>>,
-) -> Result<Option<String>, String> {
-    let memory_map = memory_map
-        .lock()
-        .map_err(|_| "DCS-BIOS memory map lock is poisoned.".to_string())?;
-    let end_address = DCS_BIOS_AIRCRAFT_NAME_ADDRESS
-        .saturating_add(DCS_BIOS_AIRCRAFT_NAME_LENGTH as u16)
-        .saturating_sub(1);
-    let bytes = memory_map
-        .read_received(DCS_BIOS_AIRCRAFT_NAME_ADDRESS..=end_address)
-        .ok_or_else(|| "DCS-BIOS aircraft name is incomplete.".to_string())?
+fn validate_learn_request(request: &LearnRequest) -> Result<(), String> {
+    let roles = default_role_definitions();
+    let role = roles
         .iter()
-        .copied()
-        .take_while(|byte| *byte != 0)
-        .collect::<Vec<_>>();
-    let name = String::from_utf8_lossy(&bytes).trim().to_string();
-    if name.is_empty() || name.eq_ignore_ascii_case("NONE") {
-        Ok(None)
-    } else {
-        Ok(Some(name))
+        .find(|role| role.role_id == request.role_id)
+        .ok_or_else(|| format!("Unknown Role '{}'.", request.role_id))?;
+    let control = role
+        .controls
+        .iter()
+        .find(|control| control.logical_control_id == request.logical_control_id)
+        .ok_or_else(|| {
+            format!(
+                "Unknown logical control '{}:{}'.",
+                request.role_id, request.logical_control_id
+            )
+        })?;
+    if let Some(expected_event_kind) = request.expected_event_kind {
+        if !control.supported_events.contains(&expected_event_kind) {
+            return Err(format!(
+                "Role action {:?} is not supported by '{}:{}'.",
+                expected_event_kind, request.role_id, request.logical_control_id
+            ));
+        }
     }
+    Ok(())
+}
+
+fn check_persistence_not_blocked(blocked_reason: &Mutex<Option<String>>) -> Result<(), String> {
+    if let Some(reason) = lock_or_recover(blocked_reason).clone() {
+        return Err(format!(
+            "Refusing to overwrite manager state because the existing file is protected: {reason}"
+        ));
+    }
+    Ok(())
+}
+
+fn persist_state_with_guard(
+    blocked_reason: &Mutex<Option<String>>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    check_persistence_not_blocked(blocked_reason)?;
+    write()
 }
 
 fn now_iso8601() -> String {
@@ -5244,7 +2733,6 @@ fn now_iso8601() -> String {
 pub fn run() {
     let mcp_cli = parse_mcp_cli_overrides(std::env::args().skip(1));
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -5252,10 +2740,10 @@ pub fn run() {
 
             match load_manager_state(&app_handle) {
                 Ok(manager_state) => {
-                    *state.config.lock().unwrap() = manager_state.dcsbios_config.clone();
-                    *state.falcon_bms_config.lock().unwrap() =
+                    *lock_or_recover(&state.config) = manager_state.dcsbios_config.clone();
+                    *lock_or_recover(&state.falcon_bms_config) =
                         manager_state.falcon_bms_config.clone();
-                    *state.mcp_config.lock().unwrap() = manager_state.mcp_config.clone();
+                    *lock_or_recover(&state.mcp_config) = manager_state.mcp_config.clone();
                     state.set_device_endpoints(&app_handle, manager_state.device_endpoints.clone());
                     state.set_device_role_assignments(
                         &app_handle,
@@ -5301,7 +2789,12 @@ pub fn run() {
                         }
                     }
                 }
-                Err(error) => state.push_log(&app_handle, "WARN", "devices", error),
+                Err(error) => {
+                    if error.preserve_existing_file {
+                        state.block_persistence(error.message.clone());
+                    }
+                    state.push_log(&app_handle, "ERROR", "settings", error.message);
+                }
             }
 
             if let Err(error) = state.start_listener(app_handle.clone()) {
@@ -5338,13 +2831,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(server) = app
-                    .state::<AppState>()
-                    .inner
-                    .mcp_server
-                    .lock()
-                    .unwrap()
-                    .take()
+                if let Some(server) =
+                    lock_or_recover(&app.state::<AppState>().inner.mcp_server).take()
                 {
                     server.stop();
                 }
@@ -5384,6 +2872,449 @@ mod tests {
             parse_mcp_cli_overrides(Vec::<String>::new()),
             McpCliOverrides::default()
         );
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+            let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("manager-{label}-{}-{unique}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state_with_mcp_port(port: u16) -> PersistedManagerState {
+        let mut state = PersistedManagerState::default();
+        state.mcp_config = McpConfig {
+            enabled: true,
+            port,
+        };
+        state
+    }
+
+    #[test]
+    fn persist_manager_state_writes_atomically_without_temp_files() {
+        let dir = TempTestDir::new("atomic-write");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let expected = state_with_mcp_port(9123);
+
+        persist_manager_state_to_path(&path, &expected).expect("atomic write");
+
+        let contents = fs::read_to_string(&path).expect("read written state");
+        let (loaded, migrated) = normalize_manager_state_json(&contents).expect("valid json");
+        assert!(!migrated);
+        assert_eq!(loaded, expected);
+        let entries = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from(SETTINGS_FILE_NAME)]);
+        assert!(!entries
+            .iter()
+            .any(|name| name.to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn persist_manager_state_serializes_concurrent_writes() {
+        let dir = TempTestDir::new("concurrent-write");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let writers = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    for attempt in 0..25_u16 {
+                        let state = state_with_mcp_port(9000 + index * 100 + attempt);
+                        persist_manager_state_to_path(&path, &state).expect("concurrent write");
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+
+        let contents = fs::read_to_string(&path).expect("read final state");
+        let (loaded, migrated) = normalize_manager_state_json(&contents).expect("valid final json");
+        assert!(!migrated);
+        assert!(loaded.mcp_config.port >= 9000 && loaded.mcp_config.port < 9800);
+        let entries = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn load_manager_state_rejects_invalid_or_future_schema_without_rewriting() {
+        let dir = TempTestDir::new("schema-version");
+        for (label, schema_version) in [
+            ("future", "3"),
+            ("zero", "0"),
+            ("string", "\"2\""),
+            ("negative", "-1"),
+            ("fractional", "2.5"),
+        ] {
+            let path = dir.path().join(format!("{label}.json"));
+            let contents = format!(
+                "{{\"schemaVersion\":{schema_version},\"deviceEndpoints\":[],\"deviceRoleAssignments\":[],\"adapterMappings\":[],\"adapterProfiles\":[]}}"
+            );
+            fs::write(&path, &contents).unwrap();
+
+            let error = load_manager_state_from_path(&path).expect_err("must reject schema");
+            assert!(error.preserve_existing_file);
+            assert!(
+                error.message.contains("schemaVersion"),
+                "unexpected error for {label}: {}",
+                error.message
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert!(!fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt-")));
+        }
+
+        let non_object_path = dir.path().join("non-object.json");
+        let non_object = "[]";
+        fs::write(&non_object_path, non_object).unwrap();
+        let error =
+            load_manager_state_from_path(&non_object_path).expect_err("non-object must reject");
+        assert!(error.preserve_existing_file);
+        assert_eq!(fs::read_to_string(&non_object_path).unwrap(), non_object);
+    }
+
+    #[test]
+    fn load_manager_state_backs_up_corrupt_json_and_reports_path() {
+        let dir = TempTestDir::new("corrupt-backup");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let corrupt = "{ this is not valid json";
+        fs::write(&path, corrupt).unwrap();
+
+        let error = load_manager_state_from_path(&path).expect_err("corrupt state must fail");
+        assert!(!error.preserve_existing_file);
+        assert!(
+            error.message.contains(&path.display().to_string()),
+            "{}",
+            error.message
+        );
+        let backups = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                let name = entry.file_name().unwrap().to_string_lossy();
+                name.contains(".corrupt-") && name.ends_with(".bak")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn corrupt_manager_state_backups_do_not_collide_within_same_millisecond() {
+        let dir = TempTestDir::new("corrupt-backup-repeat");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        assert_ne!(
+            corrupt_state_backup_path(&path),
+            corrupt_state_backup_path(&path)
+        );
+        for round in 0..2 {
+            let corrupt = format!("{{ corrupt {round}");
+            fs::write(&path, &corrupt).unwrap();
+            let error = load_manager_state_from_path(&path).expect_err("corrupt state must fail");
+            assert!(!error.preserve_existing_file);
+        }
+        let mut backups = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                let name = entry.file_name().unwrap().to_string_lossy();
+                name.contains(".corrupt-") && name.ends_with(".bak")
+            })
+            .collect::<Vec<_>>();
+        backups.sort();
+        assert_eq!(backups.len(), 2);
+        let mut contents = backups
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, vec!["{ corrupt 0", "{ corrupt 1"]);
+    }
+
+    #[test]
+    fn future_schema_load_preserves_file_and_blocks_subsequent_saves() {
+        let dir = TempTestDir::new("future-schema-blocked");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let contents = r#"{"schemaVersion":3,"deviceEndpoints":[]}"#;
+        fs::write(&path, contents).unwrap();
+
+        let error = load_manager_state_from_path(&path).expect_err("future schema must fail");
+        assert!(error.preserve_existing_file);
+        assert!(error.message.contains("schemaVersion"), "{}", error.message);
+
+        let state = RuntimeState::new();
+        state.block_persistence(error.message.clone());
+        let save_error = persist_state_with_guard(&state.persistence_blocked_reason, || {
+            persist_manager_state_to_path(&path, &PersistedManagerState::default())
+        })
+        .expect_err("blocked state must refuse writes");
+        assert!(save_error.contains("Refusing to overwrite"), "{save_error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_failure_removes_temp_file_and_preserves_destination() {
+        let dir = TempTestDir::new("atomic-write-failure");
+        let destination = dir.path().join("occupied");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("marker"), "keep").unwrap();
+
+        let error = atomic_write_manager_state(&destination, b"{}")
+            .expect_err("renaming a file over a directory must fail");
+        assert!(error.contains("Failed to replace manager state"), "{error}");
+        assert!(destination.is_dir());
+        assert_eq!(
+            fs::read_to_string(destination.join("marker")).unwrap(),
+            "keep"
+        );
+        let entries = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["occupied".to_string()]);
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn load_manager_state_migrates_explicit_schema_v1_to_v2() {
+        let dir = TempTestDir::new("v1-migration");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        fs::write(
+            &path,
+            r#"{"schemaVersion":1,"deviceEndpoints":[],"deviceRoleAssignments":[],"roleMappings":[]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_manager_state_from_path(&path).expect("v1 migration");
+        assert_eq!(loaded.schema_version, STATE_SCHEMA_VERSION);
+        let rewritten = fs::read_to_string(&path).unwrap();
+        let (normalized, migrated) = normalize_manager_state_json(&rewritten).unwrap();
+        assert!(!migrated);
+        assert_eq!(normalized.schema_version, STATE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn should_accept_control_event_seq_handles_order_duplicates_and_wraparound() {
+        let mut last_seq = None;
+        assert!(should_accept_control_event_seq(&mut last_seq, 5));
+        assert_eq!(last_seq, Some(5));
+        assert!(!should_accept_control_event_seq(&mut last_seq, 5));
+        assert!(should_accept_control_event_seq(&mut last_seq, 6));
+        assert!(!should_accept_control_event_seq(&mut last_seq, 4));
+        assert_eq!(last_seq, Some(6));
+
+        let mut wrapped = Some(u16::MAX);
+        assert!(should_accept_control_event_seq(&mut wrapped, 0));
+        assert_eq!(wrapped, Some(0));
+        assert!(should_accept_control_event_seq(&mut wrapped, 1));
+        assert!(!should_accept_control_event_seq(&mut wrapped, u16::MAX));
+
+        let mut boundary = Some(0);
+        assert!(!should_accept_control_event_seq(&mut boundary, 0x8000));
+        assert!(should_accept_control_event_seq(&mut boundary, 0x7FFF));
+    }
+
+    #[test]
+    fn reconnect_and_duplicate_hello_control_event_seq_reset_rules() {
+        let mut known = HashMap::from([(
+            2,
+            KnownRuntimeDevice {
+                device_id: "device-a".to_string(),
+                control_count: 20,
+                gateway_id: None,
+                gateway_display_name: None,
+                is_root: true,
+                last_control_seq: Some(42),
+            },
+        )]);
+        let mut allocator = RuntimeAddressAllocator::from_known_devices(&known);
+        let device = runtime_device("device-a", DeviceKind::UpperPanelDdi);
+
+        reconcile_known_runtime_device(&mut known, &mut allocator, 2, &device, None, true);
+        assert_eq!(known[&2].last_control_seq, Some(42));
+
+        let mut new_device = runtime_device("device-a", DeviceKind::UpperPanelDdi);
+        new_device.assigned_address = Some(3);
+        reconcile_known_runtime_device(&mut known, &mut allocator, 3, &new_device, None, true);
+        assert_eq!(known[&3].last_control_seq, None);
+        assert!(!known.contains_key(&2));
+    }
+
+    #[test]
+    fn decode_device_hello_rejects_unsupported_hcp_versions() {
+        let hello = hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        };
+        let encoded = encode_set_packet(&AppPacketKind::DeviceHello(hello.clone()))
+            .expect("encode DeviceHello");
+        assert!(decode_device_hello(encoded.as_slice(), Some(2), 2)
+            .expect("current version")
+            .is_some());
+
+        let mut v1_envelope = encoded.clone();
+        v1_envelope[0] = 1;
+        let error = decode_device_hello(v1_envelope.as_slice(), Some(2), 2)
+            .expect_err("v1 envelope must be rejected");
+        assert!(
+            error.contains("Unsupported HCP protocol version 1")
+                && error.contains(&format!("HCP v{}", hcp::APP_PROTOCOL_VERSION)),
+            "{error}"
+        );
+
+        let mut v1_payload = encoded;
+        v1_payload[12] = 1;
+        let error = decode_device_hello(v1_payload.as_slice(), Some(2), 2)
+            .expect_err("v1 DeviceHello must be rejected");
+        assert!(
+            error.contains("Unsupported HCP protocol version 1"),
+            "{error}"
+        );
+
+        assert_eq!(
+            decode_device_hello(&[hcp::APP_PROTOCOL_VERSION, 0xFF], Some(2), 2),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn record_imcp_frame_marks_hcp_v1_packets_as_decode_errors() {
+        let state = RuntimeState::new();
+        let hello = AppPacketKind::DeviceHello(hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        });
+        let mut v1_envelope = encode_set_packet(&hello).expect("encode").to_vec();
+        v1_envelope[0] = 1;
+        let payload = heapless::Vec::from_slice(&v1_envelope).unwrap();
+        let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
+        state.record_imcp_frame("endpoint-a", "rx", &frame);
+
+        let mut v1_payload = encode_set_packet(&hello).expect("encode").to_vec();
+        v1_payload[12] = 1;
+        let payload = heapless::Vec::from_slice(&v1_payload).unwrap();
+        let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
+        state.record_imcp_frame("endpoint-a", "rx", &frame);
+
+        let entries = state.imcp_frame_trace.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries.iter() {
+            assert!(entry.hcp.is_none());
+            assert!(
+                entry
+                    .decode_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("UnsupportedVersion(1)")),
+                "{:?}",
+                entry.decode_error
+            );
+        }
+    }
+
+    #[test]
+    fn lock_or_recover_recovers_from_poisoned_mutex() {
+        let mutex = Arc::new(Mutex::new(7_u8));
+        let poisoned = mutex.clone();
+        let _ = thread::spawn(move || {
+            let _guard = poisoned.lock().expect("lock before panic");
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_or_recover(&mutex), 7);
+    }
+
+    #[test]
+    fn tcp_command_connection_sets_timeouts_and_reports_failures() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let address = listener.local_addr().expect("local addr");
+        let stream = connect_command_tcp(&address.to_string()).expect("connect");
+        assert_eq!(
+            stream.write_timeout().expect("write timeout"),
+            Some(COMMAND_TRANSPORT_TIMEOUT)
+        );
+        assert_eq!(
+            stream.read_timeout().expect("read timeout"),
+            Some(COMMAND_TRANSPORT_TIMEOUT)
+        );
+        drop(stream);
+        drop(listener);
+
+        let config = DcsBiosConnectionConfig {
+            command_host: Ipv4Addr::LOCALHOST.to_string(),
+            command_port: address.port(),
+            command_transport: CommandTransport::Tcp,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let error =
+            send_command_to_dcsbios(&config, "TEST 1\n").expect_err("closed port must fail");
+        assert!(error.contains("TCP connect"), "{error}");
+    }
+
+    #[test]
+    fn mark_endpoint_devices_reconnecting_updates_only_matching_endpoint_devices() {
+        let endpoint = test_serial_endpoint();
+        let mut matching = unavailable_device_summary(&endpoint, "error".to_string());
+        matching.state = "connected".to_string();
+        let mut other_address = matching.clone();
+        other_address.id = "other-address".to_string();
+        other_address.endpoint_address = "COM9".to_string();
+        let mut other_endpoint = matching.clone();
+        other_endpoint.id = "other-endpoint".to_string();
+        other_endpoint.endpoint_id = "serial-other".to_string();
+        let mut devices = vec![matching, other_address, other_endpoint];
+
+        assert!(mark_endpoint_devices_reconnecting(&mut devices, &endpoint));
+        assert_eq!(devices[0].state, "reconnecting");
+        assert_eq!(devices[1].state, "connected");
+        assert_eq!(devices[2].state, "connected");
+        assert!(!mark_endpoint_devices_reconnecting(&mut devices, &endpoint));
     }
 
     #[test]
@@ -5448,6 +3379,70 @@ mod tests {
     }
 
     #[test]
+    fn normalize_accepts_trailing_newlines_and_rejects_multiline_raw_commands() {
+        for raw in [
+            "GEAR_TOGGLE TOGGLE\n",
+            "GEAR_TOGGLE TOGGLE\r\n",
+            "GEAR_TOGGLE TOGGLE\n\n",
+        ] {
+            assert_eq!(
+                normalize_command_request(DcsBiosCommandRequest {
+                    raw_command: Some(raw.to_string()),
+                    control_id: None,
+                    argument: None,
+                })
+                .expect("trailing newlines are allowed"),
+                "GEAR_TOGGLE TOGGLE\n"
+            );
+        }
+
+        for raw in [
+            "GEAR_TOGGLE TOGGLE\nGEAR_TOGGLE TOGGLE",
+            "MASTER_ARM_SW 1\rMASTER_ARM_SW 0",
+            "MASTER_ARM_SW 1\u{0000}",
+            "MASTER_ARM_SW\t1",
+        ] {
+            let error = normalize_command_request(DcsBiosCommandRequest {
+                raw_command: Some(raw.to_string()),
+                control_id: None,
+                argument: None,
+            })
+            .expect_err("multiline or control characters must be rejected");
+            assert!(error.contains("single line"), "{raw:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn validate_learn_request_checks_role_control_and_event_kind() {
+        let mut request = LearnRequest {
+            role_id: "left-ddi".to_string(),
+            logical_control_id: "button-0".to_string(),
+            target_device_id: None,
+            expected_event_kind: Some(EventKind::ButtonPushed),
+            mode: LearnMode::Append,
+            timeout_ms: None,
+        };
+        assert!(validate_learn_request(&request).is_ok());
+
+        request.role_id = "unknown-role".to_string();
+        assert!(validate_learn_request(&request)
+            .expect_err("unknown role")
+            .contains("Unknown Role"));
+
+        request.role_id = "left-ddi".to_string();
+        request.logical_control_id = "button-99".to_string();
+        assert!(validate_learn_request(&request)
+            .expect_err("unknown control")
+            .contains("Unknown logical control"));
+
+        request.logical_control_id = "button-0".to_string();
+        request.expected_event_kind = Some(EventKind::EncoderDelta);
+        assert!(validate_learn_request(&request)
+            .expect_err("unsupported event kind")
+            .contains("is not supported"));
+    }
+
+    #[test]
     fn diagnostics_reflect_listening_state() {
         let config = DcsBiosConnectionConfig::default();
         let status = DcsBiosStatus {
@@ -5462,22 +3457,375 @@ mod tests {
         };
 
         let diagnostics = build_diagnostics(&config, &status);
-        assert!(diagnostics[0].contains("Listening on UDP"));
+        assert!(diagnostics[0].contains("Listening on UDP 0.0.0.0:5010"));
+        assert!(diagnostics[0].contains("multicast group 239.255.50.10 joined"));
+
+        let unicast_config = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: 5011,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let unicast_diagnostics = build_diagnostics(&unicast_config, &status);
+        assert!(unicast_diagnostics[0].contains("UDP 0.0.0.0:5011 (unicast listener)"));
+        assert!(unicast_diagnostics[0].contains("exportHost 127.0.0.1"));
+
+        let connecting_status = DcsBiosStatus {
+            connection_state: "connecting".to_string(),
+            ..status
+        };
+        let connecting_diagnostics = build_diagnostics(&config, &connecting_status);
+        assert!(
+            connecting_diagnostics[0].contains("joining multicast group 239.255.50.10"),
+            "{}",
+            connecting_diagnostics[0]
+        );
+        assert!(
+            !connecting_diagnostics[0].contains("joined"),
+            "{}",
+            connecting_diagnostics[0]
+        );
     }
 
     #[test]
-    fn sanitize_endpoints_applies_default_baud_rate() {
+    fn validate_dcsbios_host_rejects_ipv6_and_invalid_dotted_quads() {
+        for host in ["::1", "[::1]", "999.999.999.999", "127.0.0.1.5"] {
+            let error = validate_dcsbios_host("commandHost", host)
+                .expect_err("invalid host must be rejected");
+            assert!(error.contains("commandHost"), "{host}: {error}");
+        }
+        for host in ["localhost", "127.0.0.1", "239.255.50.10", "dcs-1.local"] {
+            assert!(validate_dcsbios_host("commandHost", host).is_ok(), "{host}");
+        }
+    }
+
+    #[test]
+    fn validate_dcsbios_config_rejects_invalid_hosts_and_ports() {
+        let valid = DcsBiosConnectionConfig::default();
+        assert!(validate_dcsbios_config(&valid).is_ok());
+        assert!(validate_dcsbios_config(&DcsBiosConnectionConfig {
+            command_host: "localhost".to_string(),
+            ..valid.clone()
+        })
+        .is_ok());
+
+        for (label, config) in [
+            (
+                "empty export host",
+                DcsBiosConnectionConfig {
+                    export_host: String::new(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "empty command host",
+                DcsBiosConnectionConfig {
+                    command_host: "  ".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "export host with whitespace",
+                DcsBiosConnectionConfig {
+                    export_host: "239.255.50.10 ".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "command host with control character",
+                DcsBiosConnectionConfig {
+                    command_host: "127.0.0.1\n".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "export host with port",
+                DcsBiosConnectionConfig {
+                    export_host: "239.255.50.10:5010".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "command host with port",
+                DcsBiosConnectionConfig {
+                    command_host: "127.0.0.1:7778".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "invalid host syntax",
+                DcsBiosConnectionConfig {
+                    command_host: "bad/host".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zero export port",
+                DcsBiosConnectionConfig {
+                    export_port: 0,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zero command port",
+                DcsBiosConnectionConfig {
+                    command_port: 0,
+                    ..valid
+                },
+            ),
+        ] {
+            assert!(
+                validate_dcsbios_config(&config).is_err(),
+                "{label} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn export_listener_rebinds_only_for_active_export_endpoint_changes() {
+        let previous = DcsBiosConnectionConfig::default();
+        let command_changed = DcsBiosConnectionConfig {
+            command_host: "192.168.1.20".to_string(),
+            command_port: 7779,
+            command_transport: CommandTransport::Tcp,
+            ..previous.clone()
+        };
+        let export_host_changed = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            ..previous.clone()
+        };
+        let export_port_changed = DcsBiosConnectionConfig {
+            export_port: 5011,
+            ..previous.clone()
+        };
+
+        assert!(!export_listener_needs_rebind(
+            true,
+            &previous,
+            &command_changed
+        ));
+        assert!(export_listener_needs_rebind(
+            true,
+            &previous,
+            &export_host_changed
+        ));
+        assert!(export_listener_needs_rebind(
+            true,
+            &previous,
+            &export_port_changed
+        ));
+        assert!(!export_listener_needs_rebind(
+            false,
+            &previous,
+            &export_port_changed
+        ));
+    }
+
+    #[test]
+    fn prebind_failure_preserves_existing_dcsbios_config_and_listener() {
+        let blocker = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupy UDP port");
+        let occupied_port = blocker.local_addr().expect("local addr").port();
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: 5010,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_port: occupied_port,
+            ..previous.clone()
+        };
+        let state = RuntimeState::new();
+        *lock_or_recover(&state.config) = previous.clone();
+        *lock_or_recover(&state.listener) = Some(ListenerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            join: None,
+        });
+
+        let error = prepare_export_listener_rebind(&state, &next)
+            .expect_err("pre-bind on an occupied port must fail");
+        assert!(error.contains("Failed to rebind"), "{error}");
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        assert!(lock_or_recover(&state.listener).is_some());
+
+        let command_only = DcsBiosConnectionConfig {
+            command_port: 7779,
+            ..previous.clone()
+        };
+        assert!(prepare_export_listener_rebind(&state, &command_only)
+            .expect("command-only changes must not rebind")
+            .is_none());
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        drop(blocker);
+    }
+
+    #[test]
+    fn same_port_export_host_rebind_succeeds_after_closing_previous_socket() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let multicast = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let restore_called = Arc::new(AtomicBool::new(false));
+        let restore_called_for_closure = restore_called.clone();
+        let (binding, ()) = rebind_export_socket_same_port(
+            &previous,
+            &multicast,
+            move || drop(active),
+            || Ok(()),
+            move |_| {
+                restore_called_for_closure.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("same-port unicast to multicast switch must succeed");
+        assert!(!restore_called.load(Ordering::Relaxed));
+        assert_eq!(binding.bind_addr.port(), port);
+        assert_eq!(
+            binding.multicast_group,
+            Some("239.255.50.10".parse::<Ipv4Addr>().unwrap())
+        );
+
+        let second_multicast = DcsBiosConnectionConfig {
+            export_host: "239.255.50.11".to_string(),
+            ..multicast.clone()
+        };
+        let (binding, ()) = rebind_export_socket_same_port(
+            &multicast,
+            &second_multicast,
+            move || drop(binding),
+            || Ok(()),
+            |_| Err("previous listener must not be restored on success".to_string()),
+        )
+        .expect("same-port multicast group switch must succeed");
+        assert_eq!(
+            binding.multicast_group,
+            Some("239.255.50.11".parse::<Ipv4Addr>().unwrap())
+        );
+        assert_eq!(binding.bind_addr.port(), port);
+    }
+
+    #[test]
+    fn same_port_rebind_bind_failure_restores_previous_config_and_listener() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let state = Arc::new(RuntimeState::new());
+        *lock_or_recover(&state.config) = previous.clone();
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let blocker_slot = Arc::new(Mutex::new(None));
+        let restore_slot = Arc::new(Mutex::new(None));
+        let blocker_for_stop = blocker_slot.clone();
+        let blocker_for_restore = blocker_slot.clone();
+        let restore_slot_for_closure = restore_slot.clone();
+        let persist_called = Arc::new(AtomicBool::new(false));
+        let persist_called_for_closure = persist_called.clone();
+        let state_for_persist = state.clone();
+        let next_for_persist = next.clone();
+
+        let result: Result<(BoundExportSocket, ()), String> = rebind_export_socket_same_port(
+            &previous,
+            &next,
+            move || {
+                drop(active);
+                *lock_or_recover(&blocker_for_stop) =
+                    Some(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("block port"));
+            },
+            move || {
+                persist_called_for_closure.store(true, Ordering::Relaxed);
+                *lock_or_recover(&state_for_persist.config) = next_for_persist.clone();
+                Ok(())
+            },
+            move |previous_config| {
+                *lock_or_recover(&blocker_for_restore) = None;
+                let restored = bind_export_socket(previous_config)?;
+                *lock_or_recover(&restore_slot_for_closure) = Some(restored);
+                Ok(())
+            },
+        );
+        let error = result.expect_err("new bind failure must restore old config");
+        assert!(error.contains("Failed to rebind"), "{error}");
+        assert!(!persist_called.load(Ordering::Relaxed));
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        let restored = lock_or_recover(&restore_slot);
+        assert_eq!(
+            restored.as_ref().map(|binding| binding.bind_addr.port()),
+            Some(port)
+        );
+    }
+
+    #[test]
+    fn same_port_rebind_persistence_failure_restores_previous_config_and_listener() {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("reserve UDP port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+        let previous = DcsBiosConnectionConfig {
+            export_host: "127.0.0.1".to_string(),
+            export_port: port,
+            ..DcsBiosConnectionConfig::default()
+        };
+        let next = DcsBiosConnectionConfig {
+            export_host: "239.255.50.10".to_string(),
+            ..previous.clone()
+        };
+        let state = RuntimeState::new();
+        *lock_or_recover(&state.config) = previous.clone();
+        let active = bind_export_socket(&previous).expect("bind active socket");
+        let restore_slot = Arc::new(Mutex::new(None));
+        let restore_slot_for_closure = restore_slot.clone();
+
+        let result: Result<(BoundExportSocket, ()), String> = rebind_export_socket_same_port(
+            &previous,
+            &next,
+            move || drop(active),
+            || Err("disk full".to_string()),
+            move |previous_config| {
+                let restored = bind_export_socket(previous_config)?;
+                *lock_or_recover(&restore_slot_for_closure) = Some(restored);
+                Ok(())
+            },
+        );
+        let error = result.expect_err("persistence failure must roll back");
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(*lock_or_recover(&state.config), previous);
+        let restored = lock_or_recover(&restore_slot);
+        assert_eq!(
+            restored.as_ref().map(|binding| binding.bind_addr.port()),
+            Some(port)
+        );
+    }
+
+    #[test]
+    fn sanitize_endpoints_applies_default_baud_rate_and_trims_fields() {
         let endpoints = sanitize_device_endpoints(vec![DeviceEndpointConfig {
-            id: "serial-1".to_string(),
-            name: "Serial".to_string(),
+            id: " serial-1 ".to_string(),
+            name: " Serial ".to_string(),
             transport: DeviceEndpointTransport::Serial,
-            address: "COM3".to_string(),
+            address: " COM3 ".to_string(),
             enabled: true,
             baud_rate: 0,
             role_hint: EndpointRoleHint::Auto,
         }]);
 
         assert_eq!(endpoints[0].baud_rate, DEFAULT_DEVICE_ENDPOINT_BAUD_RATE);
+        assert_eq!(endpoints[0].id, "serial-1");
+        assert_eq!(endpoints[0].name, "Serial");
+        assert_eq!(endpoints[0].address, "COM3");
     }
 
     #[test]
@@ -5507,7 +3855,7 @@ mod tests {
             assigned_address: Some(2),
             device_kind: Some("Upper Panel DDI".to_string()),
             device_kind_id: Some("upper-panel-ddi".to_string()),
-            protocol_version: Some(1),
+            protocol_version: Some(hcp::APP_PROTOCOL_VERSION),
             device_id: Some("0123456789ABCDEF".to_string()),
             displays: Some(0),
             controls: Some(40),
@@ -5550,6 +3898,7 @@ mod tests {
                 gateway_id: Some(gateway.0.clone()),
                 gateway_display_name: Some(gateway.1.clone()),
                 is_root: false,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known_devices);
@@ -5584,6 +3933,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5594,6 +3944,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: false,
+                    last_control_seq: None,
                 },
             ),
         ]);
@@ -5615,6 +3966,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5625,6 +3977,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: false,
+                    last_control_seq: None,
                 },
             ),
             (
@@ -5635,6 +3988,7 @@ mod tests {
                     gateway_id: None,
                     gateway_display_name: None,
                     is_root: true,
+                    last_control_seq: None,
                 },
             ),
         ]);
@@ -5644,7 +3998,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(3),
             device_kind: DeviceKind::UpperPanelDdi,
-            protocol_version: 1,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: "device-a".to_string(),
             displays: 0,
             controls: 40,
@@ -5673,6 +4027,7 @@ mod tests {
                 gateway_id: None,
                 gateway_display_name: None,
                 is_root: true,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known_devices);
@@ -5686,7 +4041,7 @@ mod tests {
                 firmware_version: "0.1.0".to_string(),
                 assigned_address: Some(source_address),
                 device_kind: DeviceKind::UpperPanelDdi,
-                protocol_version: 1,
+                protocol_version: hcp::APP_PROTOCOL_VERSION,
                 device_id: "device-a".to_string(),
                 displays: 0,
                 controls: 20,
@@ -5725,6 +4080,7 @@ mod tests {
                         gateway_id: None,
                         gateway_display_name: None,
                         is_root: false,
+                        last_control_seq: None,
                     },
                 )
             })
@@ -5781,7 +4137,7 @@ mod tests {
             firmware_version: "0.1.0".to_string(),
             assigned_address: Some(2),
             device_kind: kind,
-            protocol_version: 1,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: id.to_string(),
             displays: 0,
             controls: 40,
@@ -5841,6 +4197,7 @@ mod tests {
                 gateway_id: None,
                 gateway_display_name: None,
                 is_root: true,
+                last_control_seq: None,
             },
         )]);
         let mut allocator = RuntimeAddressAllocator::from_known_devices(&known);
@@ -5909,7 +4266,7 @@ mod tests {
         let probe_thread =
             thread::spawn(move || probe_endpoint_root_device_on_port(port, &endpoint));
 
-        let mut serial_buffer = [0u8; 64];
+        let mut serial_buffer = [0u8; IMCP_SERIAL_READ_BUFFER_SIZE];
         let mut parser = CompatFrameParser::new();
         let mut requests_seen = 0;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -5953,7 +4310,7 @@ mod tests {
                 let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
                     device_id: 0x0059,
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 1,
+                    protocol_version: hcp::APP_PROTOCOL_VERSION,
                     firmware_version: hcp::Version {
                         major: 0,
                         minor: 1,
@@ -6033,7 +4390,7 @@ mod tests {
                     firmware_version: "1.2.3".to_string(),
                     assigned_address: Some(2),
                     device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: 1,
+                    protocol_version: hcp::APP_PROTOCOL_VERSION,
                     device_id: "1234".to_string(),
                     displays: 1,
                     controls: 40,
@@ -6060,7 +4417,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(assigned_address),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 1,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: device_id.to_string(),
             displays: 0,
             controls: 20,
@@ -6411,7 +4768,7 @@ mod tests {
             firmware_version: "1.0.0".to_string(),
             assigned_address: Some(4),
             device_kind: DeviceKind::ButtonPanel,
-            protocol_version: 1,
+            protocol_version: hcp::APP_PROTOCOL_VERSION,
             device_id: "0000000000001234".to_string(),
             displays: 0,
             controls: 20,
@@ -6847,6 +5204,55 @@ mod tests {
     }
 
     #[test]
+    fn dcsbios_memory_store_ignores_empty_updates() {
+        let memory = Arc::new(Mutex::new(DcsBiosMemoryStore::default()));
+        apply_dcsbios_memory_updates(
+            memory.clone(),
+            &[DcsBiosMemoryUpdate {
+                address: 0x1000,
+                data: Vec::new(),
+            }],
+        )
+        .expect("empty update must be a no-op");
+
+        let binding = memory.lock().unwrap();
+        assert!(binding.read_received(0x1000..=0x1000).is_none());
+    }
+
+    #[test]
+    fn dcs_bios_stream_decoder_reassembles_cross_datagram_records_into_memory() {
+        let mut decoder = dcs_bios::DcsBiosStreamDecoder::new();
+        let first = [0x55, 0x55, 0x55, 0x55, 0x00, 0x10, 0x04, 0x00, 0xAA, 0xBB];
+        let second = [0xCC, 0xDD];
+        let mut updates = decoder
+            .feed(&first)
+            .into_iter()
+            .filter_map(|event| match event {
+                DcsBiosStreamEvent::MemoryUpdate(update) => Some(update),
+                DcsBiosStreamEvent::FrameBoundary => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(updates.is_empty());
+        updates.extend(
+            decoder
+                .feed(&second)
+                .into_iter()
+                .filter_map(|event| match event {
+                    DcsBiosStreamEvent::MemoryUpdate(update) => Some(update),
+                    DcsBiosStreamEvent::FrameBoundary => None,
+                }),
+        );
+
+        let memory = Arc::new(Mutex::new(DcsBiosMemoryStore::default()));
+        apply_dcsbios_memory_updates(memory.clone(), &updates).expect("cross-datagram update");
+        let binding = memory.lock().unwrap();
+        assert_eq!(
+            binding.read_received(0x1000..=0x1003).expect("bytes"),
+            &[0xAA, 0xBB, 0xCC, 0xDD]
+        );
+    }
+
+    #[test]
     fn dcsbios_memory_read_rejects_unreceived_gap_bytes() {
         let memory = Arc::new(Mutex::new(DcsBiosMemoryStore::default()));
         apply_dcsbios_memory_updates(
@@ -6871,30 +5277,74 @@ mod tests {
         assert!(binding.read_received(0x2000..=0x2002).is_none());
     }
 
-    #[test]
-    fn validate_device_endpoints_rejects_duplicate_ids() {
-        let endpoints = vec![
-            DeviceEndpointConfig {
-                id: "serial-a".to_string(),
-                name: "A".to_string(),
-                transport: DeviceEndpointTransport::Serial,
-                address: "COM1".to_string(),
-                enabled: true,
-                baud_rate: DEFAULT_DEVICE_ENDPOINT_BAUD_RATE,
-                role_hint: EndpointRoleHint::Auto,
-            },
-            DeviceEndpointConfig {
-                id: "serial-a".to_string(),
-                name: "B".to_string(),
-                transport: DeviceEndpointTransport::Serial,
-                address: "COM2".to_string(),
-                enabled: true,
-                baud_rate: DEFAULT_DEVICE_ENDPOINT_BAUD_RATE,
-                role_hint: EndpointRoleHint::Auto,
-            },
-        ];
+    fn endpoint_for_validation(
+        id: &str,
+        name: &str,
+        address: &str,
+        baud_rate: u32,
+    ) -> DeviceEndpointConfig {
+        DeviceEndpointConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            transport: DeviceEndpointTransport::Serial,
+            address: address.to_string(),
+            enabled: true,
+            baud_rate,
+            role_hint: EndpointRoleHint::Auto,
+        }
+    }
 
-        assert!(validate_device_endpoints(&endpoints).is_err());
+    #[test]
+    fn validate_device_endpoints_rejects_invalid_identity_address_and_baud_rate() {
+        let duplicate_trimmed_ids = vec![
+            endpoint_for_validation(" serial-a ", "A", "COM1", 115_200),
+            endpoint_for_validation("serial-a", "B", "COM2", 115_200),
+        ];
+        assert!(validate_device_endpoints(&duplicate_trimmed_ids)
+            .expect_err("trimmed duplicate id")
+            .contains("Duplicate device endpoint id"));
+
+        for (label, endpoint) in [
+            (
+                "empty id",
+                endpoint_for_validation("  ", "A", "COM1", 115_200),
+            ),
+            (
+                "empty name",
+                endpoint_for_validation("serial-a", "  ", "COM1", 115_200),
+            ),
+            (
+                "empty address",
+                endpoint_for_validation("serial-a", "A", "  ", 115_200),
+            ),
+            (
+                "baud too low",
+                endpoint_for_validation("serial-a", "A", "COM1", 1_199),
+            ),
+            (
+                "baud too high",
+                endpoint_for_validation("serial-a", "A", "COM1", 4_000_001),
+            ),
+        ] {
+            assert!(
+                validate_device_endpoints(std::slice::from_ref(&endpoint)).is_err(),
+                "{label} must be rejected"
+            );
+        }
+
+        let duplicate_addresses = vec![
+            endpoint_for_validation("serial-a", "A", "COM1", 115_200),
+            endpoint_for_validation("serial-b", "B", " COM1 ", 115_200),
+        ];
+        assert!(validate_device_endpoints(&duplicate_addresses)
+            .expect_err("trimmed duplicate address")
+            .contains("Duplicate device endpoint address"));
+
+        let boundaries = vec![
+            endpoint_for_validation("serial-low", "Low", "COM1", 1_200),
+            endpoint_for_validation("serial-high", "High", "COM2", 4_000_000),
+        ];
+        assert!(validate_device_endpoints(&boundaries).is_ok());
     }
 
     #[test]

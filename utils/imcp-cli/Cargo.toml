@@ -14,3 +14,6 @@ imcp = { path = "../../imcp" }
 log = "0.4.28"
 serde_json = "1.0.145"
 serialport = "4.8.1"
+
+[lints]
+workspace = true

@@ -1,4 +1,11 @@
-use std::{io, net::TcpListener, sync::Arc};
+use std::{
+    io,
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use axum::Router;
 use imcp::parser::FrameParser;
@@ -21,6 +28,7 @@ use super::*;
 
 pub struct McpServerHandle {
     pub(super) cancel: CancellationToken,
+    exited: Arc<AtomicBool>,
     done: std::sync::mpsc::Receiver<()>,
 }
 
@@ -29,12 +37,37 @@ impl McpServerHandle {
         self.cancel.cancel();
         let _ = self.done.recv_timeout(std::time::Duration::from_secs(2));
     }
+
+    pub(super) fn is_running(&self) -> bool {
+        !self.exited.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for McpServerHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+fn classify_mcp_server_exit(cancelled: bool, serve_error: Option<String>) -> Option<String> {
+    if cancelled {
+        return None;
+    }
+    Some(match serve_error {
+        Some(error) => format!("MCP server failed: {error}"),
+        None => "MCP server exited unexpectedly.".to_string(),
+    })
+}
+
+fn mcp_abnormal_exit_message(
+    cancelled: bool,
+    serve_error: Option<String>,
+    current: Option<&McpServerHandle>,
+    exited: &Arc<AtomicBool>,
+) -> Option<String> {
+    let message = classify_mcp_server_exit(cancelled, serve_error)?;
+    let is_current = current.is_some_and(|handle| Arc::ptr_eq(&handle.exited, exited));
+    is_current.then_some(message)
 }
 
 #[derive(Clone)]
@@ -52,7 +85,7 @@ Use manager_snapshot for full AppSnapshot; manager_logs is logs only. \
 manager_devices returns cached discovery results; call manager_refresh_devices to rescan endpoints (restarts listeners). \
 manager_save_* tools replace entire arrays from the snapshot—partial patches are not supported. \
 manager_preview_adapter_profile validates without saving; manager_save_adapter_profile persists. \
-manager_save_dcsbios_config persists export/command settings and restarts serial endpoint listeners; it does not rebind the export UDP listener—after export host/port changes, call dcsbios_stop then dcsbios_start. \
+manager_save_dcsbios_config persists export/command settings, restarts serial endpoint listeners, and rebinds an active export UDP listener when export host or port changes. \
 manager_save_falcon_bms_config persists callback host/port; call falconbms_stop then falconbms_start to restart shared-memory polling. \
 Trace tools (dcsbios_recent_packets, imcp_recent_frames, hcp_recent_packets) poll in-memory rings (128 entries max) with sinceId; limit defaults to 50. \
 Use dcsbios_packet_read for full UDP payload bytes by trace id.";
@@ -92,20 +125,46 @@ impl ServerHandler for McpHandler {
     }
 }
 
+const BLOCKING_MCP_TOOLS: &[&str] = &[
+    "dcsbios_start",
+    "dcsbios_stop",
+    "dcsbios_send_command",
+    "manager_trigger_role_input",
+    "manager_save_dcsbios_config",
+    "manager_save_falcon_bms_config",
+    "falconbms_start",
+    "falconbms_stop",
+    "falconbms_send_callback",
+    "manager_save_endpoints",
+    "manager_save_role_assignments",
+    "manager_save_adapter_mappings",
+    "manager_save_adapter_profile",
+    "imcp_send",
+    "hcp_send",
+];
+
+fn is_blocking_tool(name: &str) -> bool {
+    BLOCKING_MCP_TOOLS.contains(&name)
+}
+
 impl McpHandler {
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value, String> {
+        if is_blocking_tool(name) {
+            let handler = self.clone();
+            let name = name.to_string();
+            return tokio::task::spawn_blocking(move || handler.dispatch_blocking(&name, args))
+                .await
+                .map_err(|error| format!("MCP tool task failed: {error}"))?;
+        }
         match name {
             "manager_snapshot" => to_value(self.state.snapshot()),
             "manager_logs" => to_value(
-                self.state
-                    .logs
-                    .lock()
-                    .unwrap()
+                lock_or_recover(&self.state.logs)
                     .iter()
                     .cloned()
                     .collect::<Vec<_>>(),
             ),
-            "manager_devices" => to_value(self.state.devices.lock().unwrap().clone()),
+            "manager_devices" => to_value(lock_or_recover(&self.state.devices).clone()),
             "manager_scan_serial_ports" => {
                 to_value(scan_serial_ports_inner(self.state.clone()).await?)
             }
@@ -124,12 +183,12 @@ impl McpHandler {
             }
             "dcsbios_recent_packets" => {
                 let (since_id, limit) = trace_query(&args)?;
-                let entries = self.state.dcs_packet_trace.lock().unwrap();
+                let entries = lock_or_recover(&self.state.dcs_packet_trace);
                 to_value(recent_trace(&entries, since_id, limit, |_| true))
             }
             "dcsbios_packet_read" => {
                 let id: u64 = field(&args, "id")?;
-                let entries = self.state.dcs_packet_trace.lock().unwrap();
+                let entries = lock_or_recover(&self.state.dcs_packet_trace);
                 let packet = entries
                     .iter()
                     .find(|packet| packet.id == id)
@@ -139,8 +198,12 @@ impl McpHandler {
                 )
             }
             "dcsbios_status" => to_value(
-                json!({"config": self.state.config.lock().unwrap().clone(), "status": self.state.status.lock().unwrap().clone()}),
+                json!({"config": lock_or_recover(&self.state.config).clone(), "status": lock_or_recover(&self.state.status).clone()}),
             ),
+            "falconbms_status" => to_value(json!({
+                "config": lock_or_recover(&self.state.falcon_bms_config).clone(),
+                "status": lock_or_recover(&self.state.falcon_bms_status).clone()
+            })),
             "dcsbios_memory_read" => {
                 let address: u16 = field(&args, "address")?;
                 let length: u16 = field(&args, "length")?;
@@ -150,31 +213,87 @@ impl McpHandler {
                 let end = address
                     .checked_add(length - 1)
                     .ok_or("memory range exceeds 0xFFFF")?;
-                let memory = self
-                    .state
-                    .dcsbios_memory
-                    .lock()
-                    .map_err(|_| "DCS-BIOS memory lock failed")?;
+                let memory = lock_or_recover(&self.state.dcsbios_memory);
                 let bytes = memory
                     .read_received(address..=end)
                     .ok_or("memory range has not been received")?;
                 Ok(json!({"address":address,"length":length,"hex":hex_encode(bytes)}))
             }
+            "manager_refresh_devices" => {
+                to_value(refresh_devices(self.app.clone(), self.state.clone()).await?)
+            }
+            "hcp_encode" => {
+                let kind: String = field(&args, "kind")?;
+                let packet = args.get("packet").ok_or("packet is required")?.clone();
+                Ok(json!({"hex":hex_encode(&encode_hcp(&kind, packet)?)}))
+            }
+            "hcp_decode" => decode_hcp(&field::<String>(&args, "hex")?),
+            "imcp_encode" => {
+                let frame = parse_frame(&args)?;
+                Ok(json!({"hex":encode_frame_hex(&frame)?}))
+            }
+            "imcp_decode" => {
+                let bytes = hex_decode(&field::<String>(&args, "hex")?)?;
+                let mut rx = [0u8; 512];
+                let mut decoded = [0u8; 256];
+                let mut parser = FrameParser::new(&mut rx, &mut decoded);
+                parser
+                    .write_data(&bytes)
+                    .map_err(|error| format!("IMCP parse failed: {error:?}"))?;
+                let frame = parser
+                    .next_frame()
+                    .ok_or("no complete IMCP frame")?
+                    .map_err(|error| format!("IMCP decode failed: {error:?}"))?;
+                if parser.next_frame().is_some() {
+                    return Err("expected exactly one IMCP frame".into());
+                }
+                Ok(frame_json(&frame))
+            }
+            "imcp_recent_frames" => {
+                let (since_id, limit) = trace_query(&args)?;
+                let endpoint_id = args
+                    .get("endpointId")
+                    .map(|_| field::<String>(&args, "endpointId"))
+                    .transpose()?;
+                let entries = lock_or_recover(&self.state.imcp_frame_trace);
+                to_value(recent_trace(&entries, since_id, limit, |entry| {
+                    endpoint_id
+                        .as_ref()
+                        .is_none_or(|id| entry.endpoint_id == *id)
+                }))
+            }
+            "hcp_recent_packets" => {
+                let (since_id, limit) = trace_query(&args)?;
+                let endpoint_id = args
+                    .get("endpointId")
+                    .map(|_| field::<String>(&args, "endpointId"))
+                    .transpose()?;
+                let entries = lock_or_recover(&self.state.imcp_frame_trace);
+                to_value(recent_trace(&entries, since_id, limit, |entry| {
+                    entry.hcp.is_some()
+                        && endpoint_id
+                            .as_ref()
+                            .is_none_or(|id| entry.endpoint_id == *id)
+                }))
+            }
+            _ => Err(format!("Unknown MCP tool: {name}")),
+        }
+    }
+
+    fn dispatch_blocking(&self, name: &str, args: Value) -> Result<Value, String> {
+        match name {
             "dcsbios_start" => {
                 self.state.start_listener(self.app.clone())?;
-                to_value(self.state.status.lock().unwrap().clone())
+                to_value(lock_or_recover(&self.state.status).clone())
             }
             "dcsbios_stop" => {
                 self.state.stop_listener(&self.app);
-                to_value(self.state.status.lock().unwrap().clone())
+                to_value(lock_or_recover(&self.state.status).clone())
             }
             "dcsbios_send_command" => {
                 let request: DcsBiosCommandRequest = parse(args)?;
                 let transport = send_dcsbios_command_inner(&self.app, &self.state, request)?;
                 Ok(json!({"sent":true,"appliedInDcs":null,"transport":transport}))
-            }
-            "manager_refresh_devices" => {
-                to_value(refresh_devices(self.app.clone(), self.state.clone()).await?)
             }
             "manager_trigger_role_input" => {
                 let request: RoleInputTriggerRequest = parse(args)?;
@@ -190,17 +309,13 @@ impl McpHandler {
                 update_falcon_bms_config_inner(&self.app, &self.state, config)?;
                 to_value(self.state.snapshot())
             }
-            "falconbms_status" => to_value(json!({
-                "config": self.state.falcon_bms_config.lock().unwrap().clone(),
-                "status": self.state.falcon_bms_status.lock().unwrap().clone()
-            })),
             "falconbms_start" => {
                 self.state.start_falcon_bms_listener(self.app.clone())?;
-                to_value(self.state.falcon_bms_status.lock().unwrap().clone())
+                to_value(lock_or_recover(&self.state.falcon_bms_status).clone())
             }
             "falconbms_stop" => {
                 self.state.stop_falcon_bms_listener(&self.app);
-                to_value(self.state.falcon_bms_status.lock().unwrap().clone())
+                to_value(lock_or_recover(&self.state.falcon_bms_status).clone())
             }
             "falconbms_send_callback" => {
                 let callback: String = field(&args, "callback")?;
@@ -236,28 +351,12 @@ impl McpHandler {
                 save_adapter_profile_inner(&self.app, &self.state, request)?;
                 to_value(self.state.snapshot())
             }
-            "hcp_encode" => {
-                let kind: String = field(&args, "kind")?;
-                let packet = args.get("packet").ok_or("packet is required")?.clone();
-                Ok(json!({"hex":hex_encode(&encode_hcp(&kind, packet)?)}))
-            }
-            "hcp_decode" => {
-                let bytes = hex_decode(&field::<String>(&args, "hex")?)?;
-                to_value(
-                    hcp::decode_app_packet(&bytes)
-                        .map_err(|error| format!("HCP decode failed: {error:?}"))?,
-                )
-            }
             "hcp_send" => {
                 let device_id: String = field(&args, "deviceId")?;
                 let kind: String = field(&args, "kind")?;
                 let packet = args.get("packet").ok_or("packet is required")?.clone();
                 let payload = encode_hcp(&kind, packet)?;
-                let device = self
-                    .state
-                    .devices
-                    .lock()
-                    .unwrap()
+                let device = lock_or_recover(&self.state.devices)
                     .iter()
                     .find(|item| {
                         item.id == device_id || item.device_id.as_deref() == Some(&device_id)
@@ -279,73 +378,19 @@ impl McpHandler {
                     IMCP_MASTER_ADDRESS,
                     frame_payload,
                 );
-                self.write_frame(&device.endpoint_id, frame).await
-            }
-            "imcp_encode" => {
-                let frame = parse_frame(&args)?;
-                Ok(json!({"hex":encode_frame_hex(&frame)?}))
-            }
-            "imcp_decode" => {
-                let bytes = hex_decode(&field::<String>(&args, "hex")?)?;
-                let mut rx = [0u8; 512];
-                let mut decoded = [0u8; 256];
-                let mut parser = FrameParser::new(&mut rx, &mut decoded);
-                parser
-                    .write_data(&bytes)
-                    .map_err(|error| format!("IMCP parse failed: {error:?}"))?;
-                let frame = parser
-                    .next_frame()
-                    .ok_or("no complete IMCP frame")?
-                    .map_err(|error| format!("IMCP decode failed: {error:?}"))?;
-                if parser.next_frame().is_some() {
-                    return Err("expected exactly one IMCP frame".into());
-                }
-                Ok(frame_json(&frame))
+                self.write_frame(&device.endpoint_id, frame)
             }
             "imcp_send" => {
                 let endpoint_id: String = field(&args, "endpointId")?;
                 let frame = parse_frame(args.get("frame").ok_or("frame is required")?)?;
-                self.write_frame(&endpoint_id, frame).await
-            }
-            "imcp_recent_frames" => {
-                let (since_id, limit) = trace_query(&args)?;
-                let endpoint_id = args
-                    .get("endpointId")
-                    .map(|_| field::<String>(&args, "endpointId"))
-                    .transpose()?;
-                let entries = self.state.imcp_frame_trace.lock().unwrap();
-                to_value(recent_trace(&entries, since_id, limit, |entry| {
-                    endpoint_id
-                        .as_ref()
-                        .is_none_or(|id| entry.endpoint_id == *id)
-                }))
-            }
-            "hcp_recent_packets" => {
-                let (since_id, limit) = trace_query(&args)?;
-                let endpoint_id = args
-                    .get("endpointId")
-                    .map(|_| field::<String>(&args, "endpointId"))
-                    .transpose()?;
-                let entries = self.state.imcp_frame_trace.lock().unwrap();
-                to_value(recent_trace(&entries, since_id, limit, |entry| {
-                    entry.hcp.is_some()
-                        && endpoint_id
-                            .as_ref()
-                            .is_none_or(|id| entry.endpoint_id == *id)
-                }))
+                self.write_frame(&endpoint_id, frame)
             }
             _ => Err(format!("Unknown MCP tool: {name}")),
         }
     }
 
-    async fn write_frame(&self, endpoint_id: &str, frame: Frame) -> Result<Value, String> {
-        let endpoint_id = endpoint_id.to_string();
-        let state = self.state.clone();
-        let result =
-            tokio::task::spawn_blocking(move || state.send_endpoint_frame(&endpoint_id, frame))
-                .await
-                .map_err(|error| format!("IMCP write task failed: {error}"))?;
-        result?;
+    fn write_frame(&self, endpoint_id: &str, frame: Frame) -> Result<Value, String> {
+        self.state.send_endpoint_frame(endpoint_id, frame)?;
         self.state
             .push_log(&self.app, "SUCCESS", "mcp", "Wrote IMCP frame to endpoint.");
         Ok(json!({"written":true,"acknowledged":null,"appliedByDevice":null}))
@@ -430,6 +475,13 @@ fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
                 .map_err(|_| format!("invalid hex at position {index}"))
         })
         .collect()
+}
+
+fn decode_hcp(value: &str) -> Result<Value, String> {
+    let bytes = hex_decode(value)?;
+    to_value(
+        hcp::decode_app_packet(&bytes).map_err(|error| format!("HCP decode failed: {error:?}"))?,
+    )
 }
 
 fn encode_hcp(kind: &str, packet: Value) -> Result<Vec<u8>, String> {
@@ -577,7 +629,7 @@ fn tool_catalog() -> Vec<Tool> {
     );
     add!(
         "manager_save_dcsbios_config",
-        "Persist DCS-BIOS export and command settings; restarts serial endpoint listeners; use dcsbios_stop/start to rebind export UDP; returns AppSnapshot",
+        "Persist DCS-BIOS export and command settings; restarts serial endpoint listeners and rebinds an active export UDP listener when host or port changes; returns AppSnapshot",
         json!({"config":dcs_config}),
         &["config"]
     );
@@ -761,9 +813,16 @@ pub fn start(
     let listener = bind_listener(port)?;
     let cancel = CancellationToken::new();
     let cancel_for_server = cancel.clone();
+    let cancel_for_shutdown = cancel.clone();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_for_task = exited.clone();
     let (done_sender, done) = std::sync::mpsc::channel();
+    let (setup_sender, setup_receiver) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let config = server_config(port, cancel.child_token());
-    let handler = McpHandler { app, state };
+    let handler = McpHandler {
+        app: app.clone(),
+        state: state.clone(),
+    };
     let service = StreamableHttpService::new(
         move || Ok::<_, io::Error>(handler.clone()),
         LocalSessionManager::default().into(),
@@ -771,23 +830,57 @@ pub fn start(
     );
     tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => listener,
+            Ok(listener) => {
+                let _ = setup_sender.send(Ok(()));
+                listener
+            }
             Err(error) => {
-                eprintln!("MCP listener setup failed: {error}");
+                let _ = setup_sender.send(Err(format!("MCP listener setup failed: {error}")));
+                exited_for_task.store(true, Ordering::Release);
                 let _ = done_sender.send(());
                 return;
             }
         };
         let router = Router::new().nest_service("/mcp", service);
-        if let Err(error) = axum::serve(listener, router)
-            .with_graceful_shutdown(cancel_for_server.cancelled_owned())
-            .await
-        {
-            eprintln!("MCP server failed: {error}");
+        let serve_result = axum::serve(listener, router)
+            .with_graceful_shutdown(cancel_for_shutdown.cancelled_owned())
+            .await;
+        let serve_error = serve_result.err().map(|error| error.to_string());
+        let current = lock_or_recover(&state.mcp_server);
+        let abnormal_exit = mcp_abnormal_exit_message(
+            cancel_for_server.is_cancelled(),
+            serve_error,
+            current.as_ref(),
+            &exited_for_task,
+        );
+        if let Some(message) = abnormal_exit {
+            state.set_mcp_status(
+                &app,
+                McpStatus {
+                    state: "error".to_string(),
+                    url: None,
+                    error: Some(message.clone()),
+                },
+            );
+            state.push_log(&app, "ERROR", "mcp", &message);
         }
+        drop(current);
+        exited_for_task.store(true, Ordering::Release);
         let _ = done_sender.send(());
     });
-    Ok(McpServerHandle { cancel, done })
+    match setup_receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            cancel.cancel();
+            return Err(format!("MCP listener setup timed out: {error}"));
+        }
+    }
+    Ok(McpServerHandle {
+        cancel,
+        exited,
+        done,
+    })
 }
 
 fn bind_listener(port: u16) -> Result<TcpListener, String> {
@@ -1077,6 +1170,120 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_handle_reports_running_and_exited_state() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let (_sender, done) = std::sync::mpsc::channel();
+        let handle = McpServerHandle {
+            cancel: CancellationToken::new(),
+            exited: exited.clone(),
+            done,
+        };
+        assert!(handle.is_running());
+        exited.store(true, Ordering::Release);
+        assert!(!handle.is_running());
+    }
+
+    #[test]
+    fn mcp_abnormal_exit_ignores_cancelled_and_replaced_handles() {
+        let active_exited = Arc::new(AtomicBool::new(false));
+        let replaced_exited = Arc::new(AtomicBool::new(false));
+        let (_active_sender, active_done) = std::sync::mpsc::channel();
+        let active_handle = McpServerHandle {
+            cancel: CancellationToken::new(),
+            exited: active_exited.clone(),
+            done: active_done,
+        };
+        let (_replaced_sender, replaced_done) = std::sync::mpsc::channel();
+        let replaced_handle = McpServerHandle {
+            cancel: CancellationToken::new(),
+            exited: replaced_exited.clone(),
+            done: replaced_done,
+        };
+        let mut status = McpStatus {
+            state: "listening".to_string(),
+            url: Some("http://127.0.0.1:8765/mcp".to_string()),
+            error: None,
+        };
+        let apply_abnormal_exit = |decision: Option<String>, status: &mut McpStatus| {
+            if let Some(message) = decision {
+                *status = McpStatus {
+                    state: "error".to_string(),
+                    url: None,
+                    error: Some(message),
+                };
+            }
+        };
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(
+                true,
+                Some("cancelled".to_string()),
+                Some(&active_handle),
+                &active_exited,
+            ),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(
+                false,
+                Some("old task".to_string()),
+                Some(&replaced_handle),
+                &active_exited,
+            ),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        apply_abnormal_exit(
+            mcp_abnormal_exit_message(false, None, None, &replaced_exited),
+            &mut status,
+        );
+        assert_eq!(status.state, "listening");
+
+        assert_eq!(
+            mcp_abnormal_exit_message(
+                false,
+                Some("boom".to_string()),
+                Some(&active_handle),
+                &active_exited
+            ),
+            Some("MCP server failed: boom".to_string())
+        );
+        assert_eq!(
+            mcp_abnormal_exit_message(false, None, Some(&active_handle), &active_exited),
+            Some("MCP server exited unexpectedly.".to_string())
+        );
+        assert_eq!(classify_mcp_server_exit(true, None), None);
+    }
+
+    #[test]
+    fn blocking_mcp_tools_are_offloaded() {
+        for name in [
+            "dcsbios_start",
+            "dcsbios_stop",
+            "dcsbios_send_command",
+            "manager_trigger_role_input",
+            "manager_save_dcsbios_config",
+            "manager_save_falcon_bms_config",
+            "falconbms_start",
+            "falconbms_stop",
+            "falconbms_send_callback",
+            "manager_save_endpoints",
+            "manager_save_role_assignments",
+            "manager_save_adapter_mappings",
+            "manager_save_adapter_profile",
+            "imcp_send",
+            "hcp_send",
+        ] {
+            assert!(is_blocking_tool(name), "{name} should use spawn_blocking");
+        }
+        assert!(!is_blocking_tool("manager_snapshot"));
+        assert!(!is_blocking_tool("imcp_encode"));
+    }
+
+    #[test]
     fn tool_catalog_has_unique_names() {
         let tools = tool_catalog();
         let names: std::collections::HashSet<_> =
@@ -1120,7 +1327,7 @@ mod tests {
             ),
             (
                 "manager_save_dcsbios_config",
-                ["serial endpoint", "dcsbios_stop"],
+                ["serial endpoint", "rebinds an active export UDP listener"],
             ),
             ("manager_trigger_role_input", ["action count", "DCS-BIOS"]),
             ("dcsbios_send_command", ["rawCommand", "does not confirm"]),
@@ -1181,6 +1388,41 @@ mod tests {
         });
         let bytes = encode_hcp("set", serde_json::to_value(&packet).unwrap()).unwrap();
         assert_eq!(hcp::decode_set_packet(&bytes).unwrap(), packet);
+    }
+
+    #[test]
+    fn hcp_decode_rejects_v1_envelope() {
+        let packet = AppPacketKind::ControlEvent(ControlEvent {
+            seq: 0,
+            control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+            event: ControlValue::RequestDeviceHello,
+        });
+        let mut bytes = encode_set_packet(&packet).unwrap().to_vec();
+        bytes[0] = 1;
+        let error = decode_hcp(&hex_encode(&bytes)).expect_err("v1 envelope must be rejected");
+        assert!(error.contains("UnsupportedVersion(1)"), "{error}");
+    }
+
+    #[test]
+    fn hcp_encode_rejects_device_hello_protocol_version_1() {
+        let packet = AppPacketKind::DeviceHello(hcp::DeviceHello {
+            device_id: 1,
+            device_kind: DeviceKind::UpperPanelDdi,
+            protocol_version: 1,
+            firmware_version: hcp::Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            capabilities: hcp::Capabilities {
+                displays: 0,
+                controls: 1,
+                features: 0,
+            },
+        });
+        let error = encode_hcp("set", serde_json::to_value(&packet).unwrap())
+            .expect_err("v1 DeviceHello must be rejected");
+        assert!(error.contains("UnsupportedVersion(1)"), "{error}");
     }
 
     #[test]

@@ -189,7 +189,7 @@ export default function ManagerTabs() {
                     <Tabs.Content
                         key={tab.id}
                         value={tab.id}
-                        forceMount={tab.id === 'mapping' ? true : undefined}
+                        forceMount
                         className="h-full data-[state=inactive]:hidden focus:outline-none"
                     >
                         {tab.content}

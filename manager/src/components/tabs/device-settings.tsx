@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Cable, Cpu, Plus, RefreshCw, Trash2, Waypoints } from "lucide-react";
 
 import { ManagerHelpTip, LabelWithHelp } from "@/components/help-tip";
@@ -25,7 +25,7 @@ type DeviceSettingsProps = {
   busyAction: string | null;
   onRefresh: () => Promise<void>;
   onScanSerialPorts: () => Promise<void>;
-  onSaveEndpoints: (deviceEndpoints: DeviceEndpointConfig[]) => Promise<void>;
+  onSaveEndpoints: (deviceEndpoints: DeviceEndpointConfig[]) => Promise<string | null>;
   onSaveDeviceRoleAssignments: (deviceRoleAssignments: DeviceRoleAssignment[]) => Promise<boolean>;
 };
 
@@ -49,6 +49,33 @@ const roleHintLabels: Record<EndpointRoleHint, string> = {
 
 const baudRateOptions = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
+function serializeCanonicalEndpoints(endpoints: DeviceEndpointConfig[]): string {
+  return JSON.stringify(
+    endpoints.map((endpoint) => ({
+      id: endpoint.id.trim(),
+      name: endpoint.name.trim(),
+      transport: endpoint.transport,
+      address: endpoint.address.trim(),
+      enabled: endpoint.enabled,
+      baudRate: endpoint.baudRate === 0 ? 115200 : endpoint.baudRate,
+      roleHint: endpoint.roleHint,
+    })),
+  );
+}
+
+function deviceStateBadgeClass(state: string): string {
+  switch (state) {
+    case "connected":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "reconnecting":
+      return "border-amber-200 bg-amber-50 text-amber-700";
+    case "error":
+      return "border-red-200 bg-red-50 text-red-700";
+    default:
+      return "border-gray-200 bg-gray-100 text-gray-700";
+  }
+}
+
 const DeviceSettings = ({
   devices,
   deviceEndpoints,
@@ -65,9 +92,69 @@ const DeviceSettings = ({
 }: DeviceSettingsProps) => {
   const [draftEndpoints, setDraftEndpoints] = useState<DeviceEndpointConfig[]>(deviceEndpoints);
   const [newEndpoint, setNewEndpoint] = useState<EndpointDraft>(defaultDraft);
+  const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
+  const [isSavingEndpoints, setIsSavingEndpoints] = useState(false);
+  const lastSyncedEndpointsRef = useRef(serializeCanonicalEndpoints(deviceEndpoints));
+  const draftEndpointsRef = useRef(serializeCanonicalEndpoints(deviceEndpoints));
+  const saveRequestIdRef = useRef(0);
+  const inFlightSavesRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    setDraftEndpoints(deviceEndpoints);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runSaveEndpoints = useCallback(
+    async (endpoints: DeviceEndpointConfig[]) => {
+      const requestId = ++saveRequestIdRef.current;
+      inFlightSavesRef.current += 1;
+      setIsSavingEndpoints(true);
+      try {
+        let error: string | null;
+        try {
+          error = await onSaveEndpoints(endpoints);
+        } catch (saveError) {
+          error = String(saveError);
+        }
+        if (!mountedRef.current || saveRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (error) {
+          setAutoSaveError(error);
+        } else {
+          setAutoSaveError(null);
+        }
+      } finally {
+        inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+        if (mountedRef.current) {
+          setIsSavingEndpoints(inFlightSavesRef.current > 0);
+        }
+      }
+    },
+    [onSaveEndpoints],
+  );
+
+  useEffect(() => {
+    draftEndpointsRef.current = serializeCanonicalEndpoints(draftEndpoints);
+  }, [draftEndpoints]);
+
+  useEffect(() => {
+    const serialized = serializeCanonicalEndpoints(deviceEndpoints);
+    if (serialized === lastSyncedEndpointsRef.current) {
+      return;
+    }
+    lastSyncedEndpointsRef.current = serialized;
+    const currentDraftSerialized = draftEndpointsRef.current;
+    if (serialized !== currentDraftSerialized) {
+      saveRequestIdRef.current += 1;
+      setAutoSaveError(null);
+      setDraftEndpoints(deviceEndpoints);
+    } else if (inFlightSavesRef.current === 0) {
+      setAutoSaveError(null);
+    }
   }, [deviceEndpoints]);
 
   useEffect(() => {
@@ -75,7 +162,8 @@ const DeviceSettings = ({
   }, [onScanSerialPorts]);
 
   const hasUnsavedChanges = useMemo(
-    () => JSON.stringify(draftEndpoints) !== JSON.stringify(deviceEndpoints),
+    () =>
+      serializeCanonicalEndpoints(draftEndpoints) !== serializeCanonicalEndpoints(deviceEndpoints),
     [deviceEndpoints, draftEndpoints],
   );
   const registeredAddresses = useMemo(
@@ -89,29 +177,38 @@ const DeviceSettings = ({
   const isNewEndpointDuplicate = registeredAddresses.has(newEndpoint.address.trim());
 
   useEffect(() => {
-    if (!hasUnsavedChanges) {
+    if (!hasUnsavedChanges || autoSaveError) {
       return;
     }
 
+    let cancelled = false;
     const timeoutId = window.setTimeout(() => {
-      void onSaveEndpoints(draftEndpoints);
+      if (cancelled) {
+        return;
+      }
+      void runSaveEndpoints(draftEndpoints);
     }, 400);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [draftEndpoints, hasUnsavedChanges, onSaveEndpoints]);
+  }, [autoSaveError, draftEndpoints, hasUnsavedChanges, runSaveEndpoints]);
 
   const updateEndpoint = (
     endpointId: string,
     updater: (endpoint: DeviceEndpointConfig) => DeviceEndpointConfig,
   ) => {
+    saveRequestIdRef.current += 1;
+    setAutoSaveError(null);
     setDraftEndpoints((current) =>
       current.map((endpoint) => (endpoint.id === endpointId ? updater(endpoint) : endpoint)),
     );
   };
 
   const removeEndpoint = (endpointId: string) => {
+    saveRequestIdRef.current += 1;
+    setAutoSaveError(null);
     setDraftEndpoints((current) => current.filter((endpoint) => endpoint.id !== endpointId));
   };
 
@@ -143,6 +240,8 @@ const DeviceSettings = ({
       return;
     }
 
+    saveRequestIdRef.current += 1;
+    setAutoSaveError(null);
     setDraftEndpoints((current) => [
       ...current,
       {
@@ -187,7 +286,7 @@ const DeviceSettings = ({
                 type="button"
                 onClick={() => void onScanSerialPorts()}
                 disabled={isScanningSerialPorts}
-                className="inline-flex items-center gap-2 rounded-md border border-blue-300 bg-blue-50 px-5 py-2.5 text-sm font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md border border-blue-300 bg-blue-50 px-5 py-2.5 text-sm font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw size={16} />
                 {isScanningSerialPorts ? "走査中…" : "COM ポートを再走査"}
@@ -196,13 +295,31 @@ const DeviceSettings = ({
                 type="button"
                 onClick={() => void onRefresh()}
                 disabled={busyAction !== null}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw size={16} />
                 登録済みデバイスを再読込
               </button>
             </div>
           </div>
+
+          {autoSaveError && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="mt-4 flex flex-col gap-3 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span>自動保存に失敗しました: {autoSaveError}</span>
+              <button
+                type="button"
+                onClick={() => void runSaveEndpoints(draftEndpoints)}
+                disabled={isSavingEndpoints || busyAction === "save-device-endpoints"}
+                className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                再試行
+              </button>
+            </div>
+          )}
 
           <div className="mt-6 border-t border-gray-200 pt-6">
             <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-800">
@@ -222,7 +339,7 @@ const DeviceSettings = ({
                     key={candidate.portName}
                     type="button"
                     onClick={() => selectCandidate(candidate)}
-                    className="rounded-md border border-gray-200 bg-gray-50 p-4 text-left text-sm transition hover:border-blue-400 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-blue-500"
+                    className="rounded-md border border-gray-200 bg-gray-50 p-4 text-left text-sm transition hover:border-blue-400 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     aria-label={`${candidate.deviceName} (${candidate.portName}) を接続先に入力`}
                   >
                     <span className="block font-medium text-gray-800">{candidate.deviceName}</span>
@@ -249,7 +366,7 @@ const DeviceSettings = ({
                   setNewEndpoint((current) => ({ ...current, name: event.target.value }))
                 }
                 placeholder="Upper hub"
-                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500"
+                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
             </label>
             <label className="flex flex-col gap-2 text-sm text-gray-700">
@@ -261,7 +378,7 @@ const DeviceSettings = ({
                   setNewEndpoint((current) => ({ ...current, address: event.target.value }))
                 }
                 placeholder="/dev/ttys001 または COM3"
-                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500"
+                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
               {isNewEndpointDuplicate && (
                 <span className="text-xs text-red-700">この COM ポートは登録済みです。</span>
@@ -277,7 +394,7 @@ const DeviceSettings = ({
                     baudRate: Number(event.target.value) || 115200,
                   }))
                 }
-                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500"
+                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 {baudRateOptions.map((baudRate) => (
                   <option key={baudRate} value={baudRate}>
@@ -296,7 +413,7 @@ const DeviceSettings = ({
                     roleHint: event.target.value as EndpointRoleHint,
                   }))
                 }
-                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500"
+                className="rounded-md border border-gray-300 px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <option value="auto">自動</option>
                 <option value="direct-device">直結デバイス</option>
@@ -310,6 +427,7 @@ const DeviceSettings = ({
                 onChange={(event) =>
                   setNewEndpoint((current) => ({ ...current, enabled: event.target.checked }))
                 }
+                className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
               有効
             </label>
@@ -317,7 +435,7 @@ const DeviceSettings = ({
               type="button"
               onClick={addEndpoint}
               disabled={isNewEndpointDuplicate}
-              className="inline-flex h-11 items-center justify-center gap-2 self-end rounded-md border border-dashed border-blue-300 bg-blue-50 px-4 text-sm font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex h-11 items-center justify-center gap-2 self-end rounded-md border border-dashed border-blue-300 bg-blue-50 px-4 text-sm font-medium text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <Plus size={16} />
               追加
@@ -343,7 +461,8 @@ const DeviceSettings = ({
                         name: event.target.value,
                       }))
                     }
-                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500"
+                    aria-label={`${endpoint.name || endpoint.id} の表示名`}
+                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   />
                   <input
                     list="serial-port-options"
@@ -354,8 +473,9 @@ const DeviceSettings = ({
                         address: event.target.value,
                       }))
                     }
+                    aria-label={`${endpoint.name || endpoint.id} の COM ポート`}
                     placeholder="/dev/ttys001 または COM3"
-                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500"
+                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   />
                   <select
                     value={endpoint.baudRate}
@@ -365,7 +485,8 @@ const DeviceSettings = ({
                         baudRate: Number(event.target.value) || 115200,
                       }))
                     }
-                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500"
+                    aria-label={`${endpoint.name || endpoint.id} の Baud Rate`}
+                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     {baudRateOptions.map((baudRate) => (
                       <option key={baudRate} value={baudRate}>
@@ -381,7 +502,8 @@ const DeviceSettings = ({
                         roleHint: event.target.value as EndpointRoleHint,
                       }))
                     }
-                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500"
+                    aria-label={`${endpoint.name || endpoint.id} の Role Hint`}
+                    className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     <option value="auto">自動</option>
                     <option value="direct-device">直結デバイス</option>
@@ -397,13 +519,14 @@ const DeviceSettings = ({
                           enabled: event.target.checked,
                         }))
                       }
+                      className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     />
                     有効
                   </label>
                   <button
                     type="button"
                     onClick={() => removeEndpoint(endpoint.id)}
-                    className="inline-flex h-10 items-center justify-center rounded-md border border-red-200 bg-red-50 text-red-700 transition hover:bg-red-100"
+                    className="inline-flex h-10 items-center justify-center rounded-md border border-red-200 bg-red-50 text-red-700 transition hover:bg-red-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     aria-label={`${endpoint.name} を削除`}
                   >
                     <Trash2 size={16} />
@@ -436,7 +559,12 @@ const DeviceSettings = ({
                         {device.endpointName} · {device.endpointAddress}
                       </p>
                       <p className="mt-1 text-xs text-gray-500">
-                        {device.deviceKind ?? "Unknown"} · {device.state}
+                        {device.deviceKind ?? "Unknown"} ·{" "}
+                        <span
+                          className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${deviceStateBadgeClass(device.state)}`}
+                        >
+                          {device.state}
+                        </span>
                       </p>
                     </div>
                     <div className="min-w-[min(100%,20rem)] space-y-3">
@@ -444,7 +572,8 @@ const DeviceSettings = ({
                         value=""
                         disabled={!device.deviceId || busyAction !== null}
                         onChange={(event) => void addRole(device.deviceId, event.target.value)}
-                        className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 disabled:bg-gray-100"
+                        aria-label={`${device.displayName} に Role を追加`}
+                        className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:bg-gray-100"
                       >
                         <option value="">Role を追加</option>
                         {roleDefinitions
@@ -475,7 +604,7 @@ const DeviceSettings = ({
                                 type="button"
                                 onClick={() => void removeRole(entry.deviceId, entry.roleId)}
                                 disabled={busyAction !== null}
-                                className="text-blue-500 hover:text-red-600 disabled:opacity-50"
+                                className="rounded-sm text-blue-500 hover:text-red-600 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                                 aria-label={`${entry.roleId} の割当を削除`}
                               >
                                 ×
@@ -536,7 +665,9 @@ const DeviceSettings = ({
                         )}
                       </div>
                     </div>
-                    <span className="rounded-full border border-gray-200 bg-gray-100 px-3 py-1 text-xs text-gray-700">
+                    <span
+                      className={`rounded-full border px-3 py-1 text-xs font-medium ${deviceStateBadgeClass(device.state)}`}
+                    >
                       {device.state}
                     </span>
                   </div>

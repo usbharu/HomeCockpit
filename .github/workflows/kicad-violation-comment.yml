@@ -1,0 +1,85 @@
+name: KiCad violation comment
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kicad-violation-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+jobs:
+  comment:
+    name: Comment KiCad violations on PR
+    if: >-
+      ${{
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted publisher
+        uses: actions/checkout@v7
+        with:
+          # workflow_run's github.sha is the default-branch commit, never the PR head.
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify source run and find KiCad artifacts
+        id: source
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { prepare } = require('./trusted/.github/scripts/comment-kicad-violations.cjs');
+            const source = await prepare({ github, context, core });
+            if (source) {
+              core.setOutput('metadata-artifact-id', source.metadataArtifact.id);
+              core.setOutput('report-artifact-ids', source.reportArtifacts.map((artifact) => artifact.id).join(','));
+              core.setOutput('should-comment', source.shouldComment ? 'true' : 'false');
+            }
+      - name: Download PR metadata
+        if: steps.source.outputs.should-comment == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.source.outputs.metadata-artifact-id }}
+          path: ${{ runner.temp }}/kicad-metadata
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download KiCad reports
+        if: steps.source.outputs.should-comment == 'true' && steps.source.outputs.report-artifact-ids != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.source.outputs.report-artifact-ids }}
+          path: ${{ runner.temp }}/kicad-reports
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create or update KiCad PR comment
+        if: steps.source.outputs.should-comment == 'true'
+        uses: actions/github-script@v9
+        env:
+          REPORT_DIR: ${{ runner.temp }}/kicad-reports
+          METADATA_DIR: ${{ runner.temp }}/kicad-metadata
+        with:
+          script: |
+            const { publish } = require('./trusted/.github/scripts/comment-kicad-violations.cjs');
+            await publish({
+              github,
+              context,
+              core,
+              reportDirectory: process.env.REPORT_DIR,
+              metadataDirectory: process.env.METADATA_DIR,
+            });

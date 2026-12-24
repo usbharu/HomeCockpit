@@ -22,7 +22,10 @@
 | frontend の serialized model | [`src/lib/manager-types.ts`](src/lib/manager-types.ts) |
 | Tauri invoke/event と browser fallback | [`src/lib/use-manager-state.ts`](src/lib/use-manager-state.ts) |
 | device control metadata | [`src/lib/control-catalog.ts`](src/lib/control-catalog.ts) |
-| command、state、persistence、DCS-BIOS、device discovery | [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) |
+| command、state、`AppSnapshot`、Tauri commands / `run()`、結合テスト | [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) |
+| persistence schema、migration、原子書き込み、破損バックアップ | [`src-tauri/src/persistence.rs`](src-tauri/src/persistence.rs) |
+| DCS-BIOS 設定/状態/診断、メモリストア、UDP ソケット、コマンド送信、`DcsBiosAdapter` | [`src-tauri/src/dcsbios.rs`](src-tauri/src/dcsbios.rs) |
+| IMCP/HCP endpoint 探索、シリアルリスナー、`RuntimeAddressAllocator`、`ControlEvent` 重複排除、Hub 相関、endpoint 検証 | [`src-tauri/src/device_runtime.rs`](src-tauri/src/device_runtime.rs) |
 | desktop entry point | [`src-tauri/src/main.rs`](src-tauri/src/main.rs) |
 | Tauri permission | [`src-tauri/capabilities/`](src-tauri/capabilities/) |
 
@@ -35,14 +38,14 @@
 - event listener を追加した場合は全ての `UnlistenFn` を cleanup し、重複 listener や dispose 後の更新を防いでください。
 - `src-tauri` は [`../dcs-bios-rs`](../dcs-bios-rs)、[`../imcp`](../imcp)、[`../firmware/hcp`](../firmware/hcp) を path dependency として使います。protocol/public type の変更時は各正本と downstream test を確認してください。
 - DCS-BIOS の export reception と import command は別経路です。接続診断は repository skill に従い、socket bind/multicast の失敗と単なる無通信を混同しないでください。
-- 設定は Tauri app data の `manager-state.json` に保存します。repository や current directory に user settings を書かないでください。
+- 設定は Tauri の `app_config_dir()` 配下の `manager-state.json` に保存します。repository や current directory に user settings を書かないでください。
 - OS/device I/O 中に shared-state lock を保持し続けないでください。endpoint、port、baud rate、role、mapping、command は保存・利用前に検証します。
 - control ID と device kind は firmware/HCP と共有する protocol identifier です。画面上の並び替えを理由に renumber しないでください。
 - Tauri capability や CSP を、エラー回避だけを目的に広げないでください。permission 変更は必要性と範囲を明示します。
 
 ## Package / generated files
 
-- CI と `packageManager` は pnpm 12.6.0 を正とします。dependency 変更は pnpm を使い、`pnpm-lock.yaml` のみを lockfile として扱い、手編集しません。
+- CI と `packageManager` は pnpm 12.30.1 を正とします。dependency 変更は pnpm を使い、`pnpm-lock.yaml` のみを lockfile として扱い、手編集しません。
 - `package-lock.json` は使いません（`preinstall` の `only-allow` で npm / yarn の install を拒否します）。Tauri hook は `pnpm run` を呼びます。
 - `.next/`、`out/`、`node_modules/`、`target/` は生成物です。`next-env.d.ts` と生成済み Tauri icon も通常は直接編集しません。
 
@@ -53,7 +56,7 @@
 - UI 変更では keyboard focus、label、disabled/busy、empty/error/browser-only state を確認してください。
 - Tauri command は薄く保ち、validation・変換・protocol 処理を unit test 可能な helper に分けます。
 - backend test は [`src-tauri/src/lib.rs`](src-tauri/src/lib.rs) の既存 test module を基準に追加し、real DCS、serial device、固定 port、個人の home directory、race-dependent sleep に依存させないでください。
-- frontend test runner は現在ありません。UI は production build と対象画面の manual smoke test、native behavior は Tauri runtime で確認します。
+- frontend の typecheck は `pnpm run typecheck`、unit test は Node 標準 test runner と [`scripts/ts-loader.mjs`](scripts/ts-loader.mjs) で `src/lib/*.test.ts` を実行する `pnpm run test`、production build は `pnpm run build` です。UI と native behavior は Tauri runtime で manual smoke test します。
 - 最終検証は [CI workflow の Manager frontend/backend jobs](../.github/workflows/ci.yml) と同じコマンドを各 working directory で実行します。Linux では Tauri/serialport の native package が必要です。
 - UI の PR には screenshot または screen recording を添えます。network/serial/hardware の検証は環境と観測結果を記載し、実機未確認なら明記してください。
 

@@ -23,6 +23,15 @@ kicad-cli sym upgrade HomeCockpit.kicad_sym
 
 変換後は KiCad 10 で対象プロジェクトを開いて保存し、ERC/DRC と SVG 出力を確認します。プロジェクト内の `sym-lib-table` / `fp-lib-table` は、標準ライブラリを KiCad 10 の環境変数（例: `KICAD10_SYMBOL_DIR`）から、共有ライブラリを `${KIPRJMOD}` から解決するために使用しています。個人環境の絶対パスをテーブルへ追加しないでください。旧ルートの `upper_panel_ddi/upper_panel_ddi.*` メイン基板は削除済みです。正本は `upper_panel_ddi/pcb/main_board/upper_panel_ddi_main_board.kicad_pro` と同ディレクトリの `.kicad_sch` です。
 
+## 共有ライブラリの運用
+
+共有ライブラリはリポジトリ直下の [`HomeCockpit.kicad_sym`](../HomeCockpit.kicad_sym)（シンボル）と [`Library.pretty/`](../Library.pretty/)（フットプリント）で管理します。どちらも KiCad 10 形式を正本とし、編集後は `kicad-cli sym upgrade HomeCockpit.kicad_sym` と `kicad-cli fp upgrade Library.pretty` で形式を揃えます。
+
+- 各基板プロジェクトの `sym-lib-table` / `fp-lib-table` からは `${KIPRJMOD}` 相対（例: `${KIPRJMOD}/../../../HomeCockpit.kicad_sym`、`${KIPRJMOD}/../../../Library.pretty`）で参照します。個人環境の絶対パスは登録せず、標準ライブラリは `${KICAD10_SYMBOL_DIR}` / `${KICAD10_FOOTPRINT_DIR}` から解決します。
+- 新規プロジェクトの `sym-lib-table` / `fp-lib-table` は追跡対象です。ログやバックアップなどの生成物は各プロジェクトの `.gitignore` で除外し、root の `.gitignore` でライブラリテーブルを一律除外しません。
+- ライブラリ内のシンボル名・フットプリント名はファイル名と一致させます（例: `Library.pretty/AE-RP2040.kicad_mod` の footprint `AE-RP2040`、`HomeCockpit.kicad_sym` の symbol `AE-RP2040`）。
+- 共有ライブラリ（[`HomeCockpit.kicad_sym`](../HomeCockpit.kicad_sym) / `Library.pretty/*`）を変更すると、CI の `kicad-button` / `kicad-main-board` と `KiCad previews` の両方が全プロジェクトを対象に実行されます。各プロジェクト内の `sym-lib-table` / `fp-lib-table` の変更は、`ci.yml` では該当プロジェクトの job（ボタン基板は `kicad-button`、メイン基板は `kicad-main-board`）のみを実行し、`KiCad previews` では全プロジェクトを対象に再描画します。変更後は各プロジェクトの ERC/DRC で error 0 を確認してください。
+
 ## 重複パッドを持つタクトスイッチ
 
 `SW_PUSH-12mm-mini` は同じ電気接点に属するパッド番号 1 と 2 を持つ部品です。KiCad 10 の `duplicate_pad_numbers_are_jumpers yes` と `duplicate_pin_numbers_are_jumpers yes` をライブラリ、基板、回路図の対応箇所に設定しています。これは実部品の内部接続を記述するもので、DRC/ERC の警告を一括無効化する設定ではありません。
@@ -71,6 +80,8 @@ kicad-cli pcb drc --severity-all --output /tmp/button-panel-drc.rpt \
 ```
 
 CI の error-level JSON と SVG 可視化を最終判定に使用します（メイン基板は ERC のみ）。GitHub Actions では `kicad-main-board` job が保存された `.kicad_sch` に対して `kicad-cli sch erc`（error 0）と回路図 SVG を検証します。`upper_panel_ddi/pcb/main_board/`、`firmware/upper_panel_ddi/`、共有 KiCad ライブラリの変更でこの job が走ります。IMCP Hub 設計は `kicad-hub-board` job が回路図 ERC、PCB DRC、SVG を検証し、`imcp_hub/pcb/main_board/` と共有 KiCad ライブラリの変更で走ります。
+
+ERC/DRC の error-level 違反で `kicad-button` または `kicad-main-board` が失敗した場合、PR コメントは [`.github/workflows/kicad-violation-comment.yml`](../.github/workflows/kicad-violation-comment.yml) が `CI` の完了（`workflow_run`）を受けて投稿します。`ci.yml` は `contents: read` のみを持ち、差分のない PR メタデータ（PR 番号・head SHA 等）を `ci-pr-metadata` artifact として出力します。投稿側は既定ブランチのスクリプトを checkout し、GitHub API の実行メタデータと PR 情報で artifact のメタデータ・レポート・SVG を検証してから `ci-artifacts/pr-<PR番号>` ブランチへ画像を保存します。PR を閉じたときは [`.github/workflows/cleanup-ci-branches.yml`](../.github/workflows/cleanup-ci-branches.yml) が `ci-artifacts` / `ci-previews` / `ci-solidcraft-previews` の PR 用ブランチを削除します。
 
 製造データは生成物として管理し、コミット前に必要な差分だけを確認します。
 

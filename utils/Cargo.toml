@@ -1,2 +1,18 @@
 [workspace]
 members = ["imcp-cli", "upper-panel-ddi-mock"]
+
+[workspace.lints.clippy]
+# clap_derive emits `#[allow(clippy::pedantic)]` / `#[allow(clippy::restriction)]`
+# on generated impls, which is incompatible with `forbid`. `deny` keeps the
+# checks enforced, including under `-D warnings`.
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+
+large_stack_arrays = "deny"
+
+float_arithmetic = "deny"
+float_cmp = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "warn"

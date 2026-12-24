@@ -6,7 +6,10 @@ Load this file only for a Manager code or UI task. DCS-BIOS protocol behavior re
 
 | Concern | File |
 | --- | --- |
-| UDP listener, status, Tauri commands, command transport | `manager/src-tauri/src/lib.rs` |
+| UDP listener, status, config, diagnostics, command transport, `DcsBiosAdapter` | `manager/src-tauri/src/dcsbios.rs` |
+| Tauri commands, runtime state, `run()`, integration tests | `manager/src-tauri/src/lib.rs` |
+| persistence schema, atomic write, corrupt backup | `manager/src-tauri/src/persistence.rs` |
+| serial endpoint discovery/listener, IMCP/HCP device runtime | `manager/src-tauri/src/device_runtime.rs` |
 | Export frame parser and memory map | `dcs-bios-rs/src/lib.rs` |
 | Import command validation/encoding | `dcs-bios-rs/src/import.rs` |
 | Manager config/status types and defaults | `manager/src/lib/manager-types.ts` |
@@ -26,11 +29,10 @@ commandTransport = udp
 
 ## Current behavior to preserve
 
-- `bind_export_socket` binds `0.0.0.0:<exportPort>`, sets `SO_REUSEADDR`, joins a parsed multicast group on the unspecified interface, and uses a 500 ms read timeout.
-- The listener counts received datagrams, passes each UDP datagram to `dcs-bios-rs`, updates the shared memory map, and emits status/log/frame events.
-- The Rust packet iterator requires sync at offset zero and parses multiple records, but it does not reassemble DCS-BIOS continuation chunks and is not a strict validator: malformed or truncated trailing data can simply stop iteration without an error. `receiving` can therefore mean packets arrive while some export data is missing; compare decoded values and logs, not packet count alone.
+- `bind_export_socket` binds `0.0.0.0:<exportPort>`, sets `SO_REUSEADDR`, joins a parsed multicast group on the unspecified interface, and uses a 500 ms read timeout. Logs and diagnostics include the actual local bind (`0.0.0.0:<port>`) and whether the socket joined a multicast group or is a unicast listener.
+- The listener counts received datagrams, passes each UDP datagram to `dcs-bios-rs::DcsBiosStreamDecoder`, updates the shared memory map, and emits status and log events. The stream decoder reassembles DCS-BIOS records split across datagram boundaries, including continuation datagrams that omit the sync prefix, and ignores noise while recovering from corrupt lengths.
 - `send_dcsbios_command` sends a newline-terminated import line over UDP or TCP. UDP has no response path.
-- `update_dcsbios_config` replaces runtime configuration and restarts device endpoint listeners, but does not stop/restart the DCS-BIOS export listener. Stop/start DCS-BIOS explicitly after changing its endpoint; settings are not persisted across a restart.
+- `update_dcsbios_config` / `manager_save_dcsbios_config` persists runtime configuration, restarts device endpoint listeners, and automatically rebinds an active DCS-BIOS export UDP listener when `exportHost` or `exportPort` changes. Command-only changes update diagnostics without restarting the UDP listener.
 
 ## Verification after code changes
 

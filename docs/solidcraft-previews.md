@@ -2,6 +2,8 @@
 
 PR で SolidCraft の設計ファイル（`.solidcraft` / `.sc`）が変わったとき、変更前後の 3D モデルを PNG で並べたコメントを自動投稿します。画像はレビュー用のスナップショットであり、STEP/STL の正本ではありません。
 
+現時点でリポジトリ内の `.solidcraft` / `.sc` ファイルは 0 件です。Upper Panel DDI の機械図面は DXF（[`upper_panel_ddi/mechanical/case/upper_panel_ddi_case.dxf`](../upper_panel_ddi/mechanical/case/upper_panel_ddi_case.dxf)）として管理しており、SolidCraft プレビューの対象外です。DXF の位置づけ・単位・今後の 3D 配置方針は [`upper_panel_ddi/mechanical/README.md`](../upper_panel_ddi/mechanical/README.md) を参照してください。
+
 ## 動作
 
 1. **SolidCraft previews**（`.github/workflows/solidcraft-previews.yml`）
@@ -34,6 +36,8 @@ PR 側のコードに書き込み権限やシークレットを与えないた�
 
 PNG は `ci-solidcraft-previews/pr-<番号>` ブランチに置かれ、コメントからはコミット SHA 経由の raw URL で参照します。KiCad の `ci-previews/pr-<番号>` とは分離しているため、両方のプレビューが同時に走っても競合しません。
 
+PR が閉じられると [`.github/workflows/cleanup-ci-branches.yml`](../.github/workflows/cleanup-ci-branches.yml) が `ci-solidcraft-previews/pr-<番号>`（および KiCad 側の `ci-artifacts/pr-<番号>` / `ci-previews/pr-<番号>`）を削除します。
+
 ## CLI の更新
 
 固定している SolidCraft CLI より新しい形式で保存された設計は開けません。コメントに「画像生成に失敗」と表示された場合は、次の手順で CLI を更新します。
@@ -61,6 +65,6 @@ python3 .github/scripts/render-solidcraft-previews.py \
 
 - `workflow_run` は default branch にワークフローが存在して初めて発火するため、この仕組みを追加した PR 自体ではコメントを確認できません。master へマージ後の PR で初回確認してください。
 - fork からの PR はレンダリングのみ実行し、コメントは投稿しません（KiCad プレビューと同じ方針）。
-- `.sc` は SolidCraft の設計ファイルとして扱います。無関係な `.sc` が PR に含まれると、レンダリング失敗としてコメントに表示されます。
+- `.solidcraft` はリポジトリ内の任意のパス、`.sc` は `upper_panel_ddi/mechanical/` 配下のみをプレビュー対象のトリガーにします。無関係な `.sc` はワークフローを起動しません。
 - 比較画像はモデルに自動フィットするため、バウンディングボックスが変わると前後でスケールも変わります。
 - ピクセル差分のハイライトは生成しません。形状の判断は画像の目視と、必要に応じて設計ファイルの diff で行います。

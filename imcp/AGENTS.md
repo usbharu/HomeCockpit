@@ -37,7 +37,7 @@ runtime や board 固有の型を core に持ち込まず、adapter 側で chann
 - frame の検証が終わる前に protocol state を変更しないでください。重複 SetAddress / ACK のような正当な再送と malformed frame を区別します。
 - wire format、checksum、stuffing、payload length、予約 address、frame type、ACK target、retry/state semantics の変更は単なる refactor ではなく protocol migration です。
 - `defmt` の有無、および adapter の feature gate を壊さないでください。feature 定義は各 crate の `Cargo.toml` を参照します。
-- `MasterState` は ACK/Pong 待ちを 8 件 inline で保持します。そのため `Imcp` は client 専用 firmware でも約 1.6 KB になります。RAM 制約が厳しい board では `MAX_PENDING_RESPONSES` の削減、または client/master の型分割を検討してください。
+- `MasterState` は ACK/Pong 待ちを 8 件 inline で保持するため、互換 API の `Imcp` は client 専用 firmware でも約 1.6 KB になります。client 専用 firmware では `MasterState` を持たない `ImcpClient` を使用してください。`Imcp::new_client` / `Imcp::new_master` は既存呼び出しとの互換のため維持しています。
 
 ## テストと完了条件
 
@@ -47,7 +47,7 @@ runtime や board 固有の型を core に持ち込まず、adapter 側で chann
 - Join/SetAddress の変更では、該当する wrong ID/address/sender、reserved address、duplicate、retry exhaustion、address exhaustion を検討してください。
 - PTY test は Unix 固有です。platform gate を維持し、timing-sensitive な E2E だけで unit test を置き換えないでください。
 - 最終検証は [CI workflow の IMCP jobs](../.github/workflows/ci.yml) と同じコマンドを `imcp/` で実行します。局所的な `cargo test -p ...` だけで完了にしないでください。
-- フレーム、パーサ、アドレス割り当ての性質テストは [`tests/properties.rs`](tests/properties.rs) です。`cargo mutants` は `imcp/` で実行し、PTY E2E は [`.cargo/mutants.toml`](.cargo/mutants.toml) で対象外です。kani の harness は `cargo test` では走りません。
+- フレーム、パーサ、アドレス割り当ての性質テストは [`tests/properties.rs`](tests/properties.rs) です。`cargo mutants` は `imcp/` で実行し、PTY E2E は [`.cargo/mutants.toml`](.cargo/mutants.toml) で対象外です。`imcp/` 自体には Kani harness はなく、CI の `protocol-kani` は `firmware/hcp` と `firmware/upper_panel_ddi` を検証します。
 
 ## 下流への影響
 

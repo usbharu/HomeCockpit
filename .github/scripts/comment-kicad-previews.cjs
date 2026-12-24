@@ -44,9 +44,17 @@ function readData(file, limit) {
 }
 
 function validateManifest(manifest, head) {
-  if (!/^[a-f0-9]{40}$/.test(manifest.base) || manifest.head !== head
-      || !Array.isArray(manifest.entries) || manifest.entries.length > 1000) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)
+      || !/^[a-f0-9]{40}$/.test(manifest.base) || manifest.head !== head
+      || !Array.isArray(manifest.entries) || manifest.entries.length > 1000
+      || (manifest.skipped !== undefined
+        && (!Array.isArray(manifest.skipped) || manifest.skipped.length > 1000))) {
     throw new Error('Invalid preview manifest or mismatched source revision');
+  }
+  for (const skipped of manifest.skipped || []) {
+    if (typeof skipped !== 'string' || skipped.length > 1024) {
+      throw new Error('Invalid skipped path');
+    }
   }
   for (const entry of manifest.entries) {
     if (typeof entry.source !== 'string' || !/\.kicad_(pcb|sch)$/.test(entry.source)
@@ -70,6 +78,11 @@ function validateManifest(manifest, head) {
 function imageNames(manifest) {
   return [...new Set(manifest.entries.flatMap((entry) =>
     Object.values(entry.images).flatMap((views) => Object.values(views))))].sort();
+}
+
+function codeSpan(text) {
+  // A code span is literal Markdown: only its delimiters and line breaks need removing.
+  return `\`${String(text).replace(/[`\r\n]/g, ' ').slice(0, 200)}\``;
 }
 
 function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
@@ -110,6 +123,14 @@ function buildBody(manifest, imageBaseUrl, runUrl, artifactUrl, runNumber) {
       break;
     }
     lines.push(...section);
+  }
+  if (manifest.skipped?.length) {
+    const shown = manifest.skipped.slice(0, 10).map(codeSpan).join(', ');
+    const more = manifest.skipped.length > 10 ? ` ほか${manifest.skipped.length - 10}件` : '';
+    const note = `一度にプレビューできる数を超えたため、次のファイルはレンダリングしていません: ${shown}${more}`;
+    // Keep the skipped note inside GitHub's 65,536-character comment limit too.
+    if (lines.join('\n').length + note.length + 200 < 60000) lines.push(note, '');
+    else lines.push('一度にプレビューできる数を超えたため、残りのファイルは artifact で確認してください。', '');
   }
   lines.push('', `_このコメントは CI run #${runNumber} が自動更新しています。_`);
   return lines.join('\n');

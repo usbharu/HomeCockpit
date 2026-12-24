@@ -5,15 +5,20 @@ import { Save, Trash2 } from "lucide-react";
 
 import { ManagerHelpTip } from "@/components/help-tip";
 import { findAdapterProfileForAdapterAircraft, normalizeAircraftName } from "@/lib/control-catalog";
+import {
+  buildControlMappings,
+  buildDefaultConfig,
+  buildInputParameters,
+  isMomentaryInput,
+  preferredInput,
+} from "@/lib/adapter-mapping-helpers";
 import type {
   AdapterCatalog,
   AdapterControlDefinition,
   AdapterControlMapping,
-  AdapterInputDefinition,
   AdapterMappingConfig,
   AdapterOutputDefinition,
   AdapterOutputMapping,
-  AdapterProfile,
   EventKind,
   RoleControlDefinition,
 } from "@/lib/manager-types";
@@ -56,144 +61,6 @@ const eventLabels: Record<EventKind, string> = {
   "toggle-on": "Toggle On",
   "toggle-off": "Toggle Off",
 };
-
-function preferredInput(control: AdapterControlDefinition): AdapterInputDefinition | null {
-  return (
-    control.inputs.find(isMomentaryInput) ??
-    control.inputs.find(
-      (input) => input.interface === "action" && input.argumentOptions.length > 0,
-    ) ??
-    control.inputs.find((input) => input.argumentOptions.length > 0) ??
-    control.inputs[0] ??
-    null
-  );
-}
-
-function isMomentaryInput(input: AdapterInputDefinition): boolean {
-  return (
-    input.interface === "set_state" &&
-    input.maxValue === 1 &&
-    input.argumentOptions.some((option) => option.value === "0") &&
-    input.argumentOptions.some((option) => option.value === "1")
-  );
-}
-
-function buildControlMappings(
-  roleId: string,
-  logicalControlId: string,
-  adapterId: string,
-  profileId: string,
-  control: AdapterControlDefinition,
-  input: AdapterInputDefinition,
-  momentaryMode: "pulse" | "hold" = "pulse",
-): AdapterControlMapping[] {
-  if (isMomentaryInput(input)) {
-    if (momentaryMode === "pulse") {
-      const parameters = buildInputParameters(adapterId, profileId, control, input, "1");
-      parameters.releaseArgument = "0";
-      return [{
-        roleId,
-        logicalControlId,
-        eventKind: "button-pushed",
-        action: {
-          actionId: "control-pulse",
-          parameters,
-        },
-      }];
-    }
-    return [
-      { eventKind: "button-down" as EventKind, argument: "1" },
-      { eventKind: "button-up" as EventKind, argument: "0" },
-    ].map(({ eventKind, argument }) => ({
-      roleId,
-      logicalControlId,
-      eventKind,
-      action: {
-        actionId: "control-command",
-        parameters: buildInputParameters(adapterId, profileId, control, input, argument),
-      },
-    }));
-  }
-
-  const argument = input.argumentOptions[0]?.value;
-  if (!argument) {
-    return [];
-  }
-  return [{
-    roleId,
-    logicalControlId,
-    eventKind: "button-pushed",
-    action: {
-      actionId: "control-command",
-      parameters: buildInputParameters(adapterId, profileId, control, input, argument),
-    },
-  }];
-}
-
-function buildInputParameters(
-  adapterId: string,
-  profileId: string,
-  control: AdapterControlDefinition,
-  input: AdapterInputDefinition,
-  argument: string,
-) {
-  const parameters: Record<string, string> = {
-    identifier: control.controlId,
-    argument,
-    argumentMode: argument === "$event-value" ? "event-value" : "fixed",
-    referenceAdapter: adapterId,
-    referenceProfile: profileId,
-    referenceCategory: control.category,
-    referenceControl: control.controlId,
-    referenceInput: input.inputId,
-    referenceInterface: input.interface,
-  };
-  if (input.maxValue !== null) {
-    parameters.maxValue = String(input.maxValue);
-  }
-  if (input.suggestedStep !== null) {
-    parameters.suggestedStep = String(input.suggestedStep);
-  }
-  return parameters;
-}
-
-function buildDefaultConfig(
-  adapterId: string,
-  profile: AdapterProfile,
-  aircraftName: string,
-): AdapterMappingConfig {
-  const mappings = profile.roleBindings.flatMap((binding) =>
-    profile.controls
-      .filter((control) => control.category === binding.category)
-      .map((control, index) => ({ control, input: preferredInput(control), index }))
-      .filter(
-        (entry): entry is {
-          control: AdapterControlDefinition;
-          input: AdapterInputDefinition;
-          index: number;
-        } => entry.input !== null && entry.input.argumentOptions.length > 0,
-      )
-      .flatMap(({ control, input, index }) =>
-        buildControlMappings(
-          binding.roleId,
-          `button-${index}`,
-          adapterId,
-          profile.profileId,
-          control,
-          input,
-        ),
-      ),
-  );
-
-  return {
-    adapterId,
-    profileId: profile.profileId,
-    aircraftName,
-    profileLabel: profile.label,
-    mappings,
-    outputMappings: [],
-  };
-}
 
 function RoleIoRow({
   roleId,
@@ -240,6 +107,8 @@ function RoleIoRow({
   const outputControl = outputControls.find((control) => control.controlId === outputControlId) ?? null;
   const selectedOutput =
     outputControl?.outputs.find((output) => output.outputId === outputId) ?? outputControl?.outputs[0] ?? null;
+  const inputMappingKey = inputMapping ? JSON.stringify(inputMapping) : "";
+  const outputMappingKey = outputMapping ? JSON.stringify(outputMapping) : "";
 
   useEffect(() => {
     setInputControlId(initialInputControlId);
@@ -249,7 +118,7 @@ function RoleIoRow({
     setOutputControlId(initialOutputControlId);
     setOutputId(outputMapping?.parameters.referenceOutput ?? "");
     setNotice(null);
-  }, [initialInputControlId, initialOutputControlId, inputMapping, outputMapping]);
+  }, [initialInputControlId, initialOutputControlId, inputMappingKey, outputMappingKey]);
 
   useEffect(() => {
     if (!selectedInput) {
@@ -350,7 +219,8 @@ function RoleIoRow({
                 setInputId("");
                 setArgument("");
               }}
-              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+              aria-label={`${logicalControl.label} の入力コントロール`}
+              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {inputControls.map((control) => (
                 <option key={control.controlId} value={control.controlId}>
@@ -364,7 +234,8 @@ function RoleIoRow({
                 setInputId(event.target.value);
                 setArgument("");
               }}
-              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+              aria-label={`${logicalControl.label} の入力`}
+              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {(inputControl?.inputs ?? []).map((input) => (
                 <option key={input.inputId} value={input.inputId}>
@@ -376,7 +247,8 @@ function RoleIoRow({
               <select
                 value={eventKind === "button-pushed" ? "button-pushed" : "button-down"}
                 onChange={(event) => setEventKind(event.target.value as EventKind)}
-                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs sm:col-span-2"
+                aria-label={`${logicalControl.label} のイベント種別`}
+                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs sm:col-span-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <option value="button-pushed">Button Pushed → 1（押す）→ 0（離す）</option>
                 <option value="button-down">Button Down / Up → 1 / 0（押下状態を追従）</option>
@@ -385,7 +257,8 @@ function RoleIoRow({
               <select
                 value={eventKind}
                 onChange={(event) => setEventKind(event.target.value as EventKind)}
-                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+                aria-label={`${logicalControl.label} のイベント種別`}
+                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 {logicalControl.supportedEvents.map((event) => (
                   <option key={event} value={event}>{eventLabels[event]}</option>
@@ -395,7 +268,8 @@ function RoleIoRow({
               <select
                 value={argument}
                 onChange={(event) => setArgument(event.target.value)}
-                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+                aria-label={`${logicalControl.label} の引数`}
+                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 {inputOptions.map((option) => (
                   <option key={`${selectedInput?.inputId}:${option.value}`} value={option.value}>
@@ -408,7 +282,8 @@ function RoleIoRow({
                 value={argument}
                 onChange={(event) => setArgument(event.target.value)}
                 placeholder={selectedInput?.supportsEventValue ? "$event-value" : "argument"}
-                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+                aria-label={`${logicalControl.label} の引数`}
+                className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
               )}
             </>}
@@ -418,7 +293,7 @@ function RoleIoRow({
               type="button"
               onClick={() => void saveInput()}
               disabled={busy || !inputControl || !selectedInput || !argument}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <Save size={13} /> Input mappingを保存
             </button>
@@ -427,7 +302,7 @@ function RoleIoRow({
                 type="button"
                 onClick={() => void onRemoveInput()}
                 disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-white px-3 py-2 text-xs text-red-700 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-white px-3 py-2 text-xs text-red-700 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Trash2 size={13} /> 解除
               </button>
@@ -447,7 +322,8 @@ function RoleIoRow({
                 setOutputControlId(event.target.value);
                 setOutputId("");
               }}
-              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+              aria-label={`${logicalControl.label} の出力コントロール`}
+              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {outputControls.map((control) => (
                 <option key={control.controlId} value={control.controlId}>
@@ -458,7 +334,8 @@ function RoleIoRow({
             <select
               value={selectedOutput?.outputId ?? ""}
               onChange={(event) => setOutputId(event.target.value)}
-              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs"
+              aria-label={`${logicalControl.label} の出力`}
+              className="rounded-md border border-gray-300 bg-white px-2 py-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {(outputControl?.outputs ?? []).map((output: AdapterOutputDefinition) => (
                 <option key={output.outputId} value={output.outputId}>
@@ -472,7 +349,7 @@ function RoleIoRow({
               type="button"
               onClick={() => void saveOutput()}
               disabled={busy || !outputControl || !selectedOutput}
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <Save size={13} /> Output mappingを保存
             </button>
@@ -481,7 +358,7 @@ function RoleIoRow({
                 type="button"
                 onClick={() => void onRemoveOutput()}
                 disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-white px-3 py-2 text-xs text-red-700 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-white px-3 py-2 text-xs text-red-700 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Trash2 size={13} /> 解除
               </button>
@@ -494,7 +371,7 @@ function RoleIoRow({
           )}
         </section>
       </div>
-      {notice && <p className="mt-3 text-xs text-gray-600">{notice}</p>}
+      {notice && <p role="status" aria-live="polite" className="mt-3 text-xs text-gray-600">{notice}</p>}
     </article>
   );
 }

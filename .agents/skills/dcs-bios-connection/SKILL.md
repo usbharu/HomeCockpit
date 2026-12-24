@@ -1,7 +1,6 @@
 ---
 name: dcs-bios-connection
 description: Debug and implement DCS-BIOS connections in the HomeCockpit repository. Trigger for DCS-BIOS, DCS World Export.lua or BIOSConfig.lua, UDP 239.255.50.10:5010 or port 7778, multicast/unicast reception, control references, import commands, export packet parsing, or Manager connection failures. Use this skill for evidence-based diagnosis even when the user does not name the skill.
-compatibility: Requires shell access and Python 3 for the bundled read-only detector.
 ---
 
 # DCS-BIOS connection and protocol debugging
@@ -14,7 +13,7 @@ Keep the investigation centered on DCS-BIOS. Manager details are only an integra
 - Read `references/connection-debug.md` for installation, LAN/multicast/unicast checks, or a no-packet diagnosis.
 - Read `references/control-identifiers.md` for generic control-identifier lookup, the GitHub fallback when DCS is unavailable locally, and the F/A-18C example.
 - Read `references/homecockpit.md` only when changing or interpreting Manager code.
-- Run `scripts/detect_dcs_bios.py` for a live export check; do not write a new socket probe.
+- Run `scripts/detect_dcs_bios.py` (requires Python 3) for a live export check; do not write a new socket probe.
 
 ## Core model
 
@@ -39,7 +38,7 @@ The agent terminal may not have DCS installed. Distinguish the agent terminal fr
 
 ## Code-change rules
 
-Keep UDP chunking and multicast membership, `SO_REUSEADDR`, the four-byte sync marker, little-endian address/length fields, multiple records per frame, cross-datagram parser state, and malformed-frame recovery. Add a regression test for parser or command changes. For Manager changes, inspect the files listed in `references/homecockpit.md` and run the targeted Rust tests plus `manager/pnpm run build` when applicable.
+Keep UDP chunking and multicast membership, `SO_REUSEADDR`, the four-byte sync marker, little-endian address/length fields, multiple records per frame, cross-datagram parser state, and malformed-frame recovery. Add a regression test for parser or command changes. For Manager changes, inspect the files listed in `references/homecockpit.md` and run the targeted Rust tests plus `cd manager && pnpm run build` when applicable.
 
 ## Report
 

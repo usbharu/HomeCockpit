@@ -29,12 +29,11 @@
 | HCP application protocol | [`firmware/hcp/README.md`](firmware/hcp/README.md)、[`firmware/hcp/src/lib.rs`](firmware/hcp/src/lib.rs) |
 | firmware 共通処理 | [`firmware/homecockpit_firmware_base/README.md`](firmware/homecockpit_firmware_base/README.md) |
 | Upper Panel DDI firmware | [`firmware/upper_panel_ddi/README.md`](firmware/upper_panel_ddi/README.md)、[`firmware/upper_panel_ddi/.cargo/config.toml`](firmware/upper_panel_ddi/.cargo/config.toml) |
-| Pico 2 bring-up | [`firmware/pico2_blinky/README.md`](firmware/pico2_blinky/README.md) |
 | DCS-BIOS library | [`dcs-bios-rs/src/lib.rs`](dcs-bios-rs/src/lib.rs)、[`dcs-bios-rs/src/import.rs`](dcs-bios-rs/src/import.rs) |
 | IMCP CLI | [`utils/imcp-cli/src/main.rs`](utils/imcp-cli/src/main.rs) |
 | Manager | [`manager/AGENTS.md`](manager/AGENTS.md) |
 | SolidCraft 変更プレビュー | [`docs/solidcraft-previews.md`](docs/solidcraft-previews.md) |
-| KiCad hardware | 現行 Upper Panel DDI 基板 [`upper_panel_ddi/pcb/button_panel/`](upper_panel_ddi/pcb/button_panel/)、IMCP Hub 回路図 [`imcp_hub/pcb/main_board/`](imcp_hub/pcb/main_board/)、物理層仕様 [`docs/imcp-physical-layer.md`](docs/imcp-physical-layer.md)、機械部品 [`upper_panel_ddi/mechanical/`](upper_panel_ddi/mechanical/)、共有ライブラリ [`HomeCockpit.kicad_sym`](HomeCockpit.kicad_sym) / [`Library.pretty/`](Library.pretty/) |
+| KiCad hardware | 現行 Upper Panel DDI 基板 [`upper_panel_ddi/pcb/button_panel/`](upper_panel_ddi/pcb/button_panel/)、メイン基板 [`upper_panel_ddi/pcb/main_board/`](upper_panel_ddi/pcb/main_board/)、IMCP Hub 回路図 [`imcp_hub/pcb/main_board/`](imcp_hub/pcb/main_board/)、物理層仕様 [`docs/imcp-physical-layer.md`](docs/imcp-physical-layer.md)、機械部品 [`upper_panel_ddi/mechanical/`](upper_panel_ddi/mechanical/)、構成 [`upper_panel_ddi/README.md`](upper_panel_ddi/README.md)、共有ライブラリ [`HomeCockpit.kicad_sym`](HomeCockpit.kicad_sym) / [`Library.pretty/`](Library.pretty/) |
 
 ## 文書化されていない重要事項
 

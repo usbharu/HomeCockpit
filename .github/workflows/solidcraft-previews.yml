@@ -7,8 +7,7 @@ on:
     paths:
       - '*.solidcraft'
       - '**/*.solidcraft'
-      - '*.sc'
-      - '**/*.sc'
+      - 'upper_panel_ddi/mechanical/**/*.sc'
       - '.github/workflows/solidcraft-previews.yml'
       - '.github/workflows/solidcraft-preview-comment.yml'
       - '.github/scripts/render-solidcraft-previews.py'

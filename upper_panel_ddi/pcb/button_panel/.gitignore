@@ -1,0 +1,6 @@
+erc.error.json
+erc.rpt
+*-erc.rpt
+*.net
+*.kicad_prl
+*-backups/

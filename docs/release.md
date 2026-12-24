@@ -10,7 +10,7 @@ Manager デスクトップアプリのリリースは、`v*` 形式のタグ pus
 4. `master` の対象コミットにタグを作成して push する
 5. GitHub Actions がビルド・Release 作成・インストーラ添付まで自動で行う
 
-Release ワークフローはビルドのみを行い、テストは実行しません。`master` の CI が成功したコミットにタグを打ってください。
+Release ワークフローはビルドのみを行い、テストは実行しません。`master` の CI が成功したコミットにタグを打ってください。`master` の CI が失敗・未実行・キャンセルのままタグを打つと、テストされていないコミットがリリースされるため、タグ作成前に GitHub Actions で CI の全ジョブが成功していることを確認してください。
 
 ## バージョン更新
 
@@ -74,6 +74,10 @@ tag 名、4ファイルのバージョン一致、`master` の祖先であるこ
 
 macOS は ad-hoc 署名（`APPLE_SIGNING_IDENTITY=-`）のみ行います。Apple Developer 証明書による署名・公証は行いません。Windows も未署名です。
 
+Linux ビルドは `ubuntu-22.04` ランナーを使用します。新しい Ubuntu の glibc でビルドしたバイナリは古いディストリビューションで起動できないため、glibc 互換性を保つ目的で 22.04 に固定しています。ランナーイメージや Tauri の対応環境を更新する場合は、`.AppImage` / `.deb` / `.rpm` が Ubuntu 22.04 以降で起動することを確認してください。
+
+ビルド前に `cargo metadata --locked --manifest-path manager/src-tauri/Cargo.toml` で `Cargo.toml` と `Cargo.lock` の整合を検証し、`tauri build` には `-- --locked` を渡して Cargo による lockfile 更新を禁止しています。lockfile が更新される変更は事前に `manager/src-tauri` で Cargo コマンドを実行してコミットしてください。
+
 ### Release の作成
 
 1. 全プラットフォームの成果物が揃ったことを確認する
@@ -108,7 +112,7 @@ gh release delete v0.2.0-rc.1 --yes --cleanup-tag
 - [ ] 4ファイルのバージョンが一致している
 - [ ] `Cargo.lock` の変更が `manager` のバージョンだけになっている
 - [ ] バージョン更新 PR が `master` にマージ済み
-- [ ] `master` の CI が成功している
+- [ ] `master` の CI が成功している（失敗・未実行・キャンセルのコミットにタグを打たない）
 - [ ] タグが `master` 上のコミットを指している
 - [ ] プレリリースでは `-rc.1` などの suffix を付けている
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -31,10 +31,10 @@ type SoftwareSettingsProps = {
   mcpStatus: McpStatus;
   runtimeError: string | null;
   busyAction: string | null;
-  onSave: (config: DcsBiosConnectionConfig) => Promise<void>;
+  onSave: (config: DcsBiosConnectionConfig) => Promise<boolean>;
   onStart: () => Promise<void>;
   onStop: () => Promise<void>;
-  onSaveFalconBms: (config: FalconBmsConnectionConfig) => Promise<void>;
+  onSaveFalconBms: (config: FalconBmsConnectionConfig) => Promise<boolean>;
   onStartFalconBms: () => Promise<void>;
   onStopFalconBms: () => Promise<void>;
   onSaveMcp: (config: McpConfig) => Promise<void>;
@@ -97,16 +97,34 @@ export const SoftwareSettings = ({
     "falcon-bms",
   ]);
   const [selectedSoftwareId, setSelectedSoftwareId] = useState<SoftwareId>("dcs-bios");
+  const lastSyncedConfig = useRef(JSON.stringify(config));
+  const lastSyncedFalconBmsConfig = useRef(JSON.stringify(falconBmsConfig));
+  const lastSyncedMcpConfig = useRef(JSON.stringify(mcpConfig));
 
   useEffect(() => {
+    const serialized = JSON.stringify(config);
+    if (lastSyncedConfig.current === serialized) {
+      return;
+    }
+    lastSyncedConfig.current = serialized;
     setDraft(config);
   }, [config]);
 
   useEffect(() => {
+    const serialized = JSON.stringify(falconBmsConfig);
+    if (lastSyncedFalconBmsConfig.current === serialized) {
+      return;
+    }
+    lastSyncedFalconBmsConfig.current = serialized;
     setFalconBmsDraft(falconBmsConfig);
   }, [falconBmsConfig]);
 
   useEffect(() => {
+    const serialized = JSON.stringify(mcpConfig);
+    if (lastSyncedMcpConfig.current === serialized) {
+      return;
+    }
+    lastSyncedMcpConfig.current = serialized;
     setMcpDraft(mcpConfig);
   }, [mcpConfig]);
 
@@ -152,12 +170,16 @@ export const SoftwareSettings = ({
 
   const saveAndStartSelected = async () => {
     if (selectedIsFalconBms) {
-      await onSaveFalconBms(falconBmsDraft);
-      await onStartFalconBms();
+      const saved = await onSaveFalconBms(falconBmsDraft);
+      if (saved) {
+        await onStartFalconBms();
+      }
       return;
     }
-    await onSave(draft);
-    await onStart();
+    const saved = await onSave(draft);
+    if (saved) {
+      await onStart();
+    }
   };
 
   const stopSelected = async () => {
@@ -181,7 +203,9 @@ export const SoftwareSettings = ({
                 <button
                   type="button"
                   onClick={() => setIsAddMenuOpen((current) => !current)}
-                  className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+                  aria-expanded={isAddMenuOpen}
+                  aria-haspopup="menu"
+                  className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   <Plus size={16} />
                   追加
@@ -197,7 +221,7 @@ export const SoftwareSettings = ({
                           key={software.id}
                           type="button"
                           onClick={() => handleAddSoftware(software.id)}
-                          className="flex w-full items-center justify-between rounded-md px-3 py-3 text-left transition hover:bg-gray-50"
+                          className="flex w-full items-center justify-between rounded-md px-3 py-3 text-left transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                         >
                           <div>
                             <p className="font-medium text-gray-900">{software.name}</p>
@@ -222,7 +246,7 @@ export const SoftwareSettings = ({
                     key={software.id}
                     type="button"
                     onClick={() => setSelectedSoftwareId(software.id)}
-                    className={`w-full rounded-lg border p-4 text-left transition ${
+                    className={`w-full rounded-lg border p-4 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                       isSelected
                         ? "border-blue-200 bg-blue-50"
                         : "border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50"
@@ -281,7 +305,7 @@ export const SoftwareSettings = ({
                       type="button"
                       onClick={() => void saveSelected()}
                       disabled={busyAction !== null}
-                      className="rounded-md border border-gray-300 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      className="rounded-md border border-gray-300 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     >
                       保存
                     </button>
@@ -289,7 +313,7 @@ export const SoftwareSettings = ({
                       type="button"
                       onClick={() => void saveAndStartSelected()}
                       disabled={busyAction !== null}
-                      className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                      className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     >
                       <Power size={16} />
                       保存して開始
@@ -298,7 +322,7 @@ export const SoftwareSettings = ({
                       type="button"
                       onClick={() => void stopSelected()}
                       disabled={busyAction !== null}
-                      className="rounded-md border border-red-200 bg-red-50 px-5 py-2.5 text-sm font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60"
+                      className="rounded-md border border-red-200 bg-red-50 px-5 py-2.5 text-sm font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     >
                       停止
                     </button>
@@ -306,7 +330,7 @@ export const SoftwareSettings = ({
                 </div>
 
                 {(runtimeError || selectedError) && (
-                  <section className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
+                  <section role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
                     <div className="flex items-start gap-3">
                       <AlertTriangle className="mt-0.5 text-amber-600" size={18} />
                       <div>
@@ -342,7 +366,7 @@ export const SoftwareSettings = ({
                                     callbackHost: event.target.value,
                                   })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                             <label className="space-y-2 text-sm text-gray-600">
@@ -358,7 +382,7 @@ export const SoftwareSettings = ({
                                     callbackPort: Number(event.target.value),
                                   })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                           </div>
@@ -523,7 +547,7 @@ export const SoftwareSettings = ({
                                 onChange={(event) =>
                                   setDraft({ ...draft, exportHost: event.target.value })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                             <label className="space-y-2 text-sm text-gray-600">
@@ -537,7 +561,7 @@ export const SoftwareSettings = ({
                                     exportPort: Number(event.target.value),
                                   })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                           </div>
@@ -553,7 +577,7 @@ export const SoftwareSettings = ({
                                 onChange={(event) =>
                                   setDraft({ ...draft, commandHost: event.target.value })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                             <label className="space-y-2 text-sm text-gray-600">
@@ -567,7 +591,7 @@ export const SoftwareSettings = ({
                                     commandPort: Number(event.target.value),
                                   })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               />
                             </label>
                             <label className="space-y-2 text-sm text-gray-600">
@@ -581,7 +605,7 @@ export const SoftwareSettings = ({
                                       event.target.value as DcsBiosConnectionConfig["commandTransport"],
                                   })
                                 }
-                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500"
+                                className="w-full rounded-md border border-gray-300 bg-white px-4 py-3 text-gray-900 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               >
                                 <option value="udp">UDP</option>
                                 <option value="tcp">TCP</option>
@@ -695,6 +719,7 @@ export const SoftwareSettings = ({
                 type="checkbox"
                 checked={mcpDraft.enabled}
                 onChange={(event) => setMcpDraft({ ...mcpDraft, enabled: event.target.checked })}
+                className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
               有効にする
             </label>
@@ -706,19 +731,19 @@ export const SoftwareSettings = ({
                 max={65535}
                 value={mcpDraft.port}
                 onChange={(event) => setMcpDraft({ ...mcpDraft, port: Number(event.target.value) })}
-                className="w-32 rounded-md border border-gray-300 px-3 py-2"
+                className="w-32 rounded-md border border-gray-300 px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
             </label>
             <button
               type="button"
               onClick={() => void onSaveMcp(mcpDraft)}
               disabled={mcpDraft.port < 1 || mcpDraft.port > 65535 || busyAction === "save-mcp-config"}
-              className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+              className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               保存
             </button>
           </div>
-          <p className="mt-3 text-sm text-gray-600">状態: {mcpStatus.state}</p>
+          <p role="status" aria-live="polite" className="mt-3 text-sm text-gray-600">状態: {mcpStatus.state}</p>
           {mcpStatus.url && <p className="mt-1 break-all text-sm text-gray-700">接続先: {mcpStatus.url}</p>}
           {mcpStatus.error && (
             <p role="alert" className="mt-2 text-sm text-red-700">{mcpStatus.error}</p>

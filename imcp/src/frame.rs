@@ -5,6 +5,7 @@ use crate::*;
 use defmt::Format;
 
 pub const MAX_PAYLOAD_SIZE: usize = 128;
+const _: () = assert!(MAX_PAYLOAD_SIZE <= 65_535);
 /// フレーム境界を除いた、スタッフィング前の最大フレーム長。
 pub const MAX_FRAME_SIZE: usize = 9 + MAX_PAYLOAD_SIZE + 1;
 /// SOF/EOF と、全バイトがスタッフィングされた場合の最大フレーム長。
@@ -131,24 +132,16 @@ impl FramePayload {
         }
     }
     pub fn len(&self) -> u16 {
-        #[allow(clippy::expect_used)]
         match self {
             FramePayload::Ping => 0,
-            FramePayload::Pong(_) => 4,
-            FramePayload::Join(_) => 4,
-            FramePayload::Ack(_) => 4,
-            FramePayload::Set(data) => data
-                .len()
-                .try_into()
-                .expect("FramePayload::Set data.len() is too large."),
-
+            FramePayload::Pong(_) | FramePayload::Join(_) | FramePayload::Ack(_) => 4,
+            // MAX_PAYLOAD_SIZE is checked against u16::MAX at compile time,
+            // so the saturating fallback is unreachable for valid payloads.
+            FramePayload::Set(data) | FramePayload::Data(data) => {
+                u16::try_from(data.len()).unwrap_or(u16::MAX)
+            }
             FramePayload::SetAddress { .. } => 5,
             FramePayload::ReleaseAddress(_) => 1,
-
-            FramePayload::Data(data) => data
-                .len()
-                .try_into()
-                .expect("FramePayload::Data data.len() is too large"),
         }
     }
 
@@ -253,6 +246,76 @@ impl Format for Frame {
     }
 }
 
+trait FrameByteSink {
+    type Error;
+
+    fn write_unstuffed(&mut self, byte: u8) -> Result<(), Self::Error>;
+
+    fn write_stuffed(&mut self, byte: u8) -> Result<(), Self::Error> {
+        match byte {
+            SOF | EOF | ESC => {
+                self.write_unstuffed(ESC)?;
+                self.write_unstuffed(byte ^ ESC_XOR)
+            }
+            _ => self.write_unstuffed(byte),
+        }
+    }
+}
+
+fn write_checksummed<S: FrameByteSink>(
+    sink: &mut S,
+    checksum: &mut u8,
+    byte: u8,
+) -> Result<(), S::Error> {
+    *checksum ^= byte;
+    sink.write_stuffed(byte)
+}
+
+struct SliceSink<'a> {
+    buffer: &'a mut [u8],
+    position: usize,
+}
+
+impl FrameByteSink for SliceSink<'_> {
+    type Error = error::EncodeError;
+
+    fn write_unstuffed(&mut self, byte: u8) -> Result<(), Self::Error> {
+        if self.position >= self.buffer.len() {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        self.buffer[self.position] = byte;
+        self.position += 1;
+        Ok(())
+    }
+}
+
+struct EncodedFrameSink {
+    buffer: EncodedFrame,
+}
+
+impl FrameByteSink for EncodedFrameSink {
+    type Error = error::EncodeError;
+
+    fn write_unstuffed(&mut self, byte: u8) -> Result<(), Self::Error> {
+        self.buffer
+            .push(byte)
+            .map_err(|_| EncodeError::BufferTooSmall)
+    }
+}
+
+struct LengthSink {
+    length: usize,
+}
+
+impl FrameByteSink for LengthSink {
+    type Error = core::convert::Infallible;
+
+    fn write_unstuffed(&mut self, _byte: u8) -> Result<(), Self::Error> {
+        self.length += 1;
+        Ok(())
+    }
+}
+
 impl Frame {
     /// Creates a frame whose sequence number is assigned by `Imcp::write_tick`
     /// before it is transmitted. Use [`Frame::with_seq`] when encoding a frame
@@ -313,58 +376,10 @@ impl Frame {
 
     /// エンコード後のワイヤ上の長さ（SOF/EOF とスタッフィングを含む）。
     pub fn encoded_len(&self) -> usize {
-        let mut length = 2; // SOF + EOF
-        let mut checksum = 0;
-
-        let mut add_byte = |byte: u8| {
-            checksum ^= byte;
-            length += Self::stuffed_len(byte);
-        };
-
-        add_byte(self.to_address.as_byte());
-        add_byte(self.from_address);
-        add_byte(self.payload.frame_type() as u8);
-        for byte in self.sequence.to_le_bytes() {
-            add_byte(byte);
-        }
-        for byte in self.payload.len().to_le_bytes() {
-            add_byte(byte);
-        }
-
-        match &self.payload {
-            FramePayload::Join(id) => {
-                for byte in id.to_le_bytes() {
-                    add_byte(byte);
-                }
-            }
-            FramePayload::SetAddress { address, id } => {
-                add_byte(*address);
-                for byte in id.to_le_bytes() {
-                    add_byte(byte);
-                }
-            }
-            FramePayload::Data(data) | FramePayload::Set(data) => {
-                for byte in data {
-                    add_byte(*byte);
-                }
-            }
-            FramePayload::Ack(sequence) | FramePayload::Pong(sequence) => {
-                for byte in sequence.to_le_bytes() {
-                    add_byte(byte);
-                }
-            }
-            FramePayload::ReleaseAddress(address) => add_byte(*address),
-            FramePayload::Ping => {}
-        }
-
-        length + Self::stuffed_len(checksum)
-    }
-
-    fn stuffed_len(byte: u8) -> usize {
-        if matches!(byte, SOF | EOF | ESC) {
-            2
-        } else {
-            1
+        let mut sink = LengthSink { length: 0 };
+        match self.encode_with(&mut sink) {
+            Ok(()) => sink.length,
+            Err(infallible) => match infallible {},
         }
     }
 
@@ -372,36 +387,12 @@ impl Frame {
         data.iter().fold(0, |acc, &byte| acc ^ byte)
     }
 
-    pub fn encode(&self, buffer: &mut [u8]) -> Result<usize, error::EncodeError> {
+    /// Writes header and payload logical bytes through `sink`, returning the XOR
+    /// checksum over those bytes.
+    fn write_logical_bytes<S: FrameByteSink>(&self, sink: &mut S) -> Result<u8, S::Error> {
         let payload_len = self.payload.len();
         let mut checksum: u8 = 0;
-        let mut write_idx: usize = 0;
 
-        // バッファに1バイト書き込む内部関数
-        let write_raw_byte = |byte: u8, idx: usize, buf: &mut [u8]| -> Result<usize, EncodeError> {
-            if idx >= buf.len() {
-                return Err(EncodeError::BufferTooSmall);
-            }
-            buf[idx] = byte;
-            Ok(idx + 1)
-        };
-
-        // データ部 (H+P+C) の1バイトをスタッフィングして書き込む内部関数
-        let write_stuffed_byte =
-            |byte: u8, idx: usize, buf: &mut [u8]| -> Result<usize, EncodeError> {
-                match byte {
-                    SOF | EOF | ESC => {
-                        let idx = write_raw_byte(ESC, idx, buf)?;
-                        write_raw_byte(byte ^ ESC_XOR, idx, buf)
-                    }
-                    _ => write_raw_byte(byte, idx, buf),
-                }
-            };
-
-        // 1. SOF (スタッフィング対象外)
-        write_idx = write_raw_byte(SOF, write_idx, buffer)?;
-
-        // 2. Header (H)
         let mut header_bytes = [0u8; Self::HEADER_LEN];
         header_bytes[0] = self.to_address.as_byte();
         header_bytes[1] = self.from_address;
@@ -416,58 +407,64 @@ impl Frame {
         header_bytes[8] = len_bytes[1];
 
         for &byte in &header_bytes {
-            checksum ^= byte;
-            write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+            write_checksummed(sink, &mut checksum, byte)?;
         }
 
         match &self.payload {
             FramePayload::Join(id) => {
                 for &byte in &id.to_le_bytes() {
-                    checksum ^= byte;
-                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+                    write_checksummed(sink, &mut checksum, byte)?;
                 }
             }
             FramePayload::SetAddress { address, id } => {
-                checksum ^= *address;
-                write_idx = write_stuffed_byte(*address, write_idx, buffer)?;
-
+                write_checksummed(sink, &mut checksum, *address)?;
                 for &byte in &id.to_le_bytes() {
-                    checksum ^= byte;
-                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+                    write_checksummed(sink, &mut checksum, byte)?;
                 }
             }
-            FramePayload::Data(slice) => {
+            FramePayload::Data(slice) | FramePayload::Set(slice) => {
                 for &byte in slice {
-                    checksum ^= byte;
-                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
-                }
-            }
-            FramePayload::Set(slice) => {
-                for &byte in slice {
-                    checksum ^= byte;
-                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+                    write_checksummed(sink, &mut checksum, byte)?;
                 }
             }
             FramePayload::Ack(sequence) | FramePayload::Pong(sequence) => {
                 for &byte in &sequence.to_le_bytes() {
-                    checksum ^= byte;
-                    write_idx = write_stuffed_byte(byte, write_idx, buffer)?;
+                    write_checksummed(sink, &mut checksum, byte)?;
                 }
             }
             FramePayload::ReleaseAddress(address) => {
-                checksum ^= *address;
-                write_idx = write_stuffed_byte(*address, write_idx, buffer)?;
+                write_checksummed(sink, &mut checksum, *address)?;
             }
             FramePayload::Ping => {}
         }
 
-        // 4. Checksum (C)
-        write_idx = write_stuffed_byte(checksum, write_idx, buffer)?;
+        Ok(checksum)
+    }
 
-        // 5. EOF (スタッフィング対象外)
-        write_idx = write_raw_byte(EOF, write_idx, buffer)?;
+    fn encode_with<S: FrameByteSink>(&self, sink: &mut S) -> Result<(), S::Error> {
+        sink.write_unstuffed(SOF)?;
+        let checksum = self.write_logical_bytes(sink)?;
+        sink.write_stuffed(checksum)?;
+        sink.write_unstuffed(EOF)?;
+        Ok(())
+    }
 
-        Ok(write_idx)
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<usize, error::EncodeError> {
+        let mut sink = SliceSink {
+            buffer,
+            position: 0,
+        };
+        self.encode_with(&mut sink)?;
+        Ok(sink.position)
+    }
+
+    /// Encode directly into the bounded `EncodedFrame` storage.
+    pub fn encode_to_encoded_frame(&self) -> Result<EncodedFrame, error::EncodeError> {
+        let mut sink = EncodedFrameSink {
+            buffer: EncodedFrame::new(),
+        };
+        self.encode_with(&mut sink)?;
+        Ok(sink.buffer)
     }
 
     /// バイトスライス（スタッフィング解除済み）からフレームをデコードする
@@ -566,6 +563,38 @@ mod tests {
         let encoded_len = frame.encode(&mut buffer).unwrap();
         assert_eq!(encoded_len, frame.encoded_len());
         assert!(encoded_len <= MAX_ENCODED_FRAME_SIZE);
+    }
+
+    #[test]
+    fn encode_to_encoded_frame_matches_slice_encoding() {
+        let payload = [SOF; MAX_PAYLOAD_SIZE];
+        let frame = Frame::with_seq(
+            Address::Broadcast,
+            SOF,
+            u32::MAX,
+            FramePayload::Data(Vec::from_slice(&payload).unwrap()),
+        );
+        let mut slice_buffer = [0u8; MAX_ENCODED_FRAME_SIZE];
+        let slice_len = frame.encode(&mut slice_buffer).unwrap();
+        let encoded = frame.encode_to_encoded_frame().unwrap();
+
+        assert_eq!(encoded.as_slice(), &slice_buffer[..slice_len]);
+        assert_eq!(encoded.len(), frame.encoded_len());
+    }
+
+    #[test]
+    fn payload_lengths_match_encoded_payloads_without_panicking() {
+        assert_eq!(FramePayload::Ping.len(), 0);
+        assert_eq!(FramePayload::Pong(1).len(), 4);
+        assert_eq!(FramePayload::Join(1).len(), 4);
+        assert_eq!(FramePayload::Ack(1).len(), 4);
+        assert_eq!(FramePayload::SetAddress { address: 2, id: 1 }.len(), 5);
+        assert_eq!(FramePayload::ReleaseAddress(2).len(), 1);
+        assert_eq!(FramePayload::Data(Vec::new()).len(), 0);
+        assert_eq!(
+            FramePayload::Data(Vec::from_slice(&[0; MAX_PAYLOAD_SIZE]).unwrap()).len(),
+            128
+        );
     }
 
     #[test]

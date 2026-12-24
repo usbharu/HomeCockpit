@@ -98,6 +98,16 @@ impl Pty {
     }
 }
 
+impl io::Write for Pty {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.master.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.master.flush()
+    }
+}
+
 fn set_raw_mode(fd: RawFd) -> io::Result<()> {
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: termios points to writable storage and fd is a live PTY descriptor.
@@ -141,6 +151,7 @@ fn tty_path(fd: RawFd) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::{DEFAULT_DEVICE_ID, MockDevice, encode_frame};
@@ -187,8 +198,8 @@ mod tests {
             .map_err(|error| error.to_string())?;
         set_raw_mode(manager.as_raw_fd()).map_err(|error| error.to_string())?;
 
-        let mut rx_buffer = [0u8; 256];
-        let mut parser_buffer = [0u8; 256];
+        let mut rx_buffer = [0u8; 1024];
+        let mut parser_buffer = [0u8; 1024];
         let mut device = MockDevice::new(DEFAULT_DEVICE_ID, &mut rx_buffer, &mut parser_buffer);
         device.restart().map_err(|error| error.to_string())?;
         let join_wire = device
@@ -198,12 +209,12 @@ mod tests {
         pty.write_all(&join_wire)
             .map_err(|error| error.to_string())?;
 
-        let mut wire_buffer = [0u8; 256];
+        let mut wire_buffer = [0u8; 1024];
         let join_length = manager
             .read(&mut wire_buffer)
             .map_err(|error| error.to_string())?;
-        let mut manager_rx = [0u8; 256];
-        let mut manager_frame = [0u8; 256];
+        let mut manager_rx = [0u8; 1024];
+        let mut manager_frame = [0u8; 1024];
         let mut parser = FrameParser::new(&mut manager_rx, &mut manager_frame);
         parser
             .write_data(&wire_buffer[..join_length])

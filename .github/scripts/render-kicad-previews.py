@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import tarfile
 import tempfile
+import time
 
 
 KICAD_IMAGE = "ghcr.io/kicad/kicad:10.0.5"
@@ -15,6 +16,8 @@ KICAD10_SYMBOL_DIR = "/usr/share/kicad/symbols"
 DESIGN_SUFFIXES = {".kicad_pcb", ".kicad_sch"}
 PROJECT_SUFFIXES = DESIGN_SUFFIXES | {".kicad_pro", ".kicad_dru"}
 LIBRARY_SUFFIXES = {".kicad_sym", ".kicad_mod"}
+MAX_DESIGNS = 20
+RENDER_BUDGET_SECONDS = 20 * 60
 
 
 def git(*args):
@@ -71,6 +74,11 @@ def select_designs(changed, before, after):
     ]
 
 
+def limit_designs(entries):
+    """Cap one run so a huge PR cannot exhaust the runner or the comment payload."""
+    return entries[:MAX_DESIGNS], [entry["source"] for entry in entries[MAX_DESIGNS:]]
+
+
 def plan(base, head):
     # Use the PR merge base, so unrelated changes on master are not shown as edits.
     base = git("merge-base", base, head).decode().strip()
@@ -78,7 +86,43 @@ def plan(base, head):
     after = paths(git("ls-tree", "-r", "--name-only", "-z", head))
     # Treat renames as a deletion and an addition so both versions remain visible.
     changed = paths(git("diff", "--no-renames", "--name-only", "-z", base, head))
-    return {"base": base, "head": head, "entries": select_designs(changed, before, after)}
+    entries, skipped = limit_designs(select_designs(changed, before, after))
+    return {"base": base, "head": head, "entries": entries, "skipped": skipped}
+
+
+def validate_tar_members(contents, destination):
+    """Validate members before an unfiltered extractall on Python < 3.12."""
+    root = destination.resolve()
+    for member in contents.getmembers():
+        name = member.name
+        if (
+            not name
+            or name in {".", ".."}
+            or name.startswith(("/", "\\"))
+            or (len(name) > 1 and name[1] == ":")
+            or "\\" in name
+        ):
+            raise tarfile.TarError(f"Unsafe archive member path: {name!r}")
+        parts = PurePosixPath(name).parts
+        if not parts or ".." in parts:
+            raise tarfile.TarError(f"Unsafe archive member path: {name!r}")
+        if member.issym() or member.islnk():
+            raise tarfile.TarError(f"Archive links are not allowed: {name!r}")
+        if not (member.isfile() or member.isdir()):
+            raise tarfile.TarError(f"Unsupported archive member type: {name!r}")
+        try:
+            (destination / name).resolve().relative_to(root)
+        except ValueError as error:
+            raise tarfile.TarError(f"Archive member escapes destination: {name!r}") from error
+
+
+def extract_archive(contents, destination):
+    if hasattr(tarfile, "data_filter"):
+        contents.extractall(destination, filter="data")
+        return
+    # Python < 3.12 has no extraction filter, so validate every member first.
+    validate_tar_members(contents, destination)
+    contents.extractall(destination)
 
 
 def snapshot(revision, destination):
@@ -87,7 +131,7 @@ def snapshot(revision, destination):
         subprocess.run(["git", "archive", revision], stdout=archive, check=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as contents:
-            contents.extractall(destination, filter="data")
+            extract_archive(contents, destination)
 
 
 def run_kicad(arguments, workspace, output, project_dir=None):
@@ -189,14 +233,28 @@ def main():
 
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     failed = False
+    deadline = time.monotonic() + RENDER_BUDGET_SECONDS
     with tempfile.TemporaryDirectory(prefix="kicad-preview-") as temporary:
         for side, revision in (("before", manifest["base"]), ("after", manifest["head"])):
             entries = [entry for entry in manifest["entries"] if entry[side]]
             if not entries:
                 continue
             workspace = Path(temporary) / side
-            snapshot(revision, workspace)
+            try:
+                snapshot(revision, workspace)
+            except (subprocess.SubprocessError, OSError, tarfile.TarError) as error:
+                # Keep rendering the other side even when one revision cannot be extracted.
+                for entry in entries:
+                    entry["errors"][side] = f"cannot extract the {side} revision: {error}"
+                failed = True
+                save(manifest, output)
+                continue
             for entry in entries:
+                if time.monotonic() > deadline:
+                    entry["errors"][side] = "render budget exceeded"
+                    failed = True
+                    save(manifest, output)
+                    continue
                 try:
                     render(entry, side, workspace, output)
                 except (subprocess.SubprocessError, OSError, RuntimeError) as error:

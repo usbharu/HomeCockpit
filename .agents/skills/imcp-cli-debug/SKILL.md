@@ -1,8 +1,6 @@
 ---
 name: imcp-cli-debug
 description: Debug IMCP serial traffic with imcp-cli by generating, decoding, simulating, and sending protocol frames as an LLM-readable JSON stream.
-metadata:
-  short-description: imcp-cliでIMCP通信を再現・観測・送信
 ---
 
 # IMCP-CLIでプロトコルをデバッグする

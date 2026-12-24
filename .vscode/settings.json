@@ -13,9 +13,12 @@
     ],
     "rust-analyzer.linkedProjects": [
         "imcp/Cargo.toml",
-        "manager/src-tauri/Cargo.toml",
+        "dcs-bios-rs/Cargo.toml",
+        "utils/Cargo.toml",
+        "firmware/hcp/Cargo.toml",
+        "firmware/homecockpit_firmware_base/Cargo.toml",
         "firmware/upper_panel_ddi/Cargo.toml",
-        "utils/Cargo.toml"
+        "manager/src-tauri/Cargo.toml"
     ],
     "git.ignoreLimitWarning": true,
 }

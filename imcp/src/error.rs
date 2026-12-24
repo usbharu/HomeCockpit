@@ -33,6 +33,7 @@ pub enum ProtocolError {
     NodeNotReady,
     AddressNotAssigned,
     AddressPoolExhausted,
+    PendingFrameExhausted,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

@@ -13,3 +13,6 @@ embassy-executor = { version = "0.10.0", features = ["platform-std"] }
 critical-section = { version = "1.2", features = ["std"] }
 imcp = {path = "../",features = ["test-utils"]}
 futures = "0.3.31"
+
+[lints]
+workspace = true

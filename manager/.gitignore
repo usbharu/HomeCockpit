@@ -10,8 +10,6 @@ lerna-debug.log*
 package-lock.json
 
 node_modules
-dist
-dist-ssr
 *.local
 
 # Editor directories and files
@@ -28,3 +26,4 @@ dist-ssr
 /.next/
 next-env.d.ts
 /out/
+*.tsbuildinfo

@@ -189,6 +189,12 @@ export function AdapterSettings({
 
   const selectedRole = roleDefinitions.find((role) => role.roleId === selectedRoleId) ?? null;
 
+  const updateForm = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
+    setForm((current) => ({ ...current, [key]: value }));
+    setPreviewProfile(null);
+    setNotice(null);
+  };
+
   const beginProfileEditor = () => {
     setEditing(true);
     setError(null);
@@ -244,10 +250,11 @@ export function AdapterSettings({
     setError(null);
     setNotice(null);
     const request = buildRequest();
-    if (!request || !previewProfile) {
-      if (!previewProfile && !error) {
-        setError("先にAdapter定義を読み込んでください。");
-      }
+    if (!request) {
+      return;
+    }
+    if (!previewProfile) {
+      setError("先にAdapter定義を読み込んでください。");
       return;
     }
     try {
@@ -280,7 +287,7 @@ export function AdapterSettings({
                   value={selectedAdapterId}
                   onChange={(event) => setSelectedAdapterId(event.target.value)}
                   disabled={adapterCatalog.adapters.length === 0}
-                  className="block rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700 outline-none focus:border-blue-500"
+                  className="block rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700 outline-none focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   {adapterCatalog.adapters.map((adapter) => (
                     <option key={adapter.adapterId} value={adapter.adapterId}>
@@ -333,6 +340,16 @@ export function AdapterSettings({
           </div>
         </section>
 
+        {notice && (
+          <p
+            role="status"
+            aria-live="polite"
+            className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
+          >
+            {notice}
+          </p>
+        )}
+
         {currentProfileMatch ? (
           <section className="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
             <div className="mb-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -342,7 +359,7 @@ export function AdapterSettings({
               <button
                 type="button"
                 onClick={beginProfileEditor}
-                className="inline-flex items-center justify-center gap-2 rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="inline-flex items-center justify-center gap-2 rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <FileJson size={16} />
                 別の機体プロファイルを作成
@@ -388,7 +405,7 @@ export function AdapterSettings({
                       key={role.roleId}
                       type="button"
                       onClick={() => setSelectedRoleId(role.roleId)}
-                      className={`w-full rounded-lg border p-4 text-left transition ${
+                      className={`w-full rounded-lg border p-4 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                         isSelected
                           ? "border-blue-200 bg-blue-50"
                           : "border-gray-200 bg-white hover:border-gray-300 hover:bg-gray-50"
@@ -454,10 +471,10 @@ export function AdapterSettings({
                   value={form.adapterId || selectedAdapterId}
                   onChange={(event) => {
                     setSelectedAdapterId(event.target.value);
-                    setForm((current) => ({ ...current, adapterId: event.target.value }));
+                    updateForm("adapterId", event.target.value);
                   }}
                   disabled={busyAction !== null || adapterCatalog.adapters.length === 0}
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 disabled:bg-gray-100"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:bg-gray-100"
                 >
                   {adapterCatalog.adapters.map((adapter) => (
                     <option key={adapter.adapterId} value={adapter.adapterId}>
@@ -470,27 +487,27 @@ export function AdapterSettings({
                 <span>Profile ID</span>
                 <input
                   value={form.profileId}
-                  onChange={(event) => setForm((current) => ({ ...current, profileId: event.target.value }))}
+                  onChange={(event) => updateForm("profileId", event.target.value)}
                   placeholder="f-16c-unknown-block"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
               <label className="space-y-2 text-sm text-gray-700">
                 <span>表示名</span>
                 <input
                   value={form.label}
-                  onChange={(event) => setForm((current) => ({ ...current, label: event.target.value }))}
+                  onChange={(event) => updateForm("label", event.target.value)}
                   placeholder="F-16C custom profile"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
               <label className="space-y-2 text-sm text-gray-700">
                 <span>航空機名（改行またはカンマ区切り）</span>
                 <input
                   value={form.aircraftNames}
-                  onChange={(event) => setForm((current) => ({ ...current, aircraftNames: event.target.value }))}
+                  onChange={(event) => updateForm("aircraftNames", event.target.value)}
                   placeholder="F-16C_52"
-                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500"
+                  className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 />
               </label>
             </div>
@@ -499,13 +516,10 @@ export function AdapterSettings({
               <span>Adapter定義ソース（JSON / JSONP）</span>
               <textarea
                 value={form.source}
-                onChange={(event) => {
-                  setForm((current) => ({ ...current, source: event.target.value }));
-                  setPreviewProfile(null);
-                }}
+                onChange={(event) => updateForm("source", event.target.value)}
                 rows={12}
                 placeholder={'{"MFD Left":{"MFD_L_1":{"identifier":"MFD_L_1","inputs":[]}}}'}
-                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-xs outline-none transition focus:border-blue-500"
+                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 font-mono text-xs outline-none transition focus:border-blue-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               />
             </label>
 
@@ -522,8 +536,7 @@ export function AdapterSettings({
               </div>
             )}
 
-            {error && <p className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
-            {notice && <p className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{notice}</p>}
+            {error && <p role="alert" className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
 
             <div className="mt-5 flex flex-wrap justify-end gap-3">
               <button
@@ -533,7 +546,7 @@ export function AdapterSettings({
                   setError(null);
                   setNotice(null);
                 }}
-                className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 閉じる
               </button>
@@ -541,7 +554,7 @@ export function AdapterSettings({
                 type="button"
                 onClick={() => void preview()}
                 disabled={busyAction !== null}
-                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw size={16} />
                 定義を読み込む
@@ -550,7 +563,7 @@ export function AdapterSettings({
                 type="button"
                 onClick={() => void save()}
                 disabled={busyAction !== null || !previewProfile}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Save size={16} />
                 プロファイルを保存
@@ -563,7 +576,7 @@ export function AdapterSettings({
           <button
             type="button"
             onClick={beginProfileEditor}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-3 text-sm font-medium text-white hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             <FileJson size={16} />
             未知の航空機のプロファイルを作成

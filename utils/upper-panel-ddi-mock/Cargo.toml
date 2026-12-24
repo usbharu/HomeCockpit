@@ -11,3 +11,6 @@ hcp = { path = "../../firmware/hcp" }
 homecockpit_firmware_base = { path = "../../firmware/homecockpit_firmware_base" }
 imcp = { path = "../../imcp" }
 libc = "0.2"
+
+[lints]
+workspace = true

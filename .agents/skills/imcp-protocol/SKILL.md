@@ -84,8 +84,10 @@ Checksum = To ^ From ^ Type ^ Seq[0] ^ Seq[1] ^ Seq[2] ^ Seq[3]
 | `0xFF` | Broadcast | 全ノード宛て |
 
 - `0x00`、`0x01`、`0xFF` はクライアントへの割り当て先にしてはならない。
-- Join は未割り当てアドレスから Master (`0x01`) へ送る。
-- SetAddress は Master (`0x01`) から未割り当てアドレス (`0x00`) へ送る。割り当て後も同じフレームを再送できるよう、Ready 状態の対象クライアントは内容が一致する SetAddress を受け付ける。
+- Join は未割り当てアドレスから Master (`0x01`) へ送る。Master は `From=0x00` かつ `To=Unicast(0x01)` の Join だけを割り当て対象にする。Broadcast 宛てや別アドレス宛ての Join は無視する。
+- SetAddress は Master (`0x01`) から未割り当てアドレス (`0x00`) へ送る。クライアントは `From != 0x01`、Broadcast 宛て、`0x00` 以外の宛先の SetAddress を無視する。Master は SetAddress 自体を `InvalidFrameType(SetAddress)` で拒否する。割り当て後も同じフレームを再送できるよう、Ready 状態の対象クライアントは `To=Unicast(0x00)` かつ内容が一致する SetAddress を受け付ける。
+- `NotReady` のクライアントは SetAddress を含むすべてのフレームを無視する（エラーにしない）。`Joining` のクライアント（自アドレス `0x00`）は `To=Unicast(0x00)` の SetAddress だけを受理対象とし、それ以外の `To=0x00` フレームや Broadcast の Set/Ping/Data/Ack/Pong/ReleaseAddress は無視する。未割り当ての間は `From=0x00` で ACK/Pong を返さない。
+- 割り当て済みの Ready クライアントは、自分宛てまたは Broadcast のフレームと、`To=Unicast(0x00)` の SetAddress を受理対象とする。他クライアント向けの SetAddress（`id` または `address` が一致しない）はエラーにせず無視する。
 - 宛先が自分のユニキャストでも Broadcast でもないフレームは、破損ではなく対象外のフレームとして無視する。
 
 ## フレーム種別とペイロード
@@ -113,6 +115,9 @@ Checksum = To ^ From ^ Type ^ Seq[0] ^ Seq[1] ^ Seq[2] ^ Seq[3]
 - Join は通常の ACK を返さず、Master が SetAddress を送ることで割り当てトランザクションを進める。
 - ACK/Pong の対象 Seq が見つからない場合は、再送切れ・重複・対象外として無視する。Master をエラー停止させない。
 - SetAddress の再送は状態を変えずに ACK を再送する。Set の再送も ACK を返すが、アプリケーション処理の重複抑制は HCP の sequence など上位層に依存する。ACK 自身の `Seq` は新しくてよいが、`acked_seq` は要求の `Seq` を保つ。
+- クライアントが送信するユニキャスト `Set` は、初回を含め最大 3 回送信する。上限到達時は保留フレームと再送カウンタをクリアし、`PendingFrameExhausted` を返す。ACK を受けるとカウンタはリセットされる。
+- クライアントの `Join` は再送上限の対象にせず、Master から SetAddress を受けるまで同じ `Seq` のまま再送を継続する（Master より先に起動しても参加できる）。
+- `try_receive_urgent` は ACK/Pong などの応答送信を優先するための経路である。保留中の Join/Set があるとき、非応答フレームで保留フレームを上書きしない。
 
 ### Master の応答待ち LRU
 
@@ -149,10 +154,11 @@ Ready(id) -- 再 Join --> Joining(id)
 ```
 
 - Join の送信元は常に `0x00`、送信先は `0x01`。
-- Joining 中は、自分の `id` と一致し、Master (`From=0x01`) から未割り当て宛てに届いた SetAddress だけを採用する。
+- `NotReady` 中は SetAddress を含むどのフレームも受理せず、状態を変更しない。
+- Joining 中は、自分の `id` と一致し、Master (`From=0x01`) から未割り当て宛て (`To=Unicast(0x00)`) に届いた SetAddress だけを採用する。Broadcast 宛てや別宛先の SetAddress は無視する。
 - SetAddress の割り当て先が `0x02`–`0xFE` 以外なら拒否する。
 - 割り当てを採用したらクライアントアドレスを更新し、Ready へ遷移して `Ack(acked_seq = SetAddress の Seq)` を送る。
-- Ready 中に同じ `id` と同じアドレスの SetAddress を受けた場合は状態を変えず、同じ ACK を再送する。
+- Ready 中に同じ `id` と同じアドレスの SetAddress を受けた場合は状態を変えず、同じ ACK を再送する。`id` または割り当て先が自分と一致しない SetAddress は他クライアント向けとして無視し、エラーにしない。
 - Ready 中に `To == self.address` かつ `payload.address == self.address` の ReleaseAddress を受けた場合だけ受理する。
   - ACK を送ってから `address = 0x00`、`NotReady` へ遷移する。
   - ACK の送信元は解放前のアドレスである。
@@ -172,7 +178,7 @@ ReleaseAddress -- Ack(acked_seq) --> アドレスを free に戻す
 ReleaseAddress -- ACK なし/再送切れ/eviction --> アドレスは使用中のまま
 ```
 
-- Join は `From=0x00` である場合だけ割り当て対象とする。
+- Join は `From=0x00` かつ `To=Unicast(0x01)` である場合だけ割り当て対象とする。
 - 割り当て先は使用中 bitmap の最小空きアドレス。枯渇時は `AddressPoolExhausted`。
 - 同じ `id` の Join が保留中に再送された場合は、新しいアドレスを割り当てない。
 - 別 `id` の Join は、保留中の割り当てが解消するまで無視する。
