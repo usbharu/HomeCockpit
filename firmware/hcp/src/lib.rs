@@ -9,8 +9,9 @@ pub const MAX_TEXT_LEN: usize = MAX_PAYLOAD_SIZE;
 pub const MAX_BINARY_LEN: usize = MAX_PAYLOAD_SIZE;
 pub const CONTROL_ID_REQUEST_DEVICE_HELLO: u16 = 0xFF00;
 
-/// Envelope (version + kind), seq, target, payload tag, content tag and length.
-const DISPLAY_DATA_MAX_OVERHEAD: usize = 2 + 2 + 3 + 1 + 2;
+/// Envelope (version + kind: 2), seq (2), target (max 3), payload tag (1),
+/// content tag and length (2) = 10 bytes.
+const DISPLAY_DATA_MAX_OVERHEAD: usize = 10;
 /// Largest `DisplayPayload::Text` content that fits in `MAX_PAYLOAD_SIZE` for
 /// every `DisplayTarget`.
 pub const MAX_DISPLAY_TEXT_BYTES: usize = MAX_PAYLOAD_SIZE - DISPLAY_DATA_MAX_OVERHEAD;
@@ -1264,6 +1265,36 @@ mod tests {
             Err(AppPacketError::Deserialize),
             "119-byte Text payload in a 128-byte Screen packet must hit the explicit guard"
         );
+    }
+
+    #[test]
+    fn display_data_payload_limits_match_ten_byte_overhead() {
+        assert_eq!(DISPLAY_DATA_MAX_OVERHEAD, 10);
+        assert_eq!(MAX_DISPLAY_TEXT_BYTES, 118);
+        assert_eq!(MAX_DISPLAY_BINARY_BYTES, 118);
+    }
+
+    #[test]
+    fn display_data_bytes_roundtrips_all_byte_encodings() {
+        for encoding in [
+            ByteEncoding::MonoBitmap1bpp,
+            ByteEncoding::SegmentMap,
+            ByteEncoding::Utf8Text,
+        ] {
+            let display = DisplayData {
+                seq: 1,
+                target: DisplayTarget::Screen(1),
+                payload: DisplayPayload::Bytes {
+                    encoding,
+                    data: Vec::from_slice(&[0x12, 0x34]).unwrap(),
+                },
+            };
+
+            let encoded = encode_data_packet(&display).unwrap();
+            let decoded = decode_data_packet(&encoded).unwrap();
+
+            assert_eq!(decoded, display);
+        }
     }
 }
 
