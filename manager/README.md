@@ -57,7 +57,7 @@ Trace tools return arrays in observation order. `id` is a process-local cursor: 
 
 ## Serial IMCP compatibility
 
-Manager speaks the current sequenced IMCP frame format and automatically falls back to the pre-#234 legacy frame format (no Seq field, one-byte address ACK) when a connected device only emits legacy frames. Both formats use the same HCP payloads.
+Manager speaks the current sequenced IMCP frame format and automatically falls back to the pre-#234 legacy frame format (no Seq field, one-byte address ACK) when a connected device only emits legacy frames. Current IMCP endpoints use HCP v2; legacy IMCP endpoints use HCP v1 (`postcard` encoding) so devices flashed before the HCP v2 migration remain usable. Explicit `hcp_encode` / `hcp_decode` MCP tools remain HCP v2-only.
 
 ## Development checks
 

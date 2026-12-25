@@ -22,9 +22,13 @@ use dcs_bios::{
 };
 
 use hcp::{
-    decode_set_packet, encode_data_packet, encode_set_packet, AppPacketKind, ByteEncoding,
-    ControlEvent, ControlValue, DeviceKind, DisplayData, DisplayPayload, DisplayTarget,
-    CONTROL_ID_REQUEST_DEVICE_HELLO,
+    AppPacketKind, ByteEncoding, ControlEvent, ControlValue, DeviceKind, DisplayData,
+    DisplayPayload, DisplayTarget, CONTROL_ID_REQUEST_DEVICE_HELLO,
+};
+
+use hcp_compat::{
+    decode_app_packet_compat, decode_set_packet_compat, encode_data_packet_compat,
+    encode_set_packet_compat, HcpCompatError, HcpWireFormat,
 };
 
 use imcp::frame::{Address, Frame, FramePayload, MAX_ENCODED_FRAME_SIZE};
@@ -45,6 +49,7 @@ mod mapping;
 mod dcsbios;
 mod device_runtime;
 mod falcon_bms;
+mod hcp_compat;
 mod imcp_compat;
 pub mod mcp;
 mod persistence;
@@ -728,8 +733,8 @@ impl RuntimeState {
         let id = self.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (hcp, decode_error) = match frame.payload() {
             FramePayload::Data(bytes) | FramePayload::Set(bytes) => {
-                match hcp::decode_app_packet(bytes.as_slice()) {
-                    Ok(packet) => (serde_json::to_value(packet).ok(), None),
+                match decode_app_packet_compat(bytes.as_slice()) {
+                    Ok((_format, packet)) => (serde_json::to_value(packet).ok(), None),
                     Err(error) => (None, Some(format!("HCP decode failed: {error:?}"))),
                 }
             }
@@ -2843,7 +2848,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imcp_compat::encode_frame;
+    use hcp::{decode_set_packet, encode_set_packet};
 
     #[test]
     fn parse_mcp_cli_overrides_accepts_flags() {
@@ -3165,7 +3170,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_device_hello_rejects_unsupported_hcp_versions() {
+    fn decode_device_hello_accepts_legacy_v1_and_rejects_unsupported_versions() {
         let hello = hcp::DeviceHello {
             device_id: 1,
             device_kind: DeviceKind::UpperPanelDdi,
@@ -3187,22 +3192,33 @@ mod tests {
             .expect("current version")
             .is_some());
 
-        let mut v1_envelope = encoded.clone();
-        v1_envelope[0] = 1;
-        let error = decode_device_hello(v1_envelope.as_slice(), Some(2), 2)
-            .expect_err("v1 envelope must be rejected");
-        assert!(
-            error.contains("Unsupported HCP protocol version 1")
-                && error.contains(&format!("HCP v{}", hcp::APP_PROTOCOL_VERSION)),
-            "{error}"
-        );
+        let legacy_hello = hcp::DeviceHello {
+            protocol_version: 1,
+            ..hello.clone()
+        };
+        let legacy = encode_set_packet_compat(
+            &AppPacketKind::DeviceHello(legacy_hello),
+            HcpWireFormat::LegacyV1,
+        )
+        .expect("encode legacy DeviceHello");
+        let probed = decode_device_hello(legacy.as_slice(), Some(2), 2)
+            .expect("legacy version")
+            .expect("legacy DeviceHello");
+        assert_eq!(probed.protocol_version, 1);
 
         let mut v1_payload = encoded;
         v1_payload[12] = 1;
         let error = decode_device_hello(v1_payload.as_slice(), Some(2), 2)
-            .expect_err("v1 DeviceHello must be rejected");
+            .expect_err("v2 envelope with v1 payload version must be rejected");
         assert!(
             error.contains("Unsupported HCP protocol version 1"),
+            "{error}"
+        );
+
+        let error = decode_device_hello(&[0x7F, 0x00], Some(2), 2)
+            .expect_err("unknown HCP version must be rejected");
+        assert!(
+            error.contains("Unsupported HCP protocol version 127"),
             "{error}"
         );
 
@@ -3213,12 +3229,12 @@ mod tests {
     }
 
     #[test]
-    fn record_imcp_frame_marks_hcp_v1_packets_as_decode_errors() {
+    fn record_imcp_frame_decodes_legacy_hcp_v1_packets() {
         let state = RuntimeState::new();
         let hello = AppPacketKind::DeviceHello(hcp::DeviceHello {
             device_id: 1,
             device_kind: DeviceKind::UpperPanelDdi,
-            protocol_version: hcp::APP_PROTOCOL_VERSION,
+            protocol_version: 1,
             firmware_version: hcp::Version {
                 major: 0,
                 minor: 1,
@@ -3230,31 +3246,17 @@ mod tests {
                 features: 0,
             },
         });
-        let mut v1_envelope = encode_set_packet(&hello).expect("encode").to_vec();
-        v1_envelope[0] = 1;
-        let payload = heapless::Vec::from_slice(&v1_envelope).unwrap();
-        let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
-        state.record_imcp_frame("endpoint-a", "rx", &frame);
-
-        let mut v1_payload = encode_set_packet(&hello).expect("encode").to_vec();
-        v1_payload[12] = 1;
-        let payload = heapless::Vec::from_slice(&v1_payload).unwrap();
+        let payload = encode_set_packet_compat(&hello, HcpWireFormat::LegacyV1)
+            .expect("encode legacy")
+            .to_vec();
+        let payload = heapless::Vec::from_slice(&payload).unwrap();
         let frame = Frame::new(Address::Unicast(2), 1, FramePayload::Set(payload));
         state.record_imcp_frame("endpoint-a", "rx", &frame);
 
         let entries = state.imcp_frame_trace.lock().unwrap();
-        assert_eq!(entries.len(), 2);
-        for entry in entries.iter() {
-            assert!(entry.hcp.is_none());
-            assert!(
-                entry
-                    .decode_error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("UnsupportedVersion(1)")),
-                "{:?}",
-                entry.decode_error
-            );
-        }
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].hcp.is_some());
+        assert!(entries[0].decode_error.is_none());
     }
 
     #[test]
@@ -4284,17 +4286,19 @@ mod tests {
 
             for parsed in parser.feed(&serial_buffer[..bytes_read]) {
                 let (frame_format, frame) = parsed.expect("manager request should decode");
+                let (hcp_format, kind) = match frame.payload() {
+                    FramePayload::Set(payload) => {
+                        decode_set_packet_compat(payload.as_slice()).expect("manager request HCP")
+                    }
+                    _ => continue,
+                };
                 let is_request = matches!(
-                    frame.payload(),
-                    FramePayload::Set(payload)
-                        if matches!(
-                            decode_set_packet(payload.as_slice()),
-                            Ok(AppPacketKind::ControlEvent(ControlEvent {
-                                control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
-                                event: ControlValue::RequestDeviceHello,
-                                ..
-                            }))
-                        )
+                    kind,
+                    AppPacketKind::ControlEvent(ControlEvent {
+                        control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+                        event: ControlValue::RequestDeviceHello,
+                        ..
+                    })
                 );
                 if !is_request {
                     continue;
@@ -4303,32 +4307,37 @@ mod tests {
                 requests_seen += 1;
                 if requests_seen == 1 {
                     assert_eq!(frame_format, ImcpWireFormat::Modern);
+                    assert_eq!(hcp_format, HcpWireFormat::CurrentV2);
                     continue;
                 }
                 assert_eq!(frame_format, ImcpWireFormat::Legacy);
+                assert_eq!(hcp_format, HcpWireFormat::LegacyV1);
 
-                let hello = encode_set_packet(&AppPacketKind::DeviceHello(hcp::DeviceHello {
-                    device_id: 0x0059,
-                    device_kind: DeviceKind::UpperPanelDdi,
-                    protocol_version: hcp::APP_PROTOCOL_VERSION,
-                    firmware_version: hcp::Version {
-                        major: 0,
-                        minor: 1,
-                        patch: 0,
-                    },
-                    capabilities: hcp::Capabilities {
-                        displays: 0,
-                        controls: 40,
-                        features: 0,
-                    },
-                }))
+                let hello = encode_set_packet_compat(
+                    &AppPacketKind::DeviceHello(hcp::DeviceHello {
+                        device_id: 0x0059,
+                        device_kind: DeviceKind::UpperPanelDdi,
+                        protocol_version: 1,
+                        firmware_version: hcp::Version {
+                            major: 0,
+                            minor: 1,
+                            patch: 0,
+                        },
+                        capabilities: hcp::Capabilities {
+                            displays: 0,
+                            controls: 40,
+                            features: 0,
+                        },
+                    }),
+                    HcpWireFormat::LegacyV1,
+                )
                 .expect("DeviceHello should encode");
                 let hello_frame = new_frame(
                     Address::Unicast(IMCP_MASTER_ADDRESS),
                     0x02,
                     FramePayload::Set(hello),
                 );
-                let encoded = encode_frame(&hello_frame, frame_format)
+                let encoded = crate::imcp_compat::encode_frame(&hello_frame, frame_format)
                     .expect("DeviceHello should encode for the probed format");
                 master
                     .write_all(&encoded)
@@ -4351,6 +4360,7 @@ mod tests {
             .expect("legacy fallback request should succeed");
         assert!(hello_sent, "manager should send a second request");
         assert_eq!(probe.root.device_id, "0000000000000059");
+        assert_eq!(probe.root.protocol_version, 1);
         assert_eq!(
             probe.wire_format,
             response_format.expect("legacy response format")
