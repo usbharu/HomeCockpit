@@ -1070,13 +1070,16 @@ pub(crate) fn write_frame_with_format(
     Ok(())
 }
 
-pub(crate) fn device_hello_request_frame() -> Result<Frame, String> {
-    let request = encode_set_packet(&AppPacketKind::ControlEvent(ControlEvent {
-        seq: 0,
-        control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
-        event: ControlValue::RequestDeviceHello,
-    }))
-    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
+fn device_hello_request_packet(hcp_format: HcpWireFormat) -> Result<Frame, String> {
+    let request = encode_set_packet_compat(
+        &AppPacketKind::ControlEvent(ControlEvent {
+            seq: 0,
+            control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+            event: ControlValue::RequestDeviceHello,
+        }),
+        hcp_format,
+    )
+    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error}"))?;
 
     Ok(new_frame(
         Address::Broadcast,
@@ -1085,11 +1088,16 @@ pub(crate) fn device_hello_request_frame() -> Result<Frame, String> {
     ))
 }
 
+#[cfg(test)]
+pub(crate) fn device_hello_request_frame() -> Result<Frame, String> {
+    device_hello_request_packet(HcpWireFormat::CurrentV2)
+}
+
 pub(crate) fn request_device_hello(
     port: &mut dyn serialport::SerialPort,
     format: ImcpWireFormat,
 ) -> Result<(), String> {
-    let frame = device_hello_request_frame()?;
+    let frame = device_hello_request_packet(HcpWireFormat::for_imcp(format))?;
     write_frame_with_format(port, &frame, format)
 }
 
@@ -1098,15 +1106,15 @@ pub(crate) fn decode_device_hello(
     assigned_address: Option<u8>,
     source_address: u8,
 ) -> Result<Option<ProbedImcpDevice>, String> {
-    let kind = match decode_set_packet(payload) {
-        Ok(kind) => kind,
-        Err(hcp::AppPacketError::UnsupportedVersion(version)) => {
+    let (_hcp_format, kind) = match decode_set_packet_compat(payload) {
+        Ok(decoded) => decoded,
+        Err(HcpCompatError::UnsupportedVersion(version)) => {
             return Err(format!(
-                "Unsupported HCP protocol version {version} (Manager expects HCP v{}).",
-                hcp::APP_PROTOCOL_VERSION
-            ))
+            "Unsupported HCP protocol version {version} (Manager supports HCP v{} and legacy v1).",
+            hcp::APP_PROTOCOL_VERSION
+        ))
         }
-        Err(_) => return Ok(None),
+        Err(HcpCompatError::Invalid) => return Ok(None),
     };
 
     let AppPacketKind::DeviceHello(hello) = kind else {
@@ -1185,12 +1193,15 @@ pub(crate) fn request_child_device_hello(
     hub_address: u8,
     format: ImcpWireFormat,
 ) -> Result<(), String> {
-    let request = encode_set_packet(&AppPacketKind::ControlEvent(ControlEvent {
-        seq: 0,
-        control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
-        event: ControlValue::RequestDeviceHello,
-    }))
-    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error:?}"))?;
+    let request = encode_set_packet_compat(
+        &AppPacketKind::ControlEvent(ControlEvent {
+            seq: 0,
+            control_id: CONTROL_ID_REQUEST_DEVICE_HELLO,
+            event: ControlValue::RequestDeviceHello,
+        }),
+        HcpWireFormat::for_imcp(format),
+    )
+    .map_err(|error| format!("Failed to encode RequestDeviceHello: {error}"))?;
 
     write_frame_with_format(
         port,
@@ -1414,8 +1425,8 @@ pub(crate) fn drain_display_commands(
             );
             continue;
         };
-        let payload = encode_data_packet(&command.data)
-            .map_err(|error| format!("Failed to encode HCP DisplayData: {error:?}"))?;
+        let payload = encode_data_packet_compat(&command.data, HcpWireFormat::for_imcp(format))
+            .map_err(|error| format!("Failed to encode HCP DisplayData: {error}"))?;
         write_frame_with_format(
             port,
             &new_frame(
@@ -1761,15 +1772,17 @@ pub(crate) fn run_endpoint_listener_session(
                                 continue;
                             }
 
-                            let kind = match decode_set_packet(payload.as_slice()) {
-                                Ok(kind) => kind,
-                                Err(hcp::AppPacketError::UnsupportedVersion(version)) => {
+                            let (_hcp_format, kind) = match decode_set_packet_compat(
+                                payload.as_slice(),
+                            ) {
+                                Ok(decoded) => decoded,
+                                Err(HcpCompatError::UnsupportedVersion(version)) => {
                                     state.push_log(
                                         app,
                                         "WARN",
                                         "devices",
                                         format!(
-                                            "Unsupported HCP protocol version {version} from IMCP address {} on {} (Manager expects HCP v{}).",
+                                            "Unsupported HCP protocol version {version} from IMCP address {} on {} (Manager supports HCP v{} and legacy v1).",
                                             frame.from_address(),
                                             endpoint.address,
                                             hcp::APP_PROTOCOL_VERSION
@@ -1777,7 +1790,7 @@ pub(crate) fn run_endpoint_listener_session(
                                     );
                                     continue;
                                 }
-                                Err(_) => continue,
+                                Err(HcpCompatError::Invalid) => continue,
                             };
 
                             if let AppPacketKind::ControlEvent(control_event) = kind {

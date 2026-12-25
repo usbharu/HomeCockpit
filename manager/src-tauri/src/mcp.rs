@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::Router;
+use hcp::{encode_data_packet, encode_set_packet};
 use imcp::parser::FrameParser;
 use rmcp::{
     model::{
