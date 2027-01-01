@@ -30,7 +30,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout trusted publisher
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # workflow_run's github.sha is the default-branch commit, never the PR head.
           ref: ${{ github.sha }}
@@ -39,7 +39,7 @@ jobs:
           sparse-checkout: .github/scripts
       - name: Verify source run and find KiCad artifacts
         id: source
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const { prepare } = require('./trusted/.github/scripts/comment-kicad-violations.cjs');
@@ -51,7 +51,7 @@ jobs:
             }
       - name: Download PR metadata
         if: steps.source.outputs.should-comment == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.source.outputs.metadata-artifact-id }}
           path: ${{ runner.temp }}/kicad-metadata
@@ -60,7 +60,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Download KiCad reports
         if: steps.source.outputs.should-comment == 'true' && steps.source.outputs.report-artifact-ids != ''
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.source.outputs.report-artifact-ids }}
           path: ${{ runner.temp }}/kicad-reports
@@ -69,7 +69,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Create or update KiCad PR comment
         if: steps.source.outputs.should-comment == 'true'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           REPORT_DIR: ${{ runner.temp }}/kicad-reports
           METADATA_DIR: ${{ runner.temp }}/kicad-metadata
